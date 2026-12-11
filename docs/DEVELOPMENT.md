@@ -397,9 +397,9 @@ the repository; keep it secret. `node tools/make-key.mjs` creates a key or print
 
 ## Release and automatic deployment
 
-On every push to `main`, GitHub Actions runs the tests
-([`.github/workflows/release.yml`](../.github/workflows/release.yml)). If there is no `vX.Y.Z` tag yet for
-the version in `extension/manifest.json`, it also:
+On every push to `main`, GitHub Actions runs the tests and the mutation check
+([`.github/workflows/release.yml`](../.github/workflows/release.yml)). If both pass and there is no
+`vX.Y.Z` tag yet for the version in `extension/manifest.json`, it also:
 
 1. builds the store packages and creates a GitHub Release with all three,
 2. uploads them to the **Chrome Web Store**, **Edge Add-ons** and **Firefox Add-ons** and submits them
@@ -417,8 +417,10 @@ git push
 `git commit -a` takes only files that git already tracks: add new files (a new module, a new test
 listed in the `test` script of `package.json`) with `git add` first, or the tests fail on GitHub.
 
-Pushes without a version bump only run the tests. Pushes to other branches and pull requests run the
-tests and a trial build ([`.github/workflows/ci.yml`](../.github/workflows/ci.yml)). To check the store
+Pushes without a version bump only run the tests and the mutation check. Pushes to other branches and
+pull requests run them and a trial build ([`.github/workflows/ci.yml`](../.github/workflows/ci.yml)).
+A mutant that is not `KILLED` fails the run like a failing test: nothing is released until the guard
+is restored (see [SECURITY.md](SECURITY.md)). To check the store
 secrets without uploading anything: **Actions → Release → Run workflow → "Yalnızca mağaza anahtarlarını
 sına"** (it runs `node tools/publish.mjs <chrome|edge|firefox> --check`).
 

@@ -317,8 +317,12 @@ These have no automated test; check them by hand when the pages change.
 - **P3.** No `${{ … }}` inside script text (it is injected before the shell parses it).
 - **P4.** Publishing jobs run on `main` only, and only for a version without a tag.
 - **P5.** The Chrome upload is awaited and checked before publishing.
+- **P6.** Every push runs the tests and the mutation check, without a condition and without ignoring
+  a failure; the release job waits for them, and the store jobs wait for the release job. A weakened
+  guard stops a release the same way a failing test does.
 
-Guards: `tests/manifest.test.mjs` K37, K38.
+Guards: `tests/manifest.test.mjs` K37, K38 and the workflow test ("iş akışları: testler ve mutasyon
+denetimi…").
 
 ## Before you change…
 
@@ -359,6 +363,7 @@ Guards: `tests/manifest.test.mjs` K37, K38.
 - A new permission, content script or exposed resource changes the trust boundary: update the
   permission test on purpose, with a sender check where needed.
 - Does a secret reach only the step that needs it (P2)?
+- Do the tests and the mutation check still run before anything is released (P6)?
 
 **A new network request**
 - Does it go through the proxy or directly, and is that what the user expects while connected?

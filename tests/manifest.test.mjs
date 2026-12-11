@@ -207,6 +207,22 @@ test('K37: iş akışları: yayın işleri yalnızca main dalında çalışır',
   }
 });
 
+test('iş akışları: testler ve mutasyon denetimi her gönderimde çalışır; yayın bunları bekler', () => {
+  assert.match(workflow('ci.yml'), /^on:\n {2}push:\n {4}branches-ignore: \[main\]\n {2}pull_request:$/m);
+  assert.match(workflow('release.yml'), /^on:\n {2}push:\n {4}branches: \[main\]$/m);
+  for (const f of ['ci.yml', 'release.yml']) {
+    const job = jobsOf(workflow(f)).test;
+    assert.ok(job, `${f}: test işi yok`);
+    // Koşula bağlanan ya da hatası yok sayılan bir adım denetimi sessizce kapatır.
+    assert.ok(!/^\s*(?:- )?(?:if|continue-on-error):/m.test(job), `${f}: test işi koşulsuz olmalı, hatası yok sayılmamalı`);
+    const runs = stepsOf(job).map(runOf);
+    for (const cmd of ['npm test', 'npm run mutants']) assert.ok(runs.includes(cmd), `${f}: "${cmd}" adımı yok`);
+  }
+  const jobs = jobsOf(workflow('release.yml'));
+  assert.match(headOf(jobs.release), /^ {4}needs: test$/m, 'release işi test işini beklemeli');
+  for (const name of ['chrome', 'edge', 'firefox', 'opera']) assert.match(headOf(jobs[name]), /^ {4}needs: release$/m, `${name} işi release işini beklemeli`);
+});
+
 // ---------------------------------------------------------------- Chrome Web Store yükleme yoklaması
 
 // tools/publish.mjs içe aktarılmaz (içe aktarılınca çalışır): chrome(), check() ve chromeAuth() kaynak metni ayrı bir

@@ -39,6 +39,7 @@ jobs:
         with:
           node-version: 26
       - run: npm test
+      - run: npm run mutants
 
   check-credentials:
     if: ${{ github.ref == 'refs/heads/main' && inputs.check_only }}

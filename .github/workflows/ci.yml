@@ -17,4 +17,5 @@ jobs:
         with:
           node-version: 26
       - run: npm test
+      - run: npm run mutants
       - run: npm run build

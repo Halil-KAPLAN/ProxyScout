@@ -25,7 +25,7 @@ test('SECURITY.md: gösterilen her koruma testi vardır (silinen ya da adı değ
   for (const [, p] of doc.matchAll(/`(tests\/[\w./-]+\.mjs)`/g)) assert.ok(existsSync(at(`../${p}`)), `${p} yok`);
   // Adıyla anılan testler: ("süre doğrusaldır…") gibi.
   const names = testFiles.flatMap(namesOf);
-  const quoted = [...doc.matchAll(/\("([^"…]+)…"\)/g)].map((m) => m[1]);
+  const quoted = [...doc.matchAll(/\("([^"…]+)…"\)/g)].map((m) => m[1].replace(/\s+/g, ' '));
   assert.ok(quoted.length >= 5, 'adıyla anılan test göndermeleri bulunamadı');
   for (const q of quoted) assert.ok(names.some((n) => n.startsWith(q)), `adı "${q}" ile başlayan test yok`);
 });

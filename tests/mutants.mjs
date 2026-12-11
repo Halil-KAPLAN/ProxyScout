@@ -172,6 +172,8 @@ export const MUTANTS = [
   ['GUARD-test-renamed', T_PAC, "test('K44: tarayıcının IPv4 diye okuyup", "test('tarayıcının IPv4 diye okuyup", T_SEC, 'SECURITY.md: gösterilen her koruma testi vardır'],
   ['GUARD-test-unknown', T_PAC, "test('K2: anahtar boşsa", "test('K99: anahtar boşsa", T_SEC, 'SECURITY.md: bulgu tablosu kesintisizdir'],
   ['GUARD-test-unlisted', 'package.json', ' tests/sites.test.mjs', '', T_SEC, 'npm test, tests/ klasöründeki her'],
+  ['GUARD-ci-mutants', RELEASE, '      - run: npm test\n      - run: npm run mutants\n', '      - run: npm test\n', T_MAN, 'iş akışları: testler ve mutasyon denetimi'],
+  ['GUARD-ci-needs', RELEASE, '  release:\n    needs: test\n', '  release:\n', T_MAN, 'iş akışları: testler ve mutasyon denetimi'],
   ['GUARD-mutant-stale', PAC, "if (host.indexOf('.') === -1 && host.indexOf(':') === -1) return true;", "if (host.indexOf(':') === -1 && host.indexOf('.') === -1) return true;", T_SEC, 'mutants.mjs: her satırın geri aldığı kod yerinde durur'],
 ];
 
