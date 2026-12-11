@@ -56,3 +56,32 @@ test('Opera: tarayıcı senkronu yok, Google girişi var', async () => {
   assert.equal(p.HAS_BROWSER_SYNC, false);
   assert.equal(p.HAS_WEB_AUTH, true);
 });
+
+// Gizli / özel pencere izni: tarayıcı Promise ya da geri çağırma biçimini sunar. İzin yoksa (false) arayüz uyarır;
+// API yoksa ya da hata verirse true döner ki yanlış uyarı çıkmasın.
+test('gizli pencere izni sorgusu: Promise ve geri çağırma biçimi; API yoksa ya da hata verirse uyarı yok', async () => {
+  const { incognitoAllowed } = await platformIn({ ua: 'Mozilla/5.0 (Windows NT 10.0) Chrome/140', firefox: false, identity: false });
+  const ask = async (extension, runtime = {}) => {
+    globalThis.chrome = { extension, runtime };
+    try {
+      return await incognitoAllowed();
+    } finally {
+      delete globalThis.chrome;
+    }
+  };
+  assert.equal(await incognitoAllowed(), true, 'chrome nesnesi yok');
+  assert.equal(await ask(undefined), true, 'chrome.extension yok');
+  assert.equal(await ask({}), true, 'işlev yok');
+  assert.equal(await ask({ isAllowedIncognitoAccess: () => Promise.resolve(false) }), false, 'Promise: izin yok');
+  assert.equal(await ask({ isAllowedIncognitoAccess: () => Promise.resolve(true) }), true, 'Promise: izin var');
+  assert.equal(await ask({ isAllowedIncognitoAccess: () => Promise.reject(new Error('x')) }), true, 'Promise reddedildi');
+  // Yalnızca geri çağırma biçimi: çağrı Promise döndürmez.
+  const cb = (v) => ({ isAllowedIncognitoAccess: (f) => void (f && f(v)) });
+  assert.equal(await ask(cb(false)), false, 'geri çağırma: izin yok');
+  assert.equal(await ask(cb(true)), true, 'geri çağırma: izin var');
+  assert.equal(await ask(cb(false), { lastError: { message: 'x' } }), true, 'lastError varken sonuç kullanılmaz');
+  // Geri çağırmasız çağrıyı reddeden tarayıcı.
+  const strict = { isAllowedIncognitoAccess: (f) => { if (!f) throw new TypeError('callback required'); f(false); } };
+  assert.equal(await ask(strict), false, 'geri çağırma zorunlu');
+  assert.equal(await ask({ isAllowedIncognitoAccess: () => { throw new Error('boom'); } }), true, 'API hata veriyor');
+});

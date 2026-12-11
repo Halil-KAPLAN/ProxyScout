@@ -30,6 +30,9 @@
       <label class="auto" data-i18n-title="auto.title"><span class="switch"><input type="checkbox" id="auto" /><span></span></span><span data-i18n="auto.label"></span></label>
     </div>
     <div class="ip" id="ipOut" hidden></div>
+    <!-- Yalnızca bağlıyken görünen uyarılar: gizli pencereler proxy'den geçmiyor; WebRTC koruması kapalı (× ile kalıcı gizlenir). -->
+    <div class="note" id="privNote" data-i18n="pop.private" hidden></div>
+    <div class="note" id="rtcNote" hidden><a href="#" id="rtcLink" data-i18n="pop.webrtc"></a><button type="button" class="x" id="rtcHide" data-i18n-title="rate.hide">×</button></div>
   </section>
 
   <section class="job" id="job" hidden>

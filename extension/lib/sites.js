@@ -47,6 +47,16 @@ export const siteHost = (url) => {
   }
 };
 
+// PAC'in gördüğü alan adı: portsuz, küçük harfli, köşeli parantezsiz. Site testi hostMap'i bununla anahtarlanır;
+// siteHost portu da içerdiğinden portlu eklenen siteler ("ornek.com:8443") proxy'ye hiç yönlendirilmiyordu.
+export const siteHostname = (url) => {
+  try {
+    return new URL(url).hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  } catch {
+    return '';
+  }
+};
+
 // URL'nin görünen adı ve kısa etiketi (tabloda "YT 320" gibi).
 export function siteInfo(url) {
   const b = BUILTIN_SITES.find((s) => s.url === url);

@@ -1,4 +1,5 @@
-body { width: 380px; min-height: 480px; display: flex; flex-direction: column; }
+/* max-height: açılır pencere en çok 600 px olabilir; içerik (uyarı satırları, iş çubuğu) uzayınca liste kısalır, pencere kaymaz. */
+body { width: 380px; min-height: 480px; max-height: 600px; display: flex; flex-direction: column; }
 .head { display: flex; align-items: center; gap: 9px; padding: 12px 14px; border-bottom: 1px solid var(--line); background: var(--panel); }
 .head img { width: 24px; height: 24px; }
 .head b { font-size: 15px; flex: 1; }
@@ -19,6 +20,12 @@ body { width: 380px; min-height: 480px; display: flex; flex-direction: column; }
 .auto .switch span::after { width: 14px; height: 14px; }
 .auto .switch input:checked + span::after { transform: translateX(14px); }
 .ip { margin-top: 8px; font: 12px var(--mono); color: var(--muted); }
+/* Kartın altındaki uyarı satırları (gizli pencereler, WebRTC) */
+.note { display: flex; align-items: flex-start; gap: 6px; margin-top: 8px; font-size: 11.5px; line-height: 1.35; color: var(--warn); }
+.note a { flex: 1; color: inherit; text-decoration: none; }
+.note a:hover { text-decoration: underline; }
+.note .x { flex: none; border: 0; background: none; padding: 0 2px; color: var(--muted); cursor: pointer; font-size: 14px; line-height: 1.1; }
+.note .x:hover { color: var(--text); }
 
 .job { margin: 10px 12px 0; padding: 10px 12px; border-radius: 10px; background: var(--blue-soft); }
 .job-line { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 7px; font-size: 12px; }
@@ -60,11 +67,16 @@ body { width: 380px; min-height: 480px; display: flex; flex-direction: column; }
 .item .m.sites { grid-column: 1; font: 11px var(--mono); }
 .item .m.sites .ok { color: var(--ok); }
 .item .m.sites .bad { color: var(--err); }
+/* Favoriler sekmesinde kullanılamayan (ölü, yalnız HTTP, test edilmemiş) proxy: soluk, hız yerine durumu yazar. */
+.item.off .a, .item.off .m { color: var(--faint); }
+.item.off .flag { opacity: .5; }
+.item.off .m .st { font-weight: 600; color: var(--muted); }
+.item.off .m .st.dead { color: var(--err); }
 #toggleWrap[data-state='wait'] input:checked + span { background: var(--warn); }
 #toggleWrap[data-state='bad'] input:checked + span { background: var(--err); }
 
 /* Firefox for Android: açılır pencere tam ekran sayfa olarak açılır (popup.js "mobile" sınıfını ekler). */
-.mobile body { width: auto; min-height: 100vh; }
+.mobile body { width: auto; min-height: 100vh; max-height: none; }
 .mobile .list { max-height: none; }
 .mobile .item { padding: 11px 8px; }
 .mobile .tabs button { padding: 7px 9px; }

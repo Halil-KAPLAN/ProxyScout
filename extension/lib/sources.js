@@ -87,12 +87,13 @@ export const DEFAULT_SOURCES = [
 
 export const ALL_TYPES = ['http', 'socks4', 'socks5'];
 
-// Kaynağın sunduğu türler.
+// Kaynağın sunduğu türler. Kaynak kayıtları senkronla başka bir cihazdan da gelir: eksik ya da bozuk alan
+// (feeds / autoTypes dizi değil, boş öğe) hata fırlatmaz, yok sayılır.
 export function sourceTypes(s) {
   const out = new Set();
-  for (const f of s.feeds || []) {
-    if (f.type === 'auto') (s.autoTypes || ALL_TYPES).forEach((t) => out.add(t));
-    else out.add(f.type);
+  for (const f of Array.isArray(s?.feeds) ? s.feeds : []) {
+    if (f?.type === 'auto') (Array.isArray(s.autoTypes) ? s.autoTypes : ALL_TYPES).forEach((t) => out.add(t));
+    else out.add(f?.type);
   }
   return ALL_TYPES.filter((t) => out.has(t));
 }
@@ -100,12 +101,19 @@ export function sourceTypes(s) {
 // Kaynakta kullanıcının seçtiği türler (seçim yoksa hepsi).
 export const enabledTypes = (s) => {
   const avail = sourceTypes(s);
-  return Array.isArray(s.types) ? avail.filter((t) => s.types.includes(t)) : avail;
+  return Array.isArray(s?.types) ? avail.filter((t) => s.types.includes(t)) : avail;
 };
 
 // Ekranda gösterilecek kısa adres: GitHub ham dosyaları için depo adresi, diğerleri için alan adı.
+// Adres yoksa, ayrıştırılamıyorsa ya da web adresi değilse '' döner (tek bozuk kaynak sayfayı boş bırakıyordu).
 export function sourceHome(s) {
-  const u = new URL(s.feeds[0].url);
+  let u;
+  try {
+    u = new URL(s.feeds[0].url);
+  } catch {
+    return '';
+  }
+  if (u.protocol !== 'https:' && u.protocol !== 'http:') return '';
   if (u.hostname === 'raw.githubusercontent.com') {
     const [, user, repo] = u.pathname.split('/');
     return `https://github.com/${user}/${repo}`;

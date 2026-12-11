@@ -14,10 +14,21 @@ export function createStore(onChange) {
   const st = { proxies: new Map(), settings: {}, sources: [], active: {}, connecting: null, job: null, realIp: null, logs: [], control: '', ready: false };
   let port = null;
   let lastSeen = 0;
+  let retry = 0;
+  // Tek yeniden bağlanma yolu: her çağrı bekleyen yeniden bağlanmayı iptal eder ve önceki bağlantıyı kapatır.
+  // (Servis çalışanı yeniden başlayınca 500 ms'lik bekleme içine düşen bir yoklama ikinci bir canlı bağlantı
+  // açıyor, ondan sonra her güncelleme iki kez uygulanıyordu.)
   const connect = () => {
-    port = chrome.runtime.connect({ name: 'ui' });
+    clearTimeout(retry);
+    const old = port;
+    port = null;
+    try {
+      old?.disconnect();
+    } catch {}
+    const me = (port = chrome.runtime.connect({ name: 'ui' }));
     lastSeen = Date.now();
-    port.onMessage.addListener((msg) => {
+    me.onMessage.addListener((msg) => {
+      if (me !== port) return; // bırakılmış bağlantıdan geç kalan mesaj
       lastSeen = Date.now();
       if (msg.type === 'pong') return;
       if (msg.type === 'full') {
@@ -27,7 +38,7 @@ export function createStore(onChange) {
       } else if (msg.type === 'patch') {
         for (const p of msg.proxies) st.proxies.set(p.id, p);
         for (const id of msg.removed) st.proxies.delete(id);
-        Object.assign(st, { job: msg.job, active: msg.active, connecting: msg.connecting, realIp: msg.realIp, sync: msg.sync });
+        Object.assign(st, { job: msg.job, active: msg.active, connecting: msg.connecting, realIp: msg.realIp, sync: msg.sync, control: msg.control ?? st.control });
         st.logs.push(...msg.logs);
         if (st.logs.length > 500) st.logs.splice(0, st.logs.length - 500);
         onChange({ full: false, changed: msg.proxies.length > 0 || msg.removed.length > 0, logs: msg.logs });
@@ -36,20 +47,16 @@ export function createStore(onChange) {
         onChange({ full: false, changed: false, logs: [], sources: true });
       }
     });
-    // Servis çalışanı yeniden başlarsa bağlantıyı yenile.
-    port.onDisconnect.addListener(() => setTimeout(connect, 500));
+    // Servis çalışanı yeniden başlarsa bağlantıyı yenile (kopan bağlantı hâlâ geçerli olansa).
+    me.onDisconnect.addListener(() => {
+      if (me === port) retry = setTimeout(connect, 500);
+    });
   };
   connect();
   // Bağlantı bazen onDisconnect olmadan kopar (Edge for Android'de kurulumda açılan sayfa hiç güncelleme
   // almadı). 10 sn'de bir yokla; 25 sn'dir yanıt yoksa yeniden bağlan ve tam durumu yeniden al.
   setInterval(() => {
-    if (Date.now() - lastSeen > 25000) {
-      try {
-        port.disconnect();
-      } catch {}
-      connect();
-      return;
-    }
+    if (Date.now() - lastSeen > 25000) return connect();
     try {
       port.postMessage({ type: 'ping' });
     } catch {
@@ -86,20 +93,24 @@ export const logText = (l) => (l.key ? t(l.key, l.params) : l.msg || '');
 
 // Bölge adları seçili dilde (Intl). Bayrak: bölge göstergesi harfleri; Windows'ta
 // "Twemoji Country Flags" fontu (common.css) bunları bayrak olarak çizer.
+// Ülke kodu dışarıdan gelir (konum servisi, senkron): metin değilse yok sayılır. Bir proxy'deki dizi ya da sayı
+// burada hata fırlatıp tüm listeyi boş bırakıyordu.
 const regionCache = {};
 export function countryName(p) {
-  if (!p.country) return '';
+  const cc = p?.country;
+  if (!cc || typeof cc !== 'string') return '';
+  const own = typeof p.countryName === 'string' ? p.countryName : '';
   const lang = getLang();
   try {
     regionCache[lang] ||= new Intl.DisplayNames([lang], { type: 'region' });
-    return regionCache[lang].of(p.country) || p.countryName || p.country;
+    return regionCache[lang].of(cc) || own || cc;
   } catch {
-    return p.countryName || p.country;
+    return own || cc;
   }
 }
 
 export function flag(cc) {
-  if (!cc || !/^[A-Za-z]{2}$/.test(cc)) return '';
+  if (typeof cc !== 'string' || !/^[A-Za-z]{2}$/.test(cc)) return '';
   return String.fromCodePoint(...[...cc.toUpperCase()].map((c) => 0x1f1e6 + c.charCodeAt(0) - 65));
 }
 
@@ -131,7 +142,16 @@ export function uptime(p) {
   return n ? Math.round(((p.ok || 0) * 100) / n) : null;
 }
 
-export const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
+export const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+
+// Tür adı büyük harfle ("HTTP"). Tür metin değilse (bozuk kayıt) boş döner; liste çizimi yarıda kalmasın.
+export const typeName = (p) => (typeof p.type === 'string' ? p.type.toUpperCase() : '');
+
+// Bağlantı sorununun metni. 'control' / 'apply' / 'pac' kodlarında sorun proxy'de değil tarayıcının proxy ayarındadır:
+// "yanıt vermiyor" ya da "başka bir proxy deneyin" demek yanıltır, yalnızca hatanın kendisi yazılır.
+const SETTING_ERRORS = ['control', 'apply', 'pac'];
+export const failText = (code, key = 'conn.noResp', params = {}) =>
+  SETTING_ERRORS.includes(code) ? '⚠ ' + errorText(code) : t(key, { ...params, err: errorText(code) });
 
 export function toast(msg, kind = 'info', ms = 3200) {
   let box = document.getElementById('toasts');
@@ -170,7 +190,7 @@ export async function connectWithFeedback(store, p, onState) {
     const sw = r.switchedTo && store.proxies.get(r.switchedTo);
     if (r.ok && sw) toast(t('toast.switched', { from: addr(p), to: addr(sw), ms: r.ms }), 'ok', 5000);
     else if (r.ok) toast(t('toast.connected', { addr: addr(p), ms: r.ms }), 'ok');
-    else toast(t('toast.connectedNoResp', { addr: addr(p), err: errorText(r.error) }), 'err', 5000);
+    else toast(failText(r.error, 'toast.connectedNoResp', { addr: addr(p) }), 'err', 5000);
     return r;
   } catch (e) {
     toast(t(e.message), 'err');

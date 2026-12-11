@@ -1,0 +1,282 @@
+// Manifest ve yayın hattı kuralları. Her test, koruduğu denetim bulgusunun numarasıyla başlar:
+//  K6:  yönetici sayfasına sızan bir HTML parçası (IP sorgusunun yanıtı; K10'da senkronla gelen kaynak alanı)
+//       çerçeve yükleyebiliyor, form gönderebiliyor, uzak resim ve stil dosyası çekebiliyordu. Asıl düzeltme
+//       değerlerin kaçışlanmasıdır; eklenti sayfalarının içerik politikası (CSP) ikinci savunma hattıdır.
+//  K37: yayın iş akışında belirteç her işe yazma izniyle, mağaza gizli değerleri işin tüm adımlarına veriliyordu;
+//       elle çalıştırmada her dal yayınlanabiliyor, adım çıktıları betik metnine gömülüyordu.
+//  K38: Chrome Web Store'a yüklenen paketin işlenmesi beklenmeden ve sonucu denetlenmeden yayın isteği gönderiliyordu.
+// İzin listesi testi bir bulguya değil, izinlerin fark edilmeden artmasına karşıdır.
+// Bir kuralı bilerek değiştiriyorsanız testi de gerekçesiyle birlikte güncelleyin.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import vm from 'node:vm';
+import { readFileSync, readdirSync } from 'node:fs';
+import { firefoxManifest, operaManifest } from '../tools/build-zip.mjs';
+
+const at = (p) => new URL(p, import.meta.url);
+const read = (p) => readFileSync(at(p), 'utf8').replace(/\r\n/g, '\n');
+const src = JSON.parse(read('../extension/manifest.json'));
+
+// ---------------------------------------------------------------- sayfa politikası (CSP)
+
+// "ad kaynak kaynak; …" → { ad: [kaynaklar] }
+const parseCsp = (policy) =>
+  Object.fromEntries(policy.split(';').map((d) => d.trim().split(/\s+/)).filter(([name]) => name).map(([name, ...sources]) => [name.toLowerCase(), sources]));
+
+test('K6: sayfa politikası (MV3): betik yalnızca paketten; eval, satır içi betik ve uzak kaynak yok', () => {
+  const policy = src.content_security_policy?.extension_pages;
+  assert.equal(typeof policy, 'string', 'manifest.json: content_security_policy.extension_pages yok');
+  const csp = parseCsp(policy);
+  const expected = {
+    'script-src': ["'self'"],
+    'object-src': ["'none'"],
+    'base-uri': ["'none'"],
+    'form-action': ["'none'"],
+    'frame-src': ["'none'"],
+    'img-src': ["'self'", 'data:'],
+    'font-src': ["'self'"],
+    // Stil dosyaları yalnızca paketten; satır içi yalnızca style="" özniteliği (sayfalar satır konumu ve çubuk
+    // genişliği için kullanır). Sızan bir <style> öğesi böylece uygulanmaz (sayfayı baştan giydirip sahte bir
+    // arayüz gösteremez).
+    'style-src': ["'self'"],
+    'style-src-attr': ["'unsafe-inline'"],
+  };
+  for (const [name, sources] of Object.entries(expected)) assert.deepEqual(csp[name], sources, name);
+  assert.ok(!/unsafe-eval/i.test(policy), "'unsafe-eval' (ve 'wasm-unsafe-eval') eklenmemeli");
+  // Sonradan eklenen bir yönerge de (ör. script-src-elem https://…) politikayı gevşetemesin: paket dışı kaynak yok,
+  // 'unsafe-inline' yalnızca stil özniteliğinde (style-src-attr), data: yalnızca resimde.
+  for (const [name, sources] of Object.entries(csp)) {
+    for (const s of sources) {
+      const ok = s === "'self'" || s === "'none'" || (name === 'style-src-attr' && s === "'unsafe-inline'") || (name === 'img-src' && s === 'data:');
+      assert.ok(ok, `${name} ${s}: izin verilmeyen kaynak`);
+    }
+  }
+  // default-src ve connect-src bilerek yok: servis çalışanı aynı politikayla çalışır ve liste sitelerine, test
+  // adreslerine, kullanıcının eklediği her adrese fetch atabilmelidir. İkisinden biri eklenirse indirme ve test durur.
+  assert.equal(csp['default-src'], undefined, 'default-src eklenmemeli (fetch kısıtlanır)');
+  assert.equal(csp['connect-src'], undefined, 'connect-src eklenmemeli (fetch kısıtlanır)');
+});
+
+test('K6: Firefox (MV2) ve Opera paketleri aynı politikayı taşır', () => {
+  // MV2'de politika nesne değil düz metindir.
+  assert.equal(firefoxManifest(src).content_security_policy, src.content_security_policy.extension_pages);
+  assert.deepEqual(operaManifest(src).content_security_policy, src.content_security_policy);
+});
+
+// Politika satır içi betiği ve olay özniteliklerini sessizce engeller (sayfa açılır ama düğme çalışmaz);
+// böyle bir kod eklenirse tarayıcıda fark edilmeden önce burada yakalanır.
+test('K6: eklenti sayfaları politikaya uyar: satır içi betik, olay özniteliği, çerçeve ve uzak kaynak yok', () => {
+  const dir = at('../extension/');
+  const pages = readdirSync(dir).filter((f) => f.endsWith('.html'));
+  assert.ok(pages.includes('manager.html') && pages.includes('popup.html'));
+  for (const f of pages) {
+    const html = read(`../extension/${f}`).replace(/<!--[\s\S]*?-->/g, '');
+    for (const [, attrs, body] of html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)) {
+      assert.match(attrs, /\ssrc="[^"]+"/, `${f}: satır içi betik (script-src 'self' engeller)`);
+      assert.equal(body.trim(), '', `${f}: satır içi betik (script-src 'self' engeller)`);
+    }
+    assert.ok(!/<[a-z][^<>]*\son[a-z]+\s*=/i.test(html), `${f}: olay özniteliği (onclick=…) engellenir; addEventListener kullanın`);
+    assert.ok(!/<(?:iframe|frame|object|embed|base)\b/i.test(html), `${f}: çerçeve, nesne ya da <base> politikayla engellenir`);
+    // Sayfalar yalnızca paketteki dosyaları yükler (politikanın izin verdiği tek istisna: data: resimler).
+    for (const [tag, name] of html.matchAll(/<(script|link|img|audio|video|source|track)\b[^>]*>/gi)) {
+      const url = /\s(?:src|href)\s*=\s*["']?\s*([^"'\s>]*)/i.exec(tag)?.[1] || '';
+      const outside = /^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(url) && !(name.toLowerCase() === 'img' && /^data:/i.test(url));
+      assert.ok(!outside, `${f}: paket dışı kaynak: ${tag}`);
+    }
+  }
+  // Betiklerin innerHTML ile ürettiği HTML için de aynı kural.
+  const scripts = [...readdirSync(dir).filter((f) => f.endsWith('.js')), ...readdirSync(at('../extension/lib/')).map((f) => `lib/${f}`)];
+  for (const f of scripts) {
+    const m = /<[a-z][a-z0-9-]*(?=\s)[^<>\n]*\son[a-z]+\s*=\s*["'\\$]/i.exec(read(`../extension/${f}`));
+    assert.equal(m, null, `${f}: üretilen HTML'de olay özniteliği (${m?.[0]}) engellenir; addEventListener kullanın`);
+  }
+});
+
+// ---------------------------------------------------------------- izinler
+
+// Listeler bugünkü hâliyle sabitlenir: yeni bir izin kullanıcıya yeni bir uyarı, mağazalara yeni bir inceleme
+// demektir ve bilinçli bir karar olmalıdır (gerekçesi store/LISTING.md → İzin gerekçeleri'ne yazılır).
+test('İzin listeleri değişmedi (Chrome/Edge/Opera ve Firefox)', () => {
+  assert.deepEqual(src.permissions, ['proxy', 'storage', 'unlimitedStorage', 'alarms', 'webRequest', 'webRequestAuthProvider', 'identity']);
+  assert.deepEqual(src.optional_permissions, ['privacy']);
+  assert.deepEqual(src.host_permissions, ['<all_urls>']);
+  const op = operaManifest(src);
+  assert.deepEqual([op.permissions, op.optional_permissions, op.host_permissions], [src.permissions, src.optional_permissions, src.host_permissions]);
+  const ff = firefoxManifest(src);
+  assert.deepEqual(ff.permissions, ['proxy', 'storage', 'unlimitedStorage', 'alarms', 'webRequest', 'webRequestBlocking', 'identity', '<all_urls>']);
+  assert.deepEqual(ff.optional_permissions, ['privacy']);
+  assert.deepEqual(ff.browser_specific_settings.gecko.data_collection_permissions, { required: ['none'], optional: ['authenticationInfo'] });
+  // Eklenti web sayfalarına betik sokmaz, dosyalarını sayfalara açmaz ve sayfalardan ileti kabul etmez.
+  for (const m of [src, ff]) {
+    for (const key of ['content_scripts', 'web_accessible_resources', 'externally_connectable', 'optional_host_permissions']) assert.equal(m[key], undefined, key);
+  }
+});
+
+// ---------------------------------------------------------------- GitHub iş akışları
+// Bağımlılıksız, girintiye dayalı küçük bir okuyucu (iş akışları 2 boşlukla girintilidir).
+
+const workflow = (f) => read(`../.github/workflows/${f}`).split('\n').filter((l) => !/^\s*#/.test(l)).join('\n');
+
+// "anahtar:" satırının altındaki, ondan daha içeride kalan satırlar.
+function block(yml, key, pad = '') {
+  const m = new RegExp(`^${pad}${key}:[^\\n]*\\n((?:${pad} +[^\\n]*(?:\\n|$)| *\\n)*)`, 'm').exec(yml);
+  return m ? m[1] : '';
+}
+
+const pairs = (text) => Object.fromEntries([...text.matchAll(/^ *([\w-]+): *([^\s#]+)/gm)].map((m) => [m[1], m[2]]));
+
+function jobsOf(yml) {
+  const out = {};
+  let cur = null;
+  for (const line of block(yml, 'jobs').split('\n')) {
+    const m = /^ {2}([\w-]+):\s*$/.exec(line);
+    if (m) out[(cur = m[1])] = '';
+    else if (cur) out[cur] += line + '\n';
+  }
+  return out;
+}
+
+// İşin adımlardan önceki kısmı (if, env, permissions…) ve adımları.
+const headOf = (job) => job.split(/^(?= {6}- )/m)[0];
+const stepsOf = (job) => job.split(/^(?= {6}- )/m).slice(1);
+
+// Adımın kabuk betiği: "run: komut" ya da "run: |" bloğu.
+function runOf(step) {
+  const lines = step.split('\n');
+  const i = lines.findIndex((l) => /^\s*(?:- )?run:/.test(l));
+  if (i < 0) return '';
+  const [, pad, rest] = /^(\s*(?:- )?)run:\s*(.*)$/.exec(lines[i]);
+  if (!/^[|>]/.test(rest)) return rest;
+  const out = [];
+  for (const l of lines.slice(i + 1)) {
+    if (l.trim() && l.search(/\S/) <= pad.length) break;
+    out.push(l);
+  }
+  return out.join('\n');
+}
+
+const count = (text, re) => (text.match(re) || []).length;
+
+test('K37: iş akışları: belirteç varsayılan olarak salt okunur, yazma izni yalnızca gereken işte', () => {
+  const writes = {};
+  for (const f of ['ci.yml', 'release.yml']) {
+    const yml = workflow(f);
+    assert.deepEqual(pairs(block(yml, 'permissions')), { contents: 'read' }, `${f}: üst düzey permissions`);
+    assert.ok(!/write-all/.test(yml), `${f}: write-all`);
+    writes[f] = Object.entries(jobsOf(yml)).flatMap(([name, job]) =>
+      Object.entries(pairs(block(headOf(job), 'permissions', '    ')))
+        .filter(([, level]) => level !== 'read' && level !== 'none')
+        .map(([scope, level]) => `${name}: ${scope} ${level}`),
+    );
+  }
+  // release: etiket ve GitHub Release oluşturur; opera: hatırlatma issue'su açar. Başka hiçbir iş yazamaz.
+  assert.deepEqual(writes, { 'ci.yml': [], 'release.yml': ['release: contents write', 'opera: issues write'] });
+});
+
+test('K37: iş akışları: mağaza gizli değerleri yalnızca tools/publish.mjs adımına verilir', () => {
+  assert.equal(count(workflow('ci.yml'), /secrets\./g), 0, 'ci.yml gizli değer kullanmamalı (çatallardan gelen PR kodu çalışır)');
+  const yml = workflow('release.yml');
+  let seen = 0;
+  for (const [name, job] of Object.entries(jobsOf(yml))) {
+    // İş düzeyindeki env'i aynı işteki her adım ve her eylem (actions/checkout…) görür.
+    assert.equal(count(headOf(job), /secrets\./g), 0, `${name}: gizli değer iş düzeyinde tanımlanmamalı`);
+    for (const step of stepsOf(job)) {
+      const n = count(step, /secrets\./g);
+      if (!n) continue;
+      seen += n;
+      assert.ok(!/^\s*(?:- )?uses:/m.test(step), `${name}: gizli değer bir eyleme verilmemeli`);
+      // Tek komut: publish.mjs ve bağımsız değişkenleri (başka komut, boru ya da $(…) yok).
+      assert.match(runOf(step), /^node tools\/publish\.mjs (?:chrome|edge|firefox)(?: [\w"$.\/-]+)+$/, `${name}: gizli değer yalnızca publish.mjs adımında olmalı`);
+    }
+  }
+  assert.ok(seen > 0);
+  assert.equal(seen, count(yml, /secrets\./g), 'gizli değer bir adımın dışında kullanılıyor');
+});
+
+test('K37: iş akışları: betik metnine ${{ … }} gömülmez, değerler ortam değişkeniyle verilir', () => {
+  for (const f of ['ci.yml', 'release.yml']) {
+    const yml = workflow(f);
+    const scripts = Object.values(jobsOf(yml)).flatMap(stepsOf).map(runOf).filter(Boolean);
+    assert.ok(scripts.length > 0, f);
+    for (const s of scripts) assert.ok(!s.includes('${{'), `${f}: ${s.trim().split('\n').find((l) => l.includes('${{'))}`);
+    // Okuyucu bütün betikleri gördü mü? Dosyadaki "run:" sayısı bulunan betik sayısına eşit olmalı.
+    assert.equal(count(yml, /^\s*(?:- )?run:/gm), scripts.length, `${f}: okunamayan run adımı var`);
+  }
+});
+
+test('K37: iş akışları: yayın işleri yalnızca main dalında çalışır', () => {
+  const jobs = jobsOf(workflow('release.yml'));
+  for (const name of ['release', 'chrome', 'edge', 'firefox', 'opera']) assert.ok(jobs[name], `${name} işi yok`);
+  // Yalnızca test her dalda çalışır. Elle çalıştırmada (workflow_dispatch) başka bir dal seçilirse o dalın kodu
+  // yayınlanmasın, anahtar sınaması da mağaza anahtarlarını o dalın koduna vermesin.
+  for (const [name, job] of Object.entries(jobs)) {
+    if (name === 'test') continue;
+    const cond = /^ {4}if: *(.*)$/m.exec(headOf(job))?.[1] || '';
+    assert.ok(cond.includes("github.ref == 'refs/heads/main'"), `${name}: if koşulunda github.ref == 'refs/heads/main' yok (${cond || 'koşul yok'})`);
+  }
+});
+
+// ---------------------------------------------------------------- Chrome Web Store yükleme yoklaması
+// tools/publish.mjs çalıştırılmaz ve içe aktarılmaz (mağazaya yükleme yapan araçtır, içe aktarılınca da çalışır):
+// chrome() ile kullandığı check() ve chromeAuth() işlevlerinin kaynak metni dosyadan alınıp ayrı bir bağlamda,
+// sahte fetch ile denenir. O bağlamda ağ, dosya ve ortam değişkeni yoktur; beklemeler (sleep) atlanır.
+// statuses: fetchStatus'un sırayla döndürdüğü lastAsyncUploadState değerleri (sonuncusu yinelenir).
+async function publishChrome(uploadState, statuses = []) {
+  const source = read('../tools/publish.mjs');
+  const fn = (name) => {
+    const m = new RegExp(`^async function ${name}\\([^)]*\\) \\{\\n[\\s\\S]*?\\n\\}\\n`, 'm').exec(source);
+    assert.ok(m, `tools/publish.mjs: ${name}() bulunamadı (işlev yeniden adlandırıldıysa bu testi de güncelleyin)`);
+    return m[0];
+  };
+  const calls = [];
+  const queue = [...statuses];
+  const item = { name: 'publishers/p/items/e', itemId: 'e' };
+  const ctx = vm.createContext({
+    env: { CWS_CLIENT_ID: 'x', CWS_CLIENT_SECRET: 'x', CWS_REFRESH_TOKEN: 'x', CWS_PUBLISHER_ID: 'p', CWS_EXTENSION_ID: 'e' },
+    CWS_VARS: [],
+    missing: () => [],
+    sleep: async () => {},
+    console: { log() {} },
+    URLSearchParams,
+    fetch: async (url) => {
+      url = String(url);
+      const kind = url.includes('oauth2.googleapis.com/token') ? 'token' : url.endsWith(':upload') ? 'upload' : url.endsWith(':fetchStatus') ? 'status' : url.endsWith(':publish') ? 'publish' : url;
+      calls.push(kind);
+      const body = {
+        token: () => ({ access_token: 't' }),
+        upload: () => ({ ...item, uploadState }),
+        // Gerçek fetchStatus yanıtında uploadState alanı yoktur.
+        status: () => ({ ...item, lastAsyncUploadState: queue.length > 1 ? queue.shift() : queue[0] }),
+        publish: () => ({ ...item, state: 'PENDING_REVIEW' }),
+      }[kind];
+      if (!body) throw new Error('beklenmeyen istek: ' + url);
+      return { ok: true, status: 200, text: async () => JSON.stringify(body()) };
+    },
+  });
+  const chrome = vm.runInContext(`${fn('check')}${fn('chromeAuth')}${fn('chrome')}chrome`, ctx);
+  const error = await chrome('zip').then(() => null, (e) => String(e?.message || e));
+  return { calls, error };
+}
+
+test('K38: Chrome yüklemesi: paket işlenirken beklenir, yayın isteği yalnızca yükleme tamamlanınca gönderilir', async () => {
+  const r = await publishChrome('IN_PROGRESS', ['IN_PROGRESS', 'IN_PROGRESS', 'SUCCEEDED']);
+  assert.deepEqual(r, { calls: ['token', 'upload', 'status', 'status', 'status', 'publish'], error: null });
+  // Hemen biten yüklemede yoklama yapılmaz.
+  assert.deepEqual(await publishChrome('SUCCEEDED'), { calls: ['token', 'upload', 'publish'], error: null });
+});
+
+test('K38: Chrome yüklemesi: başarısız, kaydı bulunamayan, bitmeyen ya da durumu bilinmeyen yükleme yayınlanmaz', async () => {
+  for (const [uploadState, statuses, polls] of [
+    ['IN_PROGRESS', ['FAILED'], 1],
+    ['IN_PROGRESS', ['IN_PROGRESS', 'NOT_FOUND'], 2],
+    ['IN_PROGRESS', ['IN_PROGRESS'], 30], // zaman aşımı
+    ['IN_PROGRESS', [null], 1], // alan hiç gelmedi
+    ['FAILED', [], 0],
+    [null, [], 0],
+  ]) {
+    const r = await publishChrome(uploadState, statuses);
+    const what = `${uploadState} → ${statuses.join(', ')}`;
+    assert.deepEqual(r.calls, ['token', 'upload', ...Array(polls).fill('status')], what);
+    assert.match(String(r.error), /^Chrome yüklemesi/, what);
+  }
+});

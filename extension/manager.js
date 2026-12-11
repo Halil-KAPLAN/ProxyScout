@@ -1,14 +1,14 @@
 import { initLang, applyI18n, num, locale } from './lib/i18n.js';
 import {
   createStore, send, run, toast, t, errorText, CATEGORIES, anonText, statusText, phaseText, logText,
-  countryName, flag, ago, latencyClass, addr, uptime, esc, connectWithFeedback, isUsable, isHttpOnly,
+  countryName, flag, ago, latencyClass, addr, uptime, esc, connectWithFeedback, isUsable, isHttpOnly, typeName, failText,
 } from './lib/ui.js';
 import { icon } from './lib/icons.js';
 import { formatProxy } from './lib/parse.js';
-import { cleanSiteEntry } from './lib/pac.js';
+import { collectSettings, fieldMatches, shownSetting } from './lib/settings.js';
 import { sourceTypes, enabledTypes, sourceHome } from './lib/sources.js';
 import { siteInfo, siteList, normalizeSiteUrl, shortMs } from './lib/sites.js';
-import { IS_FIREFOX, credsSyncAllowed, requestCredsSync, storeReviewUrl } from './lib/platform.js';
+import { IS_FIREFOX, credsSyncAllowed, requestCredsSync, storeReviewUrl, incognitoAllowed } from './lib/platform.js';
 
 const langSetting = await initLang();
 if (IS_FIREFOX) document.querySelector('[data-i18n="set.syncChrome"]')?.setAttribute('data-i18n', 'set.syncFirefox');
@@ -188,7 +188,7 @@ const collator = new Intl.Collator(locale());
 const SORTS = {
   fav: (a, b) => (b.fav ? 1 : 0) - (a.fav ? 1 : 0),
   addr: (a, b) => ipNum(a.host) - ipNum(b.host) || a.port - b.port,
-  type: (a, b) => a.type.localeCompare(b.type),
+  type: (a, b) => typeName(a).localeCompare(typeName(b)),
   status: (a, b) => statusRank(a) - statusRank(b) || nullLast(a.latency, b.latency, (x, y) => x - y),
   anon: (a, b) => nullLast(anonRank[a.anon], anonRank[b.anon], (x, y) => x - y),
   ssl: (a, b) => sslRank(a.ssl) - sslRank(b.ssl) || (a.sslMs ?? 1e9) - (b.sslMs ?? 1e9),
@@ -198,7 +198,7 @@ const SORTS = {
   country: (a, b) => nullLast(a.country, b.country, () => collator.compare(countryName(a), countryName(b))),
   uptime: (a, b) => nullLast(uptime(a), uptime(b), (x, y) => y - x),
   lastCheck: (a, b) => (b.lastCheck || 0) - (a.lastCheck || 0),
-  source: (a, b) => (a.source || '').localeCompare(b.source || ''),
+  source: (a, b) => String(a.source || '').localeCompare(String(b.source || '')),
 };
 
 function computeVisible() {
@@ -226,6 +226,8 @@ function computeVisible() {
   }
   ui.order = new Map(out.map((p, i) => [p.id, i]));
   ui.visible = out;
+  // Görünümden çıkan satır seçili kalmaz: Sil / Test et / Ölülere taşı görülmeyen satıra uygulanmasın.
+  for (const id of ui.selected) if (!ui.order.has(id)) ui.selected.delete(id);
 }
 
 let pending = false;
@@ -265,12 +267,15 @@ function renderCats() {
 }
 
 $('.side').addEventListener('click', (e) => {
-  const a = e.target.closest('a');
+  // Yalnızca kategori ve görünüm bağlantıları. Kenar çubuğundaki başka bir bağlantı (mağaza değerlendirme notu) burada
+  // yakalanınca açılmıyor, tanımsız bir görünüme geçilip sayfanın içeriği boş kalıyordu.
+  const a = e.target.closest('a[data-cat], a[data-view]');
   if (!a) return;
   e.preventDefault();
   if (a.dataset.cat) {
     ui.cat = a.dataset.cat;
     ui.selected.clear();
+    ui.anchor = null;
     resort();
     showView('list');
     $('#tbody').scrollTop = 0;
@@ -318,6 +323,7 @@ let lastRowsHtml = '';
 const rowsEl = $('#rows');
 const sourceName = (id) => (id === 'manual' ? t('src.manual') : store.sources.find((s) => s.id === id)?.name || id || '');
 
+// Proxy alanları dışarıdan gelir (liste, test edilen proxy'nin yanıtı, senkron): satıra giren her değer kaçışlanır.
 function rowHtml(p, i) {
   const isActive = store.active.id === p.id && store.active.enabled;
   const isConnecting = store.connecting === p.id;
@@ -325,11 +331,11 @@ function rowHtml(p, i) {
     ? `<span class="chip checking">${t('status.checking')}</span>`
     : isHttpOnly(p)
       ? `<span class="chip httponly" title="${esc(t('cat.httpOnly.hint'))}">${t('status.httpOnly')}</span>`
-      : `<span class="chip ${p.status}">${statusText(p.status)}</span>`;
+      : `<span class="chip ${esc(p.status)}">${esc(statusText(p.status))}</span>`;
   const up = uptime(p);
   const ssl =
     p.status !== 'alive' ? ''
-    : p.ssl === true ? `<span class="ssl-yes" title="${esc(t('row.sslMs'))}">✓ ${p.sslMs != null ? p.sslMs + ' ms' : ''}</span>`
+    : p.ssl === true ? `<span class="ssl-yes" title="${esc(t('row.sslMs'))}">✓ ${p.sslMs != null ? esc(p.sslMs) + ' ms' : ''}</span>`
     : p.ssl === false ? `<span class="ssl-no">${t('ssl.no')}</span>`
     : '<span class="ssl-no">?</span>';
   const title = p.error ? t('row.lastErr', { err: errorText(p.error) }) : p.sslError && p.ssl === false ? t('row.httpsErr', { err: errorText(p.sslError) }) : '';
@@ -345,11 +351,11 @@ function rowHtml(p, i) {
   return `<div class="row ${ui.selected.has(p.id) ? 'sel' : ''} ${isActive ? 'active' : ''} ${isConnecting ? 'connecting' : ''}" data-i="${i}" data-id="${esc(p.id)}" style="top:${i * ROW_H}px" title="${esc(title)}">
     <div><button class="fav ${p.fav ? 'on' : ''}" data-fav title="${t('row.fav')}">${icon('star')}</button></div>
     <div class="addr">${esc(addr(p))}${p.user ? `<span class="lock" title="${t('row.auth')}">🔒</span>` : ''}</div>
-    <div><span class="tag ${p.type}">${p.type.toUpperCase()}</span></div>
+    <div><span class="tag ${esc(p.type)}">${esc(typeName(p))}</span></div>
     <div>${st}</div>
-    <div>${p.status === 'alive' ? anonText(p.anon) : p.status === 'dead' ? `<span class="err">${esc(errorText(p.error))}</span>` : ''}</div>
+    <div>${p.status === 'alive' ? esc(anonText(p.anon)) : p.status === 'dead' ? `<span class="err">${esc(errorText(p.error))}</span>` : ''}</div>
     <div>${ssl}</div>
-    <div class="lat ${latencyClass(p.latency)}">${p.latency != null ? p.latency + ' ms' : ''}</div>
+    <div class="lat ${latencyClass(p.latency)}">${p.latency != null ? esc(p.latency) + ' ms' : ''}</div>
     <div title="${esc(geoTitle)}">${p.country ? `<span class="flag">${flag(p.country)}</span>${esc(countryName(p))}${p.city ? `<span class="city">, ${esc(p.city)}</span>` : ''}` : ''}</div>
     <div>${up == null ? '' : `<span class="upbar"><i><b style="width:${up}%"></b></i>${up}%</span>`}</div>
     <div class="muted">${p.lastCheck ? ago(p.lastCheck) : '—'}</div>
@@ -385,7 +391,7 @@ function renderRows() {
         ? `<b>${t('empty.none.title')}</b><span>${t('empty.none.text')}</span><button class="btn primary" id="emptyDl">${icon('download')}<span>${t('tb.download')}</span></button>`
         : `<b>${t('empty.filter.title')}</b><span>${t('empty.filter.text')}</span>`;
     $('#emptyDl')?.addEventListener('click', download);
-    $('#emptyImp')?.addEventListener('click', () => $('#importDlg').showModal());
+    $('#emptyImp')?.addEventListener('click', openImport);
     $('#emptyList')?.addEventListener('click', goAddMineList);
   }
   for (const d of $('#thead').children) {
@@ -490,17 +496,19 @@ rowsEl.addEventListener('click', (e) => {
     const ids = ui.selected.has(p.id) ? [...ui.selected] : [p.id];
     return void run('markDead', { ids }, (n) => t('toast.markedDead', { n: num(n) }));
   }
+  // Shift+tık aralığı çapanın (son tıklanan satırın) kimliğinden hesaplanır. Saklanan satır numarası, liste yeniden
+  // sıralanınca ya da süzülünce başka bir proxy'yi gösteriyor, liste kısaldıysa hiçbir satıra denk gelmiyordu.
   const i = +row.dataset.i;
-  if (e.shiftKey && ui.anchor != null) {
-    const [a, b] = [Math.min(ui.anchor, i), Math.max(ui.anchor, i)];
+  const a = e.shiftKey && ui.anchor != null ? ui.visible.findIndex((x) => x.id === ui.anchor) : -1;
+  if (a !== -1) {
     if (!e.ctrlKey) ui.selected.clear();
-    for (let k = a; k <= b; k++) ui.selected.add(ui.visible[k].id);
+    for (let k = Math.min(a, i); k <= Math.max(a, i); k++) if (ui.visible[k]) ui.selected.add(ui.visible[k].id);
   } else if (e.ctrlKey || e.metaKey) {
     ui.selected.has(p.id) ? ui.selected.delete(p.id) : ui.selected.add(p.id);
-    ui.anchor = i;
+    ui.anchor = p.id;
   } else {
     ui.selected = new Set([p.id]);
-    ui.anchor = i;
+    ui.anchor = p.id;
   }
   renderRows();
   renderCounts();
@@ -537,8 +545,11 @@ function toggleConnect(p) {
 document.addEventListener('keydown', (e) => {
   if (ui.view !== 'list' || e.target.closest('input, textarea, select, dialog')) return;
   if (e.key === 'Delete' && ui.selected.size) deleteMode('selected');
-  else if (e.key === 'Enter' && ui.selected.size === 1) connectTo(store.proxies.get([...ui.selected][0]));
-  else if (e.key === 'a' && (e.ctrlKey || e.metaKey)) {
+  else if (e.key === 'Enter' && ui.selected.size === 1) {
+    // Seçili proxy bu arada silinmiş olabilir (başka sekme, liste yenilemesi, senkron).
+    const p = store.proxies.get([...ui.selected][0]);
+    if (p) connectTo(p);
+  } else if (e.key === 'a' && (e.ctrlKey || e.metaKey)) {
     e.preventDefault();
     ui.selected = new Set(ui.visible.map((p) => p.id));
     renderRows();
@@ -595,12 +606,16 @@ $('#menuCopy').addEventListener('click', async (e) => {
     a.download = `proxyscout-${what === 'file-mine' ? 'my-proxies' : 'proxies'}-${new Date().toISOString().slice(0, 10)}.txt`;
     a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 10000);
-    return toast(t('toast.saved', { n: num(list.length) }), 'ok');
+    // Yedek biçimi şifreleri de içerir; dosyada şifre varsa kullanıcıya söylenir.
+    return list.some((p) => p.user) ? toast(t('toast.savedAuth', { n: num(list.length) }), 'ok', 7000) : toast(t('toast.saved', { n: num(list.length) }), 'ok');
   }
   const list = what === 'selected' ? ui.visible.filter((p) => ui.selected.has(p.id)) : ui.visible;
   if (!list.length) return toast(t('toast.noCopy'), 'err');
-  await navigator.clipboard.writeText(list.map((p) => formatProxy(p, what === 'visible-scheme')).join('\n'));
-  toast(t('toast.copied', { n: num(list.length) }), 'ok');
+  // Panoya kullanıcı adı ve şifre yazılmaz: pano başka uygulamalara ve pano geçmişine açıktır, kopyalanan liste de
+  // çoğu zaman başkasıyla paylaşılır. Şifreli yedek için "dosyaya kaydet" vardır.
+  await navigator.clipboard.writeText(list.map((p) => formatProxy(p, what === 'visible-scheme', false)).join('\n'));
+  if (list.some((p) => p.user)) toast(t('toast.copiedNoAuth', { n: num(list.length) }), 'ok', 6000);
+  else toast(t('toast.copied', { n: num(list.length) }), 'ok');
 });
 
 $('#menuDelete').addEventListener('click', (e) => {
@@ -611,28 +626,50 @@ $('#menuDelete').addEventListener('click', (e) => {
 async function deleteMode(what) {
   if (what === 'selected') {
     if (!ui.selected.size) return toast(t('toast.selectFirst'), 'err');
-    const n = await run('delete', { ids: [...ui.selected] });
+    const ids = [...ui.selected];
+    // Bağlı proxy silinmez (arka plan atlar; silinseydi tarayıcı sessizce doğrudan bağlantıya dönerdi). Seçimdeyse
+    // kullanıcıya söylenir: yoksa "silindi" denip satır listede kalırdı.
+    const kept = !!store.active.enabled && ids.includes(store.active.id);
+    const n = await run('delete', { ids });
     ui.selected.clear();
-    return toast(t('toast.deleted', { n: num(n) }), 'ok');
+    ui.anchor = null;
+    renderRows();
+    renderCounts();
+    if (n || !kept) toast(t('toast.deleted', { n: num(n) }), 'ok');
+    if (kept) toast(t('toast.activeKept'), 'err', 5000);
+    return;
   }
   if (what === 'all' && !confirm(t('confirm.deleteAll'))) return;
   run('purge', { mode: what }, (n) => t('toast.deleted', { n: num(n) }));
 }
 
-$('#search').addEventListener('input', (e) => ((ui.search = e.target.value), resort(), dataChanged()));
-$('#fType').addEventListener('change', (e) => ((ui.type = e.target.value), resort(), dataChanged()));
-$('#fCountry').addEventListener('change', (e) => ((ui.country = e.target.value), resort(), dataChanged()));
+// Süzgeç değişince seçim sıfırlanır: artık görünmeyen satırlar seçili kalırsa Del ya da "Seçilenleri sil / test et"
+// kullanıcının görmediği proxy'lere de uygulanırdı.
+function filterChanged() {
+  ui.selected.clear();
+  ui.anchor = null;
+  resort();
+  dataChanged();
+}
+$('#search').addEventListener('input', (e) => ((ui.search = e.target.value), filterChanged()));
+$('#fType').addEventListener('change', (e) => ((ui.type = e.target.value), filterChanged()));
+$('#fCountry').addEventListener('change', (e) => ((ui.country = e.target.value), filterChanged()));
 $('#fSite').addEventListener('change', (e) => {
   ui.site = e.target.value;
   if (ui.site) (ui.sortKey = 'sites'), (ui.sortDir = 1);
-  resort();
-  dataChanged();
+  filterChanged();
 });
 
 // İçe aktarma
 const dlg = $('#importDlg');
-$('#btnImport').addEventListener('click', () => dlg.showModal());
-$('#btnImportM').addEventListener('click', () => dlg.showModal());
+// returnValue bir önceki kapanıştan kalır: başarılı bir içe aktarmadan sonra "Liste adresi ekle" düğmesi (Firefox'ta
+// Escape de) kutuya yazılan metni içe aktarıyordu. Bu yüzden pencere her açılışta sıfırlanır.
+function openImport() {
+  dlg.returnValue = '';
+  dlg.showModal();
+}
+$('#btnImport').addEventListener('click', openImport);
+$('#btnImportM').addEventListener('click', openImport);
 dlg.addEventListener('close', () => {
   if (dlg.returnValue !== 'ok') return;
   const f = $('#importForm');
@@ -651,7 +688,7 @@ $('#mainToggle').addEventListener('change', async (e) => {
     else {
       const p = store.proxies.get(store.active.id);
       if (r?.ok) toast(t('toast.connected', { addr: p ? addr(p) : '', ms: r.ms }), 'ok');
-      else if (r) toast(t('toast.connectedNoResp', { addr: p ? addr(p) : '', err: errorText(r.error) }), 'err', 5000);
+      else if (r) toast(failText(r.error, 'toast.connectedNoResp', { addr: p ? addr(p) : '' }), 'err', 5000);
     }
   } catch (err) {
     e.target.checked = !on;
@@ -719,15 +756,27 @@ async function leakCheck() {
   body.innerHTML = line('wait', t('leak.exit'), esc(t('leak.checking')));
   again.disabled = true;
   const blocked = on && (await webrtcBlocked());
-  const [ipr, rtc] = await Promise.all([send('checkIp', { real: true }).catch((e) => ({ error: e.message })), blocked ? [] : webrtcIps()]);
+  let fail = '';
+  const [res, rtc] = await Promise.all([send('checkIp', { real: true }).catch((e) => void (fail = e.message || 'e.ipFailed')), blocked ? [] : webrtcIps()]);
+  // Yanıt uzaktaki servislerin verdiği değerleri taşır: yalnızca bilinen alanlar, türü denetlenerek alınır ve
+  // işaretlemeye girenlerin hepsi kaçışlanır. (Eskiden yanıttaki bir alan buraya HTML olarak girebiliyordu.)
+  const str = (v) => (typeof v === 'string' ? v : '');
+  const ipr = { ip: str(res?.ip), ms: Number(res?.ms), realIp: str(res?.realIp), cc: str(res?.countryCode), country: str(res?.country), city: str(res?.city) };
+  // "Yalnızca bu siteler" açıkken listedeki giriş sayısı: o zaman çıkış IP'si yalnızca listedeki siteler için geçerlidir.
+  // Yanıt alınamadıysa ayardaki listeye bakılır (DNS satırı o durumda da yanlış güvence vermesin).
+  const only = !on ? 0 : res ? (Number(res.only) > 0 ? Number(res.only) : 0) : (store.settings.routeOnly && store.settings.onlySites?.length) || 0;
   const rows = [];
-  if (ipr.error) rows.push(line('bad', t('leak.exit'), esc(t('toast.ipFail', { err: t(ipr.error) }))));
+  if (fail || !ipr.ip) rows.push(line('bad', t('leak.exit'), esc(t('toast.ipFail', { err: t(fail || 'e.ipFailed') }))));
   else {
-    const loc = ipr.countryCode ? ` — ${flag(ipr.countryCode)} ${esc(countryName({ country: ipr.countryCode }))}${ipr.city ? ', ' + esc(ipr.city) : ''}` : '';
+    const loc = flag(ipr.cc) ? ` — ${flag(ipr.cc)} ${esc(countryName({ country: ipr.cc, countryName: ipr.country }))}${ipr.city ? ', ' + esc(ipr.city) : ''}` : '';
     const leaked = on && ipr.realIp && ipr.ip === ipr.realIp;
-    const note = !on ? 'leak.off' : leaked ? 'leak.notProxied' : 'leak.exitOk';
-    rows.push(line(!on || leaked ? 'bad' : 'ok', t('leak.exit'), `<span class="mono">${esc(ipr.ip)}</span>${loc} · ${num(ipr.ms)} ms<small>${esc(t(note))}</small>`));
+    // Gerçek IP bilinmiyorsa çıkış IP'sinin proxy'ye ait olduğu söylenemez: "tamam" yerine nötr bir satır.
+    const unknown = on && !ipr.realIp;
+    const note = !on ? t('leak.off') : leaked ? t('leak.notProxied') : unknown ? t('leak.exitUnknown') : only ? t('leak.exitOnly') : t('leak.exitOk');
+    const ms = Number.isFinite(ipr.ms) ? ` · ${num(ipr.ms)} ms` : '';
+    rows.push(line(!on || leaked ? 'bad' : unknown ? 'muted' : 'ok', t('leak.exit'), `<span class="mono">${esc(ipr.ip)}</span>${loc}${ms}<small>${esc(note)}</small>`));
   }
+  if (only) rows.push(line('bad', t('leak.scope'), esc(t('leak.onlyWarn', { n: num(only) }))));
   if (blocked) rows.push(line('ok', t('leak.webrtc'), esc(t('leak.webrtcProtected'))));
   else if (rtc == null) rows.push(line('ok', t('leak.webrtc'), esc(t('leak.webrtcNone'))));
   else if (!on) rows.push(line('muted', t('leak.webrtc'), esc(t('leak.webrtcOff'))));
@@ -743,6 +792,7 @@ async function leakCheck() {
   }
   rows.push(!on ? line('muted', t('leak.dns'), esc(t('leak.dnsOff')))
     : p.type === 'socks4' ? line('bad', t('leak.dns'), esc(t('leak.dnsSocks4')))
+    : only ? line('bad', t('leak.dns'), esc(t('leak.dnsOnly', { n: num(only) })))
     : line('ok', t('leak.dns'), esc(t('leak.dnsOk'))));
   body.innerHTML = rows.join('');
   again.disabled = false;
@@ -752,12 +802,21 @@ $('#btnMyIp').addEventListener('click', () => {
   leakCheck();
 });
 $('#leakAgain').addEventListener('click', leakCheck);
-$('#leakBody').addEventListener('click', async (e) => {
-  if (!e.target.closest('#leakProtect')) return;
-  if (!(await askPrivacy())) return toast(t('toast.permDenied'), 'err');
-  await run('saveSettings', { settings: { webrtcProtect: true } }, t('toast.webrtcOn'));
+
+// WebRTC korumasını aç: izin aynı tıklamada (ilk iş olarak) istenir, verilirse ayar hemen kaydedilir.
+// Gizlilik penceresindeki ve kenar çubuğundaki "Korumayı aç" düğmeleri bunu kullanır.
+async function enableWebrtc() {
+  if (!(await askPrivacy())) return toast(t('toast.permDenied'), 'err'), false;
+  try {
+    await run('saveSettings', { settings: { webrtcProtect: true } }, t('toast.webrtcOn'));
+  } catch {
+    return false;
+  }
   $('#settingsForm').elements.webrtcProtect.checked = true;
-  setTimeout(leakCheck, 300);
+  return true;
+}
+$('#leakBody').addEventListener('click', async (e) => {
+  if (e.target.closest('#leakProtect') && (await enableWebrtc())) setTimeout(leakCheck, 300);
 });
 
 function renderHeader() {
@@ -778,9 +837,9 @@ function renderHeader() {
     $('#connTitle').innerHTML = `<span class="spin"></span> ${esc(t('conn.connecting'))} ${esc(addr(cp))}`;
     $('#connSub').textContent = t('conn.connectingSub');
   } else if (on) {
-    $('#connTitle').innerHTML = `${p.country ? `<span class="flag">${flag(p.country)}</span>` : ''}${p.type.toUpperCase()} ${esc(addr(p))}`;
+    $('#connTitle').innerHTML = `${p.country ? `<span class="flag">${flag(p.country)}</span>` : ''}${esc(typeName(p))} ${esc(addr(p))}`;
     const only = store.settings.routeOnly && store.settings.onlySites?.length;
-    $('#connSub').textContent = [a.failed && t('conn.noResp', { err: errorText(a.failed) }), only && t('conn.onlySites', { n: only }), [countryName(p), p.city].filter(Boolean).join(', '), anonText(p.anon), p.ssl === true ? 'HTTPS ✓' : p.ssl === false ? 'HTTPS ✗' : '', p.latency != null && p.latency + ' ms', a.since && t('conn.since', { ago: ago(a.since) })]
+    $('#connSub').textContent = [a.failed && failText(a.failed), only && t('conn.onlySites', { n: only }), [countryName(p), p.city].filter(Boolean).join(', '), anonText(p.anon), p.ssl === true ? 'HTTPS ✓' : p.ssl === false ? 'HTTPS ✗' : '', p.latency != null && p.latency + ' ms', a.since && t('conn.since', { ago: ago(a.since) })]
       .filter(Boolean)
       .join(' · ');
   } else {
@@ -788,9 +847,47 @@ function renderHeader() {
     $('#connSub').textContent = p ? t('conn.offLast', { addr: addr(p) }) : t(matchMedia('(hover: none)').matches ? 'conn.offHintTouch' : 'conn.offHint');
   }
   const warn = store.control === 'controlled_by_other_extensions' ? `<div style="color:var(--err)">${esc(t('side.otherExt'))}</div>` : '';
+  // Gizli pencereler eklentiye kapalıysa her zaman, WebRTC koruması kapalıysa bağlıyken uyarılır.
+  const priv = privateOk ? ''
+    : IS_FIREFOX ? `<div class="side-warn">${esc(t('side.privateFx'))}</div>`
+    : `<div class="side-warn">${esc(t('side.private'))}<button type="button" class="btn sm" id="privAllow">${esc(t('side.privateBtn'))}</button></div>`;
+  const rtc = on && !store.settings.webrtcProtect && typeof RTCPeerConnection !== 'undefined'
+    ? `<div class="side-warn">${esc(t('side.webrtc'))}<button type="button" class="btn sm" id="rtcProtect">${esc(t('leak.protect'))}</button></div>`
+    : '';
   const key = toggleKey ? `<br>${esc(t('side.toggleKey', { key: toggleKey }))}` : '';
-  $('#sideInfo').innerHTML = `${warn}${esc(t('side.realIp'))}: <span class="mono">${store.realIp || '—'}</span><br>${esc(t('side.hint'))}${key}`;
+  const html = `${warn}${priv}${rtc}${esc(t('side.realIp'))}: <span class="mono">${esc(store.realIp || '—')}</span><br>${esc(t('side.hint'))}${key}`;
+  // Değişmediyse yeniden yazılmaz: içindeki düğmeler basış ile bırakış arasında yenilenip tıklamayı kaçırmasın.
+  if (html !== sideHtml) $('#sideInfo').innerHTML = sideHtml = html;
+  // Dar ekranda kenar çubuğunun altı gizlidir: uyarılar bağlıyken kendi satırında gösterilir.
+  const mw = on ? [!privateOk && t('pop.private'), rtc && t('pop.webrtc')].filter(Boolean) : [];
+  $('#mWarn').hidden = !mw.length;
+  $('#mWarn').textContent = mw.join(' ');
 }
+let sideHtml = '';
+
+// Gizli / özel pencereler: eklentiye orada izin verilmediyse o pencereler proxy'den geçmez (bkz. lib/platform.js
+// incognitoAllowed). İzin tarayıcının eklenti sayfasından verilir; bu sayfa yeniden görünür olduğunda ya da
+// odaklandığında yeniden sorulur.
+let privateOk = true;
+function checkPrivate() {
+  incognitoAllowed().then((ok) => {
+    if (ok === privateOk) return;
+    privateOk = ok;
+    renderHeader();
+  });
+}
+checkPrivate();
+document.addEventListener('visibilitychange', () => document.visibilityState === 'visible' && checkPrivate());
+window.addEventListener('focus', checkPrivate);
+
+$('#sideInfo').addEventListener('click', (e) => {
+  if (e.target.closest('#rtcProtect')) return void enableWebrtc();
+  if (!e.target.closest('#privAllow')) return;
+  // Eklentinin ayrıntı sayfası: "Gizli modda izin ver" anahtarı oradadır.
+  try {
+    chrome.tabs.create({ url: 'chrome://extensions/?id=' + chrome.runtime.id })?.catch?.(() => {});
+  } catch {}
+});
 
 // Aç/kapat kısayolu (kullanıcı tarayıcının kısayol ayarlarından değiştirmiş ya da kaldırmış olabilir).
 let toggleKey = '';
@@ -837,7 +934,7 @@ $('#btnLog').addEventListener('click', () => {
   requestAnimationFrame(renderRows);
 });
 
-const logLine = (l) => `<div class="${l.level}"><time>${new Date(l.t).toLocaleTimeString(locale())}</time>${esc(logText(l))}</div>`;
+const logLine = (l) => `<div class="${esc(l.level)}"><time>${new Date(l.t).toLocaleTimeString(locale())}</time>${esc(logText(l))}</div>`;
 function renderLog(full, add = []) {
   const box = $('#log');
   if (!ui.logOpen) return;
@@ -862,20 +959,26 @@ function renderSources() {
       const result = s.mine
         ? t('src.mineResult', { n: num(s.lastCount), fresh: num(s.lastNew), removed: num(s.lastRemoved || 0) })
         : t('src.result', { n: num(s.lastCount), fresh: num(s.lastNew) });
+      // Kaynak kayıtları senkronla başka bir cihazdan da gelir: hiçbir alan kaçışsız yazılmaz, sayaç sayı olarak yazılır.
+      const failed = Number(s.failed) > 0 ? ` <span class="w" title="${esc(t('src.error', { err: '' }))}">⚠ ${esc(num(s.failed))}</span>` : '';
       const res = s.error
         ? `<span class="e" title="${esc(errorText(s.error))}">${esc(t('src.error', { err: errorText(s.error) }))}</span>`
         : s.lastFetch
-          ? `${esc(result)}${s.failed ? ` <span class="w" title="${esc(t('src.error', { err: '' }))}">⚠ ${s.failed}</span>` : ''}`
+          ? `${esc(result)}${failed}`
           : `<span class="muted">${esc(t('src.never'))}</span>`;
       const when = [s.lastFetch && ago(s.lastFetch), s.mine && s.enabled && t('src.mineAuto')].filter(Boolean).join(' · ');
       // Kendi eklenen kaynaklarda "Benim proxy'lerim" sonradan da açılıp kapatılabilir.
       const mineCtl = s.custom
         ? `<label class="mine-toggle ${s.mine ? 'on' : ''}" title="${esc(t('src.mineCheckTitle'))}"><input type="checkbox" data-k="mine" ${s.mine ? 'checked' : ''}>${icon('user')}<span>${esc(t(s.mine ? 'src.mineTag' : 'src.mineToggle'))}</span></label>`
         : '';
+      // Adres ayrıştırılamıyorsa (sourceHome '' döner) bağlantı yazılmaz, yalnızca ad görünür.
+      const link = home
+        ? `<a href="${esc(home)}" target="_blank" rel="noreferrer" title="${esc((Array.isArray(s.feeds) ? s.feeds : []).map((f) => f?.url).join('\n'))}">${esc(home.replace(/^https?:\/\//, '').replace(/\/$/, ''))}</a>`
+        : '';
       return `<div class="src-row ${s.enabled ? '' : 'off'} ${s.mine ? 'mine' : ''}" data-i="${i}">
         <label class="switch"><input type="checkbox" data-k="enabled" ${s.enabled ? 'checked' : ''}><span></span></label>
         <div class="src-name"><b>${esc(s.name)}${s.custom && !s.mine ? ` <span class="tag">${esc(t('src.custom'))}</span>` : ''}</b>
-          <a href="${esc(home)}" target="_blank" rel="noreferrer" title="${esc(s.feeds.map((f) => f.url).join('\n'))}">${esc(home.replace(/^https?:\/\//, '').replace(/\/$/, ''))}</a>${mineCtl}</div>
+          ${link}${mineCtl}</div>
         <div class="types">${types}</div>
         <div class="res">${res}<br><span class="muted">${esc(when)}</span></div>
         <div>${s.custom ? `<button class="btn sm danger" data-del>${esc(t('src.delete'))}</button>` : ''}</div>
@@ -891,6 +994,12 @@ function saveSources() {
   return run('saveSources', { sources: store.sources });
 }
 
+// http:// adresli "Benim proxy'lerim" listesi: liste (proxy kullanıcı adları ve şifreleri) ve adresteki sağlayıcı
+// anahtarı ağda şifresiz gider. Kaynak yine eklenir (kimi sağlayıcı yalnızca http verir) ama kullanıcı uyarılır.
+function warnPlainMine(s) {
+  if (s.mine && Array.isArray(s.feeds) && s.feeds.some((f) => /^http:\/\//i.test(f?.url))) toast(t('src.mineHttpWarn'), 'warn', 9000);
+}
+
 $('#srcTable').addEventListener('change', (e) => {
   const row = e.target.closest('.src-row');
   if (!row) return;
@@ -900,6 +1009,7 @@ $('#srcTable').addEventListener('change', (e) => {
   } else if (e.target.dataset.k === 'mine') {
     s.mine = e.target.checked;
     if (s.mine) s.enabled = true;
+    warnPlainMine(s);
   } else if (e.target.dataset.type) {
     const checked = [...row.querySelectorAll('[data-type]')].filter((x) => x.checked).map((x) => x.dataset.type);
     s.types = checked;
@@ -919,10 +1029,21 @@ $('#srcAdd').addEventListener('submit', (e) => {
   e.preventDefault();
   const f = e.target;
   const mine = f.mine.checked;
-  store.sources.unshift({ id: 'custom-' + Date.now().toString(36), name: f.name.value.trim(), feeds: [{ type: f.type.value, url: f.url.value.trim() }], enabled: true, custom: true, ...(mine ? { mine: true } : {}) });
+  // Arka plan geçersiz kaynağı sessizce almaz (yalnızca http/https, ayrıştırılabilir adres); kullanıcı burada uyarılır.
+  const url = f.url.value.trim();
+  let valid = /^https?:\/\//i.test(url) && url.length < 2048;
+  try {
+    new URL(url);
+  } catch {
+    valid = false;
+  }
+  if (!valid) return void toast(t('toast.srcInvalid'), 'err', 5000);
+  const s = { id: 'custom-' + Date.now().toString(36), name: f.name.value.trim().slice(0, 100), feeds: [{ type: f.type.value, url }], enabled: true, custom: true, ...(mine ? { mine: true } : {}) };
+  store.sources.unshift(s);
   saveSources().then(() => {
     f.reset();
     if (mine) toast(t('src.mineAdded'), 'ok', 5000);
+    warnPlainMine(s);
   });
 });
 $('#mineInfoIcon').innerHTML = icon('user');
@@ -930,7 +1051,7 @@ $('#impListBtn').addEventListener('click', goAddMineList);
 
 // Benim proxy'lerim'e liste adresi eklemek için Kaynaklar'a git: form "Benim proxy'lerim" seçili olarak açılır.
 function goAddMineList() {
-  if ($('#importDlg').open) $('#importDlg').close();
+  if ($('#importDlg').open) $('#importDlg').close('cancel'); // değersiz kapanış, kutudaki metni içe aktarmasın
   showView('sources');
   const f = $('#srcAdd');
   f.mine.checked = true;
@@ -964,7 +1085,7 @@ function sitesHtml(p) {
       const r = p.sites[u];
       const i = siteInfo(u);
       const tip = `${i.name}: ${r.ok ? r.ms + ' ms' : errorText(r.err)}`;
-      return `<span class="site ${r.ok ? latencyClass(r.ms) || 'ok' : 'bad'}" title="${esc(tip)}">${esc(i.short)} ${r.ok ? shortMs(r.ms) : '—'}</span>`;
+      return `<span class="site ${r.ok ? latencyClass(r.ms) || 'ok' : 'bad'}" title="${esc(tip)}">${esc(i.short)} ${r.ok ? esc(shortMs(r.ms)) : '—'}</span>`;
     })
     .join('');
 }
@@ -1065,15 +1186,26 @@ function addSite() {
 $('#siteAddBtn').addEventListener('click', addSite);
 $('#siteAddUrl').addEventListener('keydown', (e) => e.key === 'Enter' && (e.preventDefault(), addSite()));
 
-function fillSettings() {
+// Kullanıcının değiştirip kaydetmediği alanlar: tam durum gelince ezilmez, Kaydet yalnızca bunları gönderir.
+// Durum gelmeden yazılanlar ve kendi kendine kaydedilen dil seçimi sayılmaz.
+const dirtyFields = new Set();
+function trackField(inp) {
+  if (!store.ready || !inp.name || inp.name === 'lang' || !(inp.name in store.settings)) return;
+  if (fieldMatches(inp, store.settings[inp.name])) dirtyFields.delete(inp.name);
+  else dirtyFields.add(inp.name);
+}
+$('#settingsForm').addEventListener('input', (e) => trackField(e.target));
+$('#settingsForm').addEventListener('change', (e) => trackField(e.target));
+
+function fillSettings(values = store.settings) {
   renderSiteSettings();
   renderSiteFilter();
   const f = $('#settingsForm');
-  for (const [k, v] of Object.entries(store.settings)) {
+  for (const [k, v] of Object.entries(values)) {
     const inp = f.elements[k];
-    if (!inp) continue;
+    if (!inp || dirtyFields.has(k)) continue;
     if (inp.type === 'checkbox') inp.checked = !!v;
-    else inp.value = Array.isArray(v) ? v.join('\n') : v;
+    else inp.value = shownSetting(v);
   }
   $('#onlySitesRow').hidden = !f.elements.routeOnly.checked;
 }
@@ -1083,26 +1215,31 @@ $('#routeOnly').addEventListener('change', (e) => ($('#onlySitesRow').hidden = !
 $('#settingsForm').elements.webrtcProtect.addEventListener('change', async (e) => {
   if (e.target.checked && !(await askPrivacy())) {
     e.target.checked = false;
+    trackField(e.target);
     toast(t('toast.permDenied'), 'err');
   }
+});
+
+// Firefox şifre senkronu için veri izni ister; pencere yalnızca aynı tıklamada (araya await koymadan) açılabilir.
+$('#settingsForm').elements.syncCreds.addEventListener('change', async (e) => {
+  if (e.target.checked && !(await requestCredsSync())) {
+    e.target.checked = false;
+    trackField(e.target);
+    toast(t('toast.permDenied'), 'err');
+  }
+  renderCredsNote();
 });
 
 $('#settingsForm').addEventListener('submit', async (e) => {
   e.preventDefault();
   const f = e.target;
-  const s = {};
-  for (const k of Object.keys(store.settings)) {
-    const inp = f.elements[k];
-    if (!inp) continue;
-    if (inp.type === 'checkbox') s[k] = inp.checked;
-    else if (inp.type === 'number') s[k] = +inp.value;
-    else if (k === 'bypass') s[k] = inp.value.split(/\r?\n/).map((x) => x.trim()).filter(Boolean);
-    else if (k === 'onlySites') s[k] = [...new Set(inp.value.split(/\r?\n/).map(cleanSiteEntry).filter(Boolean))];
-    else s[k] = inp.value.trim();
-  }
-  if (!/^http:\/\//i.test(s.judgeUrl)) return toast(t('toast.judgeHttp'), 'err');
+  const s = collectSettings(dirtyFields, (k) => f.elements[k], store.defaults?.settings);
+  if ('judgeUrl' in s && !/^http:\/\//i.test(s.judgeUrl)) return toast(t('toast.judgeHttp'), 'err');
+  const before = store.settings;
   await run('saveSettings', { settings: s }, t('toast.settingsSaved'));
-  if (s.lang !== langSetting) location.reload();
+  // Tam durum çoğu zaman yanıttan önce gelir; gelmediyse gönderilenler, gelince arka planın temizlediği hâli yazılır.
+  dirtyFields.clear();
+  fillSettings(store.settings === before ? { ...before, ...s } : store.settings);
 });
 
 // ---------------------------------------------------------------- senkronizasyon
@@ -1129,6 +1266,7 @@ function renderSync() {
   $('#syncDesc').hidden = noBrowserSync && noDrive;
   $('#syncUnavailable').hidden = !(noBrowserSync && noDrive);
   $('#syncActions').hidden = noBrowserSync && noDrive;
+  for (const id of ['#syncCredsSep', '#syncCredsRow', '#syncCredsHelp']) $(id).hidden = noBrowserSync && noDrive;
   $('#settingsForm').elements.syncChrome.closest('label').hidden = noBrowserSync;
   $('#syncChromeStatus').hidden = noBrowserSync;
   $('#syncChromeStatus').innerHTML = syncLine(sy.chrome, sy.chrome.enabled, t('sync.on'), t('sync.off'));
@@ -1149,19 +1287,26 @@ function renderSync() {
   renderCredsNote();
 }
 
-// Firefox: "kimlik doğrulama bilgisi" veri izni verilmediyse özel proxy şifreleri senkrona yazılmaz; kullanıcıya söyle.
-const hasCredProxies = () => [...store.proxies.values()].some((p) => p.user);
+// Kullanıcı adı / şifreler ve "Benim proxy'lerim" liste adresleri (çoğunda sağlayıcı anahtarı vardır) yalnızca
+// "bunları da senkronla" seçeneği açıkken, Firefox'ta ayrıca "kimlik doğrulama bilgisi" veri izni verildiyse senkrona
+// yazılır. Senkron açık, böyle bir veri var ama yazılmıyorsa not nedenini ve nasıl açılacağını söyler.
+const hasCreds = () => [...store.proxies.values()].some((p) => p.user) || store.sources.some((s) => s?.mine);
 async function renderCredsNote() {
   const el = $('#syncCredsNote');
   const sy = store.sync;
-  const show = IS_FIREFOX && (sy.chrome.enabled || sy.drive.connected) && hasCredProxies() && !(await credsSyncAllowed());
-  el.hidden = !show;
-  el.textContent = show ? t('sync.noCreds') : '';
+  let text = '';
+  if (sy && (sy.chrome.enabled || sy.drive.connected) && hasCreds()) {
+    if (!store.settings.syncCreds) text = t('sync.credsOff');
+    else if (IS_FIREFOX && !(await credsSyncAllowed())) text = t('sync.noCreds');
+  }
+  el.hidden = !text;
+  el.textContent = text;
 }
 
-// Senkron düğmelerine basılınca, şifreli proxy varsa Firefox'un veri iznini iste (kullanıcı etkileşimi içinde, ilk iş olarak).
+// Senkron düğmelerine basılınca, seçenek açıksa ve senkronlanacak şifre / liste adresi varsa Firefox'un veri iznini
+// iste (kullanıcı etkileşimi içinde, ilk iş olarak).
 function askCredsIfNeeded() {
-  if (!IS_FIREFOX || !hasCredProxies()) return Promise.resolve();
+  if (!IS_FIREFOX || !store.settings.syncCreds || !hasCreds()) return Promise.resolve();
   return requestCredsSync().then(renderCredsNote);
 }
 

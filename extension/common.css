@@ -49,6 +49,7 @@
     --faint: #94a0b0;
     --accent-soft: rgba(16, 185, 129, 0.12);
     --blue-soft: rgba(37, 99, 235, 0.1);
+    --warn: #b45309;
     --row-hover: rgba(15, 23, 42, 0.035);
     --row-sel: rgba(37, 99, 235, 0.12);
     --shadow: 0 10px 30px rgba(15, 23, 42, 0.14);
@@ -127,6 +128,7 @@ textarea.input { height: auto; padding: 8px 10px; resize: vertical; }
 .toast { padding: 10px 14px; border-radius: 9px; background: var(--panel); border: 1px solid var(--line-2); box-shadow: var(--shadow); max-width: 360px; transition: opacity .3s, transform .3s; }
 .toast.ok { border-left: 3px solid var(--ok); }
 .toast.err { border-left: 3px solid var(--err); }
+.toast.warn { border-left: 3px solid var(--warn); }
 .toast.out { opacity: 0; transform: translateY(6px); }
 
 ::-webkit-scrollbar { width: 10px; height: 10px; }

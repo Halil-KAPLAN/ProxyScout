@@ -13,9 +13,31 @@ export function normalizeType(t, fallback = 'http') {
 
 export const proxyId = (type, host, port) => `${type}://${host}:${port}`;
 
-function validIp(ip) {
-  const parts = ip.split('.');
-  return parts.length === 4 && parts.every((x) => x.length <= 3 && +x <= 255) && ip !== '0.0.0.0';
+// "a.b.c.d" → [a, b, c, d] (her parça 0-255); değilse null. Başında sıfır olan parça ("010") kabul edilmez:
+// kimi ayrıştırıcı onu sekizlik (8), kimi onluk (10) okur.
+function octets(ip) {
+  const m = /^(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})$/.exec(ip);
+  const o = m && m.slice(1).map(Number);
+  return o && o.every((x) => x <= 255) ? o : null;
+}
+
+// İnternetten erişilen bir IPv4 adresi mi? Herkese açık bir listedeki yerel, özel ağ ya da ayrılmış adresler proxy
+// sayılmaz; yoksa liste, tarayıcıyı kullanıcının kendi bilgisayarına ve ağındaki cihazlara istek atmaya yöneltebilirdi.
+export function isPublicIPv4(ip) {
+  const o = octets(String(ip));
+  if (!o) return false;
+  const [a, b, c] = o;
+  return !(
+    a === 0 || a === 10 || a === 127 || a >= 224 || // 0/8, 10/8, 127/8, 224/4 ve üstü
+    (a === 100 && b >= 64 && b <= 127) || // 100.64/10
+    (a === 169 && b === 254) || // 169.254/16
+    (a === 172 && b >= 16 && b <= 31) || // 172.16/12
+    (a === 192 && b === 0 && (c === 0 || c === 2)) || // 192.0.0/24, 192.0.2/24
+    (a === 192 && b === 168) || // 192.168/16
+    (a === 198 && (b === 18 || b === 19)) || // 198.18/15
+    (a === 198 && b === 51 && c === 100) || // 198.51.100/24
+    (a === 203 && b === 0 && c === 113) // 203.0.113/24
+  );
 }
 
 function validPort(p) {
@@ -23,8 +45,21 @@ function validPort(p) {
   return Number.isInteger(p) && p > 0 && p < 65536;
 }
 
+// Bozuk bir "%" dizisi ("%zz") decodeURIComponent'i hataya düşürür; tek satır yüzünden tüm liste atılmasın.
+function decode(s) {
+  try {
+    return decodeURIComponent(s);
+  } catch {
+    return s;
+  }
+}
+
 // Her türlü metinden (düz liste, HTML tablo, "socks5://ip:port", "ip:port:ülke") IPv4:port çiftlerini çıkarır.
-const LIST_RE = /(?:\b(https?|socks4a?|socks5h?|socks):\/\/)?(?:([^\s:@\/<>"']+):([^\s@\/<>"']+)@)?\b((?:\d{1,3}\.){3}\d{1,3})(?:\s*:\s*|\s*<\/td>\s*<td[^>]*>\s*|[ \t]+)(\d{2,5})\b/gi;
+// Kullanıcı adı (en çok 64) ve şifre (en çok 128 karakter) sınırlıdır ve yalnızca bir sözcüğün başında (satır başı,
+// boşluk, "//", tırnak, ">" ardından) aranır: sınırsızken ifade, uzun tek bir satırda her konumdan satır sonuna kadar
+// tarıyordu (karesel süre; yarım MB'lik tek satırlı bir yanıt arka planı dakikalarca kilitliyordu).
+// İfade değişirse süre doğrusal kalmalı; tests/parse.test.mjs'de ölçülür.
+const LIST_RE = /(?:\b(https?|socks4a?|socks5h?|socks):\/\/)?(?:(?<![^\s@\/<>"'])([^\s:@\/<>"']{1,64}):([^\s@\/<>"']{0,128})@)?\b((?:\d{1,3}\.){3}\d{1,3})(?:\s*:\s*|\s*<\/td>\s*<td[^>]*>\s*|[ \t]+)(\d{2,5})\b/gi;
 
 export function parseProxyList(text, sourceType = 'http') {
   const auto = sourceType === 'auto';
@@ -33,7 +68,7 @@ export function parseProxyList(text, sourceType = 'http') {
   if (auto && /<tr[\s>]/i.test(text)) {
     const out = new Map();
     for (const row of text.split(/<tr[\s>]/i)) {
-      const v = /\bsocks\s*(4|5)\b/i.exec(row.replace(/<[^>]+>/g, ' '));
+      const v = /\bsocks\s*(4|5)\b/i.exec(row.replace(/<[^<>]*>/g, ' '));
       for (const p of parseProxyList(row, v ? 'socks' + v[1] : 'http')) out.set(proxyId(p.type, p.host, p.port), p);
     }
     return [...out.values()];
@@ -43,17 +78,23 @@ export function parseProxyList(text, sourceType = 'http') {
   let m;
   while ((m = LIST_RE.exec(text))) {
     const [, scheme, user, pass, host, port] = m;
-    if (!validIp(host) || !validPort(port)) continue;
+    if (!isPublicIPv4(host) || !validPort(port)) continue;
     const type = scheme && auto ? normalizeType(scheme, fallback) : fallback;
     const id = proxyId(type, host, +port);
     if (!out.has(id)) {
       const p = { type, host, port: +port };
-      if (user && pass) Object.assign(p, { user: decodeURIComponent(user), pass: decodeURIComponent(pass) });
+      if (user) Object.assign(p, { user: decode(user), pass: decode(pass || '') });
       out.set(id, p);
     }
   }
   return [...out.values()];
 }
+
+// Elle girilen proxy adresi: IPv4 ya da alan adı (harf, rakam ve iç tireden oluşan etiketler, toplam en çok 253 karakter).
+// Son etiketi yalnızca rakam olan adı ("2130706433", "127.1") tarayıcı IPv4 diye okur; bunlardan yalnızca düzgün
+// yazılmış noktalı dörtlü kabul edilir. Özel ağ adresleri burada serbesttir (kullanıcının kendi proxy'si).
+const NAME_RE = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+const validHost = (h) => h.length <= 253 && NAME_RE.test(h) && (!/(?:^|\.)\d+$/.test(h) || !!octets(h));
 
 // Kullanıcının elle yapıştırdığı satırlar: alan adları ve "ip:port:kullanıcı:şifre" biçimini de destekler.
 export function parseManualList(text, defaultType = 'http') {
@@ -76,7 +117,7 @@ export function parseManualList(text, defaultType = 'http') {
     };
     if (at !== -1) {
       [user, pass] = cred(line.slice(0, at));
-      [host, port] = line.slice(at + 1).split(':');
+      [host, port] = line.slice(at + 1).split(/\s+/)[0].split(':');
     } else if (line.includes(':')) {
       // ip:port[:kullanıcı:şifre] — porttan sonra boşlukla gelen sütunlar (ülke, tür…) kimlik bilgisi sayılmaz.
       const [hp, ...rest] = line.split(/\s+/)[0].split(':');
@@ -85,16 +126,20 @@ export function parseManualList(text, defaultType = 'http') {
     } else {
       [host, port] = line.split(/\s+/); // "ip port ülke …": yalnızca ilk iki sütun
     }
-    port = parseInt(port, 10);
-    if (!host || !/^[a-z0-9.-]+$/i.test(host) || !validPort(port)) continue;
+    // Port yalnızca rakamdır ("8080abc", 8080 diye okunmasın); URL biçiminde sondaki tek "/" porttan sayılmaz.
+    port = String(port ?? '').replace(/\/$/, '');
+    host = String(host || '').toLowerCase();
+    if (!/^\d{1,5}$/.test(port) || !validPort(port) || !validHost(host)) continue;
+    port = +port;
     const p = { type, host, port };
-    if (user && pass) Object.assign(p, { user, pass });
+    if (user) Object.assign(p, { user, pass: pass || '' });
     out.set(proxyId(type, host, port), p);
   }
   return [...out.values()];
 }
 
-export function formatProxy(p, withScheme = false) {
-  const auth = p.user ? `${p.user}:${p.pass}@` : '';
+// withAuth = false: kullanıcı adı ve şifre yazılmaz (panoya ya da başkasıyla paylaşılacak listeye sızmasın).
+export function formatProxy(p, withScheme = false, withAuth = true) {
+  const auth = withAuth && p.user ? `${p.user}:${p.pass ?? ''}@` : '';
   return (withScheme ? p.type + '://' : '') + auth + p.host + ':' + p.port;
 }

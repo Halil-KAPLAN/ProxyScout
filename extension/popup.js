@@ -1,7 +1,10 @@
-import { initLang, applyI18n, locale } from './lib/i18n.js';
-import { createStore, send, run, toast, t, CATEGORIES, errorText, anonText, phaseText, countryName, flag, latencyClass, addr, ago, esc, connectWithFeedback } from './lib/ui.js';
+import { initLang, applyI18n, locale, num } from './lib/i18n.js';
+import {
+  createStore, send, run, toast, t, CATEGORIES, errorText, anonText, statusText, phaseText, countryName, flag, latencyClass, addr, ago, esc,
+  connectWithFeedback, isUsable, isHttpOnly, typeName, failText,
+} from './lib/ui.js';
 import { icon } from './lib/icons.js';
-import { IS_ANDROID } from './lib/platform.js';
+import { IS_ANDROID, IS_FIREFOX, incognitoAllowed } from './lib/platform.js';
 import { siteInfo, shortMs } from './lib/sites.js';
 
 if (IS_ANDROID) document.documentElement.classList.add('mobile');
@@ -68,13 +71,50 @@ function renderCard() {
     $('#cTitle').innerHTML = `<span class="spin"></span> ${esc(addr(cp))}`;
     $('#cSub').textContent = t('conn.connecting') + ' ' + t('conn.connectingSub').toLocaleLowerCase(locale());
   } else if (on) {
-    $('#cTitle').innerHTML = `${p.country ? `<span class="flag">${flag(p.country)}</span>` : ''}${p.type.toUpperCase()} ${esc(addr(p))}`;
-    $('#cSub').textContent = [a.failed && t('conn.noResp', { err: errorText(a.failed) }), loc(p), anonText(p.anon), p.ssl === true && 'HTTPS ✓', p.latency != null && p.latency + ' ms', a.since && ago(a.since)].filter(Boolean).join(' · ');
+    $('#cTitle').innerHTML = `${p.country ? `<span class="flag">${flag(p.country)}</span>` : ''}${esc(typeName(p))} ${esc(addr(p))}`;
+    $('#cSub').textContent = [a.failed && failText(a.failed), loc(p), anonText(p.anon), p.ssl === true && 'HTTPS ✓', p.latency != null && p.latency + ' ms', a.since && ago(a.since)].filter(Boolean).join(' · ');
   } else {
     $('#cTitle').textContent = t('conn.direct');
     $('#cSub').textContent = p ? t('pop.offLast', { addr: addr(p) }) : t('conn.off');
   }
+  $('#privNote').hidden = !on || privateOk;
+  $('#rtcNote').hidden = !on || hideRtc || !!store.settings.webrtcProtect || typeof RTCPeerConnection === 'undefined';
 }
+
+// Kartın altındaki uyarılar, yalnızca bağlıyken. Gizli / özel pencereler: eklentiye orada izin verilmediyse proxy'den
+// geçmezler (bkz. lib/platform.js incognitoAllowed); izin tarayıcının eklenti sayfasından verildiği için sayfa yeniden
+// görünür olduğunda ya da odaklandığında yeniden sorulur. WebRTC: koruma kapalıysa siteler gerçek IP'yi görebilir;
+// satır Ayarlar'ı açar, × ile kalıcı olarak gizlenir.
+let privateOk = true;
+function checkPrivate() {
+  incognitoAllowed().then((ok) => {
+    if (ok === privateOk) return;
+    privateOk = ok;
+    render();
+  });
+}
+let hideRtc = false;
+try {
+  hideRtc = !!localStorage.getItem('hideWebrtcHint');
+} catch {}
+$('#privNote').title = IS_FIREFOX ? t('side.privateFx') : t('side.private');
+$('#rtcHide').setAttribute('aria-label', t('rate.hide'));
+$('#rtcLink').addEventListener('click', (e) => {
+  e.preventDefault();
+  try {
+    Promise.resolve(chrome.tabs.create({ url: chrome.runtime.getURL('manager.html#settings') })).then(() => IS_ANDROID && window.close(), () => {});
+  } catch {}
+});
+$('#rtcHide').addEventListener('click', () => {
+  hideRtc = true;
+  try {
+    localStorage.setItem('hideWebrtcHint', '1');
+  } catch {}
+  render();
+});
+checkPrivate();
+document.addEventListener('visibilitychange', () => document.visibilityState === 'visible' && checkPrivate());
+window.addEventListener('focus', checkPrivate);
 
 function renderJob() {
   const j = store.job;
@@ -90,49 +130,64 @@ function renderJob() {
 }
 
 let lastCountries = null;
+let lastListHtml = null;
 function renderList() {
   const f = FILTERS[ui.filter];
   const all = [...store.proxies.values()].filter(f);
   const coll = new Intl.Collator(locale());
-  const cs = [...new Set(all.map((p) => p.country).filter(Boolean))].sort((a, b) => coll.compare(countryName({ country: a }), countryName({ country: b })));
-  if (cs.join() !== lastCountries) {
+  const cs = [...new Set(all.map((p) => p.country).filter((c) => c && typeof c === 'string'))].sort((a, b) => coll.compare(countryName({ country: a }), countryName({ country: b })));
+  // Odak ülke kutusundayken (liste açık olabilir) kutu yeniden kurulmaz, değeri de değiştirilmez: yoksa açık liste
+  // kullanıcının elinin altında kapanır ya da kayar. Odak çıkınca (blur) yeniden çizilir.
+  const sel = $('#country');
+  const selBusy = document.activeElement === sel;
+  if (!selBusy && cs.join() !== lastCountries) {
     lastCountries = cs.join();
-    $('#country').innerHTML = `<option value="">${esc(t('filter.allCountries'))}</option>` + cs.map((c) => `<option value="${esc(c)}">${flag(c)} ${esc(countryName({ country: c }))}</option>`).join('');
+    sel.innerHTML = `<option value="">${esc(t('filter.allCountries'))}</option>` + cs.map((c) => `<option value="${esc(c)}">${flag(c)} ${esc(countryName({ country: c }))}</option>`).join('');
   }
   // Hatırlanan ülke bu sekmede yoksa liste boş kalmasın: "Tüm ülkeler"e dön (kayıt korunur, sonra yine seçilir).
   const country = cs.includes(ui.country) ? ui.country : '';
-  $('#country').value = country;
-  // Gezinmeyi asıl belirleyen HTTPS süresi: varsa ona, yoksa HTTP gecikmesine göre sırala.
+  if (!selBusy && sel.value !== country) sel.value = country;
+  // Gezinmeyi asıl belirleyen HTTPS süresi: varsa ona, yoksa HTTP gecikmesine göre sırala. Kullanılamayanlar (ölü,
+  // yalnız HTTP, test edilmemiş; yalnızca Favoriler sekmesinde bulunur) en sonda.
   const ms = (p) => p.sslMs ?? (p.latency != null ? p.latency + 1e6 : 1e9);
-  const byLatency = (a, b) => ms(a) - ms(b);
+  const byLatency = (a, b) => isUsable(b) - isUsable(a) || ms(a) - ms(b);
   const o = ui.order;
   const list = all
     .filter((p) => !country || p.country === country)
     .sort(o ? (a, b) => (o.has(a.id) && o.has(b.id) ? o.get(a.id) - o.get(b.id) : o.has(a.id) ? -1 : o.has(b.id) ? 1 : byLatency(a, b)) : byLatency)
     .slice(0, 100);
   ui.order = new Map(list.map((p, i) => [p.id, i]));
-  // "En hızlısı": görünen listedeki (sekme + ülke) en hızlı, bağlı olunmayan proxy.
-  ui.fastest = [...list].sort(byLatency).find((p) => !(store.active.enabled && store.active.id === p.id)) || null;
+  // "En hızlısı": görünen listedeki (sekme + ülke) en hızlı, kullanılabilir ve bağlı olunmayan proxy.
+  ui.fastest = [...list].sort(byLatency).find((p) => isUsable(p) && !(store.active.enabled && store.active.id === p.id)) || null;
   $('#fastest').disabled = !ui.fastest || !!store.connecting;
-  const box = $('#list');
   if (!store.ready) return;
-  if (!list.length) {
-    box.innerHTML = `<div class="empty">${store.proxies.size ? esc(t('pop.emptyFilter')) : t('pop.emptyNone')}</div>`;
-    return;
-  }
   const act = store.active.enabled ? store.active.id : null;
-  box.innerHTML = list
-    .map((p) => {
-      const busy = store.connecting === p.id;
-      return `<div class="item ${p.id === act ? 'active' : ''} ${busy ? 'busy' : ''}" data-id="${esc(p.id)}" title="${esc(t('pop.itemTitle'))}">
+  const html = list.length
+    ? list.map((p) => itemHtml(p, act)).join('')
+    : `<div class="empty">${store.proxies.size ? esc(t('pop.emptyFilter')) : t('pop.emptyNone')}</div>`;
+  // Değişmeyen liste yeniden kurulmaz: basış ile bırakış arasında düğümler yenilenirse tıklama kaybolur (test
+  // sürerken saniyede birkaç güncelleme gelir).
+  if (html !== lastListHtml) $('#list').innerHTML = lastListHtml = html;
+}
+
+function itemHtml(p, act) {
+  const busy = store.connecting === p.id;
+  const speed = p.sslMs ?? p.latency;
+  // Kullanılamayan favori soluk çizilir; hız ve HTTPS rozeti yerine durumu yazılır (son başarılı ölçümleri onu
+  // hızlı, "HTTPS ✓" bir proxy gibi gösteriyordu).
+  const usable = isUsable(p);
+  const state = usable ? '' : p.checking ? t('status.checking') : isHttpOnly(p) ? t('status.httpOnly') : statusText(p.status);
+  const badge = !usable
+    ? `<span class="st ${p.status === 'dead' ? 'dead' : ''}">${esc(state)}</span>`
+    : p.ssl === true
+      ? `<span class="ok">HTTPS ✓</span>`
+      : `<span class="warn" title="${esc(t('pop.httpOnlyHint'))}">${esc(t('pop.httpOnly'))}</span>`;
+  const title = usable ? t('pop.itemTitle') : [state, errorText(p.error)].filter(Boolean).join(' — ');
+  return `<div class="item ${p.id === act ? 'active' : ''} ${busy ? 'busy' : ''} ${usable ? '' : 'off'}" data-id="${esc(p.id)}" title="${esc(title)}">
         <span class="a">${p.country ? `<span class="flag">${flag(p.country)}</span>` : ''}${esc(addr(p))}</span>
-        <span class="lat ${busy ? '' : latencyClass(p.sslMs ?? p.latency)}">${busy ? '<span class="spin"></span>' : (p.sslMs ?? p.latency) != null ? (p.sslMs ?? p.latency) + ' ms' : ''}</span>
-        <span class="m">${esc([p.type.toUpperCase(), loc(p), anonText(p.anon)].filter(Boolean).join(' · '))} · ${
-          p.ssl === true ? `<span class="ok">HTTPS ✓</span>` : `<span class="warn" title="${esc(t('pop.httpOnlyHint'))}">${esc(t('pop.httpOnly'))}</span>`
-        }</span>${sitesLine(p)}
+        <span class="lat ${busy || !usable ? '' : latencyClass(speed)}">${busy ? '<span class="spin"></span>' : usable && speed != null ? esc(speed) + ' ms' : ''}</span>
+        <span class="m">${esc([typeName(p), loc(p), usable && anonText(p.anon)].filter(Boolean).join(' · '))} · ${badge}</span>${usable ? sitesLine(p) : ''}
       </div>`;
-    })
-    .join('');
 }
 
 // Site testi sonuçları: "YT 320 · DC —" (yalnızca ayarlarda açık siteler).
@@ -142,17 +197,39 @@ function sitesLine(p) {
     .filter((u) => p.sites[u])
     .map((u) => {
       const r = p.sites[u];
-      return `<span class="${r.ok ? 'ok' : 'bad'}" title="${esc(siteInfo(u).name)}">${esc(siteInfo(u).short)} ${r.ok ? shortMs(r.ms) : '—'}</span>`;
+      return `<span class="${r.ok ? 'ok' : 'bad'}" title="${esc(siteInfo(u).name)}">${esc(siteInfo(u).short)} ${r.ok ? esc(shortMs(r.ms)) : '—'}</span>`;
     });
   return parts.length ? `<span class="m sites">${parts.join(' · ')}</span>` : '';
 }
 
-$('#list').addEventListener('click', (e) => {
-  const id = e.target.closest('.item')?.dataset.id;
+function activate(id) {
   const p = id && store.proxies.get(id);
   if (!p || store.connecting === id) return;
   if (store.active.enabled && store.active.id === id) run('setEnabled', { enabled: false }, t('toast.disconnected'));
   else connectWithFeedback(store, p, render);
+}
+
+// Basış ile bırakış arasında liste yeniden kurulursa basılan düğüm belgeden çıkar. Chrome o durumda click olayını
+// hiç göndermez (156'da ölçüldü); dokunmatikte ise tıklama o an parmağın altındaki yeni düğüme gelebilir. Bu yüzden
+// basılan öğenin kimliği pointerdown'da saklanır: düğümü değiştirilmişse, 700 ms içinde ve yerinden oynamadan gelen
+// bırakış (pointerup) o proxy'ye tıklama sayılır, ardından gelebilecek click yok sayılır.
+let pressed = null;
+let clickMuteUntil = 0;
+$('#list').addEventListener('pointerdown', (e) => {
+  const el = e.isPrimary && e.button === 0 ? e.target.closest('.item') : null;
+  pressed = el ? { id: el.dataset.id, el, t: performance.now(), x: e.clientX, y: e.clientY } : null;
+});
+$('#list').addEventListener('pointercancel', () => (pressed = null));
+$('#list').addEventListener('pointerup', (e) => {
+  const d = pressed;
+  pressed = null;
+  if (!d || d.el.isConnected || performance.now() - d.t > 700 || Math.hypot(e.clientX - d.x, e.clientY - d.y) > 10) return;
+  clickMuteUntil = performance.now() + 400;
+  activate(d.id);
+});
+$('#list').addEventListener('click', (e) => {
+  if (performance.now() < clickMuteUntil) return;
+  activate(e.target.closest('.item')?.dataset.id);
 });
 
 $('#tabs').addEventListener('click', (e) => {
@@ -174,6 +251,7 @@ $('#country').addEventListener('change', (e) => {
   resort();
   render();
 });
+$('#country').addEventListener('blur', render); // odaktayken ertelenen yeniden kurma (bkz. renderList)
 $('#fastest').innerHTML = icon('bolt');
 $('#fastest').addEventListener('click', () => ui.fastest && connectWithFeedback(store, ui.fastest, render));
 
@@ -181,7 +259,7 @@ $('#toggle').addEventListener('change', async (e) => {
   const on = e.target.checked;
   try {
     const r = await send('setEnabled', { enabled: on });
-    if (on && r && !r.ok) toast(t('toast.connectedNoResp', { addr: '', err: errorText(r.error) }), 'err', 5000);
+    if (on && r && !r.ok) toast(failText(r.error, 'toast.connectedNoResp', { addr: '' }), 'err', 5000);
   } catch (err) {
     e.target.checked = !on;
     toast(t(err.message), 'err');
@@ -199,8 +277,10 @@ $('#ipBtn').addEventListener('click', async () => {
   out.textContent = t('pop.checking');
   try {
     const r = await send('checkIp');
-    const where = r.countryCode ? ` · ${flag(r.countryCode)} ${countryName({ country: r.countryCode })}${r.city ? ', ' + r.city : ''}` : '';
-    out.textContent = t('pop.exitIp', { ip: r.ip, loc: where, ms: r.ms });
+    const where = flag(r.countryCode) ? ` · ${flag(r.countryCode)} ${countryName({ country: r.countryCode, countryName: r.country })}${typeof r.city === 'string' && r.city ? ', ' + r.city : ''}` : '';
+    // "Yalnızca bu siteler" açıkken bu IP yalnızca listedeki siteler için geçerlidir; diğerleri gerçek IP'yi görür.
+    const only = Number(r.only) > 0 ? ' · ' + t('pop.onlyNote', { n: num(r.only) }) : '';
+    out.textContent = t('pop.exitIp', { ip: r.ip, loc: where, ms: r.ms }) + only;
   } catch (e) {
     out.textContent = t('pop.ipFail', { err: t(e.message) });
   }

@@ -14,6 +14,8 @@ const SCOPES = `${DRIVE_SCOPE} openid email`;
 export const DRIVE_FILE = 'proxyscout-sync.json';
 const API = 'https://www.googleapis.com/drive/v3/files';
 const UPLOAD = 'https://www.googleapis.com/upload/drive/v3/files';
+// Okunan dosyanın en büyük boyutu (özet birkaç yüz KB'dir): bozulmuş ya da değiştirilmiş dev bir dosya belleği doldurmasın.
+const MAX_BYTES = 8 * 1024 * 1024;
 
 // interactive: Google'ın hesap seçme penceresi açılır (ilk seferde izin ekranı da).
 // Sessiz yenilemede loginHint, birden fazla Google hesabı olanlarda doğru hesabın seçilmesini sağlar.
@@ -63,10 +65,30 @@ export function createDriveClient({ getToken, fetchImpl = fetch }) {
     return res;
   }
 
+  // Aynı adla birden çok dosya oluşmuşsa (iki cihaz ilk kez aynı anda yazdıysa) her cihaz en yenisini kullanır.
   async function find() {
-    const q = new URLSearchParams({ spaces: 'appDataFolder', q: `name='${DRIVE_FILE}'`, fields: 'files(id,modifiedTime)', pageSize: '10' });
+    const q = new URLSearchParams({ spaces: 'appDataFolder', q: `name='${DRIVE_FILE}'`, orderBy: 'modifiedTime desc', fields: 'files(id,modifiedTime)', pageSize: '10' });
     const { files = [] } = await (await call(`${API}?${q}`)).json();
     return files[0] || null;
+  }
+
+  // Yanıt gövdesi metin olarak, en çok MAX_BYTES bayta kadar okunur; aşılırsa okuma kesilir.
+  async function readText(res) {
+    const reader = res.body?.getReader?.();
+    if (!reader) return res.text(); // gövdesi akış olmayan (boş) yanıt
+    const parts = [];
+    let size = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.length;
+      if (size > MAX_BYTES) {
+        reader.cancel().catch(() => {});
+        throw new Error('e.driveTooLarge');
+      }
+      parts.push(value);
+    }
+    return new Blob(parts).text();
   }
 
   return {
@@ -75,20 +97,36 @@ export function createDriveClient({ getToken, fetchImpl = fetch }) {
     async read() {
       const f = await find();
       if (!f) return null;
-      const data = await (await call(`${API}/${f.id}?alt=media`)).json();
+      const data = JSON.parse(await readText(await call(`${API}/${f.id}?alt=media`)));
       return { id: f.id, modifiedTime: f.modifiedTime, data };
     },
+    // Dönüş: yazılan dosyanın kimliği (verilen id'den farklı olabilir).
     async write(data, id) {
       const body = JSON.stringify(data);
       if (id) {
-        await call(`${UPLOAD}/${id}?uploadType=media`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body });
-        return id;
+        try {
+          await call(`${UPLOAD}/${id}?uploadType=media`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body });
+          return id;
+        } catch (e) {
+          // Dosya uzaktan silinmiş (başka cihazda bağlantı kaldırılmış ya da uygulama verisi temizlenmiş): eski kimliğe
+          // yazmak her seferinde 404 verir ve gönderim bir daha hiç başarılı olmazdı; dosya yeniden oluşturulur.
+          if (e.message !== 'drive:http_404') throw e;
+        }
       }
       const boundary = 'pxs' + Math.random().toString(36).slice(2);
       const meta = JSON.stringify({ name: DRIVE_FILE, parents: ['appDataFolder'], mimeType: 'application/json' });
       const multipart = `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${meta}\r\n--${boundary}\r\nContent-Type: application/json\r\n\r\n${body}\r\n--${boundary}--`;
       const res = await call(`${UPLOAD}?uploadType=multipart&fields=id`, { method: 'POST', headers: { 'Content-Type': `multipart/related; boundary=${boundary}` }, body: multipart });
       return (await res.json()).id;
+    },
+    // Dosyayı Drive'dan siler (bağlantı kaldırılırken). Dosya zaten yoksa (404) da başarılı sayılır.
+    async remove(id) {
+      if (!id) return;
+      try {
+        await call(`${API}/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      } catch (e) {
+        if (e.message !== 'drive:http_404') throw e;
+      }
     },
   };
 }

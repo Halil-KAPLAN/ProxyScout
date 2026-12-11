@@ -3,8 +3,9 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
 import { MESSAGES } from '../extension/lib/messages.js';
-import { t, setLang, errorText } from '../extension/lib/i18n.js';
+import { t, has, setLang, errorText, num } from '../extension/lib/i18n.js';
 import { DEFAULT_SOURCES, sourceTypes, enabledTypes, sourceHome } from '../extension/lib/sources.js';
+import { esc, flag, countryName, failText, typeName, createStore } from '../extension/lib/ui.js';
 
 const EXT = new URL('../extension/', import.meta.url);
 const read = (f) => readFileSync(new URL(f, EXT), 'utf8');
@@ -36,7 +37,7 @@ test('koddaki tüm anahtarlar sözlükte var', () => {
   for (const a of ['elite', 'anonymous', 'transparent']) keys.add('anon.' + a);
   for (const s of ['new', 'alive', 'dead']) keys.add('status.' + s);
   for (const p of ['start', 'download', 'prepare', 'http', 'ssl', 'sites', 'geo']) keys.add('phase.' + p);
-  for (const e of ['timeout', 'connect', 'cancelled', 'redirect', 'auth', 'invalid', 'modified', 'direct', 'slow']) keys.add('err.' + e);
+  for (const e of ['timeout', 'connect', 'cancelled', 'redirect', 'listRedirect', 'auth', 'invalid', 'modified', 'direct', 'slow', 'control', 'apply', 'pac']) keys.add('err.' + e);
   const missing = [...keys].filter((k) => !(k in MESSAGES.en));
   assert.deepEqual(missing, []);
   assert.ok(keys.size > 100, `beklenenden az anahtar bulundu: ${keys.size}`);
@@ -51,6 +52,170 @@ test('t(): parametreler, iç içe çeviri ve hata kodları', () => {
   setLang('en');
   assert.equal(t('log.jobDone', { label: '@job.download', s: 5 }), 'List download finished (5s).');
   assert.equal(t('olmayan.anahtar'), 'olmayan.anahtar');
+});
+
+// Kayıt satırlarının parametreleri dışarıdan gelir (kaynak adı, hata metni). "@" ile başlayan değer anahtar sayılır:
+// "@constructor" eskiden Object işlevine ulaşıp satıra "[object Object]" yazdırıyordu.
+test('t(): kalıtılan üyeler anahtar ya da parametre sayılmaz', () => {
+  setLang('en');
+  for (const k of ['constructor', 'toString', '__proto__', 'hasOwnProperty', 'valueOf']) {
+    assert.equal(t(k), k);
+    assert.equal(has(k), false, k);
+    assert.equal(has('err.' + k), false, k);
+    assert.equal(errorText(k), k);
+    assert.equal(t('log.dlFail', { name: '@' + k, err: '@err.' + k }), `${k}: download failed (${k}).`);
+  }
+  assert.equal(has('err.timeout'), true);
+  // Verilmeyen parametre boş kalır; şablondaki ad Object.prototype'tan doldurulmaz.
+  assert.equal(t('log.dlFail', {}), ': download failed ().');
+  assert.equal(t('log.dlFail', JSON.parse('{"__proto__":{"name":"x"}}')), ': download failed ().');
+});
+
+// Dışarıdan gelen değerler (servis yanıtı, senkron, liste) arayüze HTML olarak giremez ve çizimi durduramaz.
+test('num(): yalnızca sayı biçimler; metin ya da dizi içindeki HTML sayı metnine dönüşür', () => {
+  for (const lang of ['tr', 'en']) {
+    setLang(lang);
+    for (const bad of ['<img src=x onerror=alert(1)>', ['<b>x</b>'], { ms: 1 }, 'abc', NaN, Infinity, undefined, null, '']) {
+      assert.equal(num(bad), '0', `${lang}: ${JSON.stringify(bad)}`);
+    }
+    assert.match(num('<b>12</b>'), /^\d+$/);
+    assert.match(num(['1234567']), /^[\d.,]+$/);
+  }
+  setLang('tr');
+  assert.equal(num(1234567), '1.234.567');
+  assert.equal(num('1234'), '1.234');
+  setLang('en');
+  assert.equal(num(1234567), '1,234,567');
+  assert.equal(num(12.5), '12.5');
+});
+
+test('esc(): & < > " ve tek tırnak kaçışlanır', () => {
+  assert.equal(esc(`&<>"'`), '&amp;&lt;&gt;&quot;&#39;');
+  assert.equal(esc(`<a href='x' title="y">Tom & Jerry</a>`), '&lt;a href=&#39;x&#39; title=&quot;y&quot;&gt;Tom &amp; Jerry&lt;/a&gt;');
+  assert.equal(esc(null), '');
+  assert.equal(esc(undefined), '');
+  assert.equal(esc(0), '0');
+  assert.equal(esc(['<i>']), '&lt;i&gt;');
+});
+
+test('flag() ve countryName(): metin olmayan ülke değeri hata fırlatmaz', () => {
+  setLang('en');
+  for (const bad of [['US'], 5, {}, true, null, undefined, '']) {
+    assert.equal(flag(bad), '', `flag(${JSON.stringify(bad)})`);
+    assert.equal(countryName({ country: bad }), '', `countryName({ country: ${JSON.stringify(bad)} })`);
+    assert.equal(countryName({ country: bad, countryName: ['x'] }), '');
+    assert.equal(countryName(bad), '', `countryName(${JSON.stringify(bad)})`);
+  }
+  assert.equal(flag('<b>'), '');
+  assert.equal(flag('USA'), '');
+  assert.equal(flag('de'), flag('DE'));
+  assert.equal([...flag('DE')].length, 2);
+  assert.equal(countryName({ country: 'DE' }), 'Germany');
+  // Geçersiz kod: servis adı (metinse) ya da kodun kendisi; metin olmayan ad kullanılmaz.
+  assert.equal(countryName({ country: '<b>', countryName: 'Atlantis' }), 'Atlantis');
+  assert.equal(countryName({ country: '<b>', countryName: ['x'] }), '<b>');
+  setLang('tr');
+  assert.equal(countryName({ country: 'DE' }), 'Almanya');
+  assert.equal(typeName({ type: 'socks5' }), 'SOCKS5');
+  for (const bad of [undefined, null, 5, ['http'], {}]) assert.equal(typeName({ type: bad }), '');
+});
+
+test('bağlantı sorunu metni: ayar hataları (control / apply / pac) "yanıt vermiyor" diye sunulmaz', () => {
+  setLang('en');
+  assert.equal(failText('timeout'), '⚠ Not responding (Timed out)');
+  assert.equal(failText('http:502'), '⚠ Not responding (HTTP 502)');
+  assert.equal(failText('timeout', 'toast.connectedNoResp', { addr: '1.2.3.4:80' }), '1.2.3.4:80 selected but not responding (Timed out). Try another proxy.');
+  for (const code of ['control', 'apply', 'pac']) {
+    assert.equal(failText(code), '⚠ ' + MESSAGES.en['err.' + code]);
+    assert.equal(failText(code, 'toast.connectedNoResp', { addr: '1.2.3.4:80' }), '⚠ ' + MESSAGES.en['err.' + code]);
+    setLang('tr');
+    assert.equal(errorText(code), MESSAGES.tr['err.' + code]);
+    setLang('en');
+  }
+});
+
+// Servis çalışanı yeniden başlayınca sayfa 500 ms sonra yeniden bağlanır. 10 saniyelik yoklama o 500 ms'nin içine
+// düşerse eskiden ikinci bir canlı bağlantı açılıyor, sonraki her güncelleme iki kez uygulanıyordu.
+test('createStore: yeniden bağlanmada tek canlı bağlantı kalır, bırakılan bağlantının mesajı uygulanmaz', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'] });
+  const ports = [];
+  globalThis.chrome = {
+    runtime: {
+      connect() {
+        const p = {
+          live: true,
+          onMsg: [],
+          onDisc: [],
+          onMessage: { addListener: (f) => p.onMsg.push(f) },
+          onDisconnect: { addListener: (f) => p.onDisc.push(f) },
+          postMessage() {
+            if (!p.live) throw new Error('disconnected port');
+          },
+          disconnect: () => (p.live = false), // kendi ucunu kapatan tarafta onDisconnect tetiklenmez
+        };
+        ports.push(p);
+        return p;
+      },
+    },
+  };
+  t.after(() => delete globalThis.chrome);
+  const store = createStore(() => {});
+  const live = () => ports.filter((p) => p.live);
+  const kill = (p) => {
+    p.live = false;
+    for (const f of p.onDisc) f();
+  };
+  const patch = () => ({ type: 'patch', proxies: [], removed: [], logs: [{ t: 1, level: 'info', key: 'log.disabled' }], job: null, active: {}, connecting: null, realIp: null, sync: {} });
+  const deliver = (p) => p.onMsg.forEach((f) => f(patch()));
+
+  t.mock.timers.tick(9800);
+  kill(ports[0]); // çalışan durdu: 500 ms sonra yeniden bağlanılacak
+  t.mock.timers.tick(200); // 10. saniyedeki yoklama kopuk bağlantıya yazamaz ve hemen yeniden bağlanır
+  assert.equal(live().length, 1);
+  t.mock.timers.tick(1000); // bekleyen yeniden bağlanma artık iptal edilmiş olmalı
+  assert.equal(ports.length, 2, 'ikinci kez bağlanılmamalı');
+  assert.equal(live().length, 1);
+  live().forEach(deliver);
+  assert.equal(store.logs.length, 1, 'güncelleme bir kez uygulanır');
+  deliver(ports[0]);
+  assert.equal(store.logs.length, 1, 'bırakılan bağlantıdan gelen mesaj yok sayılır');
+
+  // Yoklamaya denk gelmeyen yeniden başlama: 500 ms sonra tek bağlantı.
+  kill(ports[1]);
+  t.mock.timers.tick(499);
+  assert.equal(ports.length, 2);
+  t.mock.timers.tick(1);
+  assert.equal(ports.length, 3);
+  assert.equal(live().length, 1);
+
+  // Bırakılmış bir bağlantının geç gelen kopma olayı yeniden bağlanma başlatmaz.
+  ports[0].onDisc.forEach((f) => f());
+  t.mock.timers.tick(2000);
+  assert.equal(ports.length, 3);
+
+  // 25 saniyedir yanıt yoksa yeniden bağlanılır; önceki bağlantı kapatılır.
+  t.mock.timers.tick(40000);
+  assert.ok(ports.length > 3);
+  assert.equal(live().length, 1);
+  assert.equal(live()[0], ports.at(-1));
+});
+
+test('kaynaklar: bozuk ya da eksik alanlar hata fırlatmaz', () => {
+  for (const s of [{}, { feeds: [] }, { feeds: null }, { feeds: 'x' }, { feeds: [null] }, { feeds: [{}] }, { feeds: [{ url: 5 }] }, null, undefined])
+    assert.equal(sourceHome(s), '', JSON.stringify(s));
+  for (const url of ['http://[', 'http://', 'https://[', 'not a url', '', '//example.com/x', 'javascript:alert(1)', 'data:text/html,<b>x</b>', 'file:///C:/x.txt', 'ftp://example.com/list.txt'])
+    assert.equal(sourceHome({ feeds: [{ type: 'http', url }] }), '', url);
+  assert.equal(sourceHome({ feeds: [{ type: 'http', url: 'http://example.com:8080/list.txt?key=1' }] }), 'http://example.com:8080/');
+  for (const s of [null, undefined, {}, { feeds: 'http' }, { feeds: 5 }, { feeds: {} }, { feeds: [null, 7, 'x', {}] }]) {
+    assert.deepEqual(sourceTypes(s), [], JSON.stringify(s));
+    assert.deepEqual(enabledTypes(s), [], JSON.stringify(s));
+  }
+  const auto = { feeds: [{ type: 'auto', url: 'https://example.com/' }] };
+  assert.deepEqual(sourceTypes({ ...auto, autoTypes: 'socks5' }), ['http', 'socks4', 'socks5'], 'dizi olmayan autoTypes yok sayılır');
+  assert.deepEqual(sourceTypes({ ...auto, autoTypes: ['socks5', 'x', null] }), ['socks5']);
+  assert.deepEqual(enabledTypes({ ...auto, types: 'socks5' }), ['http', 'socks4', 'socks5'], 'dizi olmayan types yok sayılır');
+  assert.deepEqual(enabledTypes({ ...auto, types: [null, 5, 'socks4'] }), ['socks4']);
+  assert.deepEqual(sourceTypes({ feeds: [null, { type: 'socks5' }, { type: '<b>' }] }), ['socks5']);
 });
 
 test('kaynaklar: site başına tek kaynak, türler seçilebilir', () => {

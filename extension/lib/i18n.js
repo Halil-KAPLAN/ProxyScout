@@ -22,7 +22,12 @@ export function setLang(l) {
 
 export const getLang = () => lang;
 export const locale = () => (lang === 'tr' ? 'tr-TR' : 'en-US');
-export const num = (n) => (n ?? 0).toLocaleString(locale());
+// Yalnızca sayı biçimler; sayı olmayan her değer "0" olur. (Eskiden metin olduğu gibi dönüyordu: uzaktan gelen bir
+// yanıt alanı bu yolla innerHTML'e kaçışsız girdi.)
+export const num = (n) => {
+  const v = Number(n);
+  return (Number.isFinite(v) ? v : 0).toLocaleString(locale());
+};
 
 // Parametre değeri "@anahtar" ise o da çevrilir (ör. "@anon.elite", "@err.timeout", "@job.download").
 function param(v) {
@@ -31,15 +36,18 @@ function param(v) {
   return ref.startsWith('err.') ? errorText(ref.slice(4)) : t(ref);
 }
 
+// Yalnızca kendi anahtarlar: "@__proto__" gibi bir parametre (ör. kaynak adı) kalıtılan bir üyeye ulaşmasın.
+const own = (o, k) => (o && Object.prototype.hasOwnProperty.call(o, k) ? o[k] : undefined);
+
 export function t(key, params = {}) {
-  const m = MESSAGES[lang]?.[key] ?? MESSAGES.en[key];
+  const m = own(MESSAGES[lang], key) ?? own(MESSAGES.en, key);
   if (m == null) return key;
-  const p = {};
+  const p = Object.create(null);
   for (const k in params) p[k] = param(params[k]);
   return typeof m === 'function' ? m(p) : m.replace(/\{(\w+)\}/g, (_, k) => p[k] ?? '');
 }
 
-export const has = (key) => key in MESSAGES.en;
+export const has = (key) => own(MESSAGES.en, key) !== undefined;
 
 // Proxy hata kodu → metin. Eski sürümlerden kalan düz metinler olduğu gibi gösterilir.
 export function errorText(code) {

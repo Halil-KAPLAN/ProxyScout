@@ -1,9 +1,17 @@
 // Senkronizasyon özeti (snapshot): cihazlar arasında taşınan küçük, sıkıştırılmış durum.
 // Binlerce ölü/yeni proxy taşınmaz (her cihaz yeniden indirebilir); yalnızca değerli kısım:
 // çalışan proxy'ler (test sonuçlarıyla), favoriler, kullanıcının eklediği proxy'ler,
-// kaynak seçimleri ve ayarlar. Birleştirme "son yazan kazanır" mantığıyla, alan bazında yapılır.
+// kaynak seçimleri ve ayarlar. Birleştirme "son yazan kazanır" mantığıyla, alan bazında yapılır:
+// her ayarın ve her kaynağın kendi zaman damgası (keyTs, srcTs), silinen kullanıcı kaynaklarının da silme kaydı
+// (srcDel) vardır. Eskiden ayarların tümü tek, kaynak listesi tek damga taşıyordu: yeni kurulan bir cihaz ilk
+// alımdan önce tek bir ayarı değiştirince diğer cihazların bütün ayarlarını varsayılana çeviriyor, bir kaynağı
+// açıp kapatınca onların eklediği kaynakları siliyordu.
+import { DEFAULT_SETTINGS, LOCAL_ONLY_SETTINGS, cleanSetting } from './settings.js';
+import { DEFAULT_SOURCES } from './sources.js';
 
 export const SNAPSHOT_VERSION = 1;
+// Cihazda kalan (senkronize edilmeyen) ayarlar: bkz. lib/settings.js.
+export { LOCAL_ONLY_SETTINGS };
 
 const TYPE_CODE = { http: 'h', socks4: '4', socks5: '5' };
 const CODE_TYPE = { h: 'http', 4: 'socks4', 5: 'socks5' };
@@ -12,9 +20,26 @@ const CODE_ANON = { e: 'elite', a: 'anonymous', t: 'transparent' };
 const STATUS_CODE = { alive: 'a', dead: 'd', new: 'n' };
 const CODE_STATUS = { a: 'alive', d: 'dead', n: 'new' };
 
-// Cihaza özgü kalması gereken ayarlar (senkronize edilmez).
-// webrtcProtect: izni ("privacy") her tarayıcıda ayrıca verilir; başka cihaza taşınırsa orada izinsiz açık görünürdü.
-export const LOCAL_ONLY_SETTINGS = ['driveClientId', 'webrtcProtect'];
+// Özet başka bir cihazdan / Drive'dan gelir; boyutuna güvenilmez.
+const MAX_ROWS = 10000; // bir özetten işlenen proxy satırı
+const MAX_SOURCES = 1000; // bir özetten işlenen kaynak
+const MAX_TOMBSTONES = 200; // saklanan silme kaydı (en yenileri)
+const MAX_BYTES = 8 * 1024 * 1024; // açılmış özetin boyutu
+
+// Saati ileride olan bir cihazın zaman damgaları olduğu gibi alınsaydı yerelde kalıcı olurdu: bir yıl ileri tarihli
+// tek bir özetten sonra o tarihe kadar hiçbir değişiklik (ne başka cihazdan ne bu cihazın kendi testinden) üstün
+// gelemezdi. Gelen her damga en çok bu kadar ileride sayılır; pay, cihazlar arasındaki küçük saat farkları ve
+// dakikaya yuvarlama içindir. Sınır her birleştirmede o anki saate göre uygulanır: önlenen, damganın yerelde kalıcı
+// olmasıdır; saati hâlâ ileride olan cihazın değeri, damgası gelecekte kaldığı sürece üstün gelmeyi sürdürür.
+const FUTURE_MS = 5 * 60000;
+// Geçerli (sonlu, pozitif) damga, en çok max; değilse 0.
+const stamp = (v, max) => (Number.isFinite(v) && v > 0 ? Math.min(v, max) : 0);
+// Başka cihazdan gelen bir anı (ör. storage.sync'teki özet anı) aynı kuralla sınırlar.
+export const clampTs = (ts, now = Date.now()) => stamp(ts, now + FUTURE_MS);
+
+const isObj = (o) => !!o && typeof o === 'object' && !Array.isArray(o);
+// Haritadaki damga: yalnızca nesnenin kendi anahtarı sayılır (prototipten gelen "constructor" vb. değil).
+const tsOf = (map, k, max = Infinity) => (Object.hasOwn(map, k) ? stamp(map[k], max) : 0);
 
 const priority = (p) => (p.fav || p.mine ? 0 : p.status === 'alive' && p.ssl === true ? 1 : p.status === 'alive' ? 2 : 3);
 const score = (p) => p.sslMs ?? (p.latency != null ? p.latency + 1e5 : 1e9);
@@ -26,7 +51,8 @@ export function snapshotCandidates(proxies) {
 }
 
 // Proxy → kısa dizi. Zamanlar dakika cinsinden (boyut için).
-function packProxy(p) {
+// creds = false: kullanıcı adı/şifre yazılmaz.
+function packProxy(p, creds = true) {
   const min = (t) => (t ? Math.round(t / 60000) : 0);
   const row = [
     TYPE_CODE[p.type] || 'h', p.host, p.port, STATUS_CODE[p.status] || 'n', ANON_CODE[p.anon] || '',
@@ -34,7 +60,11 @@ function packProxy(p) {
     p.country || '', p.city || '', min(p.lastCheck), p.ok || 0, p.fail || 0,
     (p.fav ? 1 : 0) | (p.mine ? 2 : 0), min(p.flagTs), p.source || '',
   ];
-  if (p.user) row.push(p.user, p.pass || '');
+  // Kimlik bilgisinin son değiştiği an da gider: değişen şifre diğer cihazlardaki eskisinin yerini alabilsin.
+  // Bu an da dakikadır ama yuvarlanmaz (kesirli): yuvarlansaydı aynı dakikadaki ikinci değişiklik (yanlış yazılıp
+  // hemen düzeltilen şifre) diğer cihaza hiç ulaşmaz, yukarı yuvarlanan eski damga da yeni şifrenin yerine eskisini
+  // geri getirebilirdi.
+  if (creds && p.user) row.push(p.user, p.pass || '', stamp(p.credTs, Infinity) / 60000);
   return row;
 }
 
@@ -42,66 +72,180 @@ function packProxy(p) {
 const HOST_RE = /^(?:(?:\d{1,3}\.){3}\d{1,3}|[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?)$/i;
 const num = (v) => (Number.isFinite(v) ? v : -1);
 const str = (v, max) => (typeof v === 'string' ? v.slice(0, max) : '');
+// Kod → değer. Yalnızca tablonun kendi anahtarı geçerlidir: "constructor" gibi prototipten gelen bir ad da tabloda
+// "var" görünür ve türü metin olmayan bir proxy üretirdi (liste ekranı açılmaz, test işi yarıda kesilirdi).
+const code = (map, c) => (typeof c === 'string' && Object.hasOwn(map, c) ? map[c] : undefined);
 
-function unpackProxy(r) {
+// max: zaman damgalarının üst sınırı (bkz. FUTURE_MS).
+function unpackProxy(r, max) {
   if (!Array.isArray(r)) return null;
-  const [t, host, port, st, an, ssl, sslMs, lat, country, city, lc, ok, fail, flags, fts, source, user, pass] = r;
-  if (!(t in CODE_TYPE) || typeof host !== 'string' || !HOST_RE.test(host) || !Number.isInteger(port) || port < 1 || port > 65535) return null;
-  const type = CODE_TYPE[t];
+  const [t, host, port, st, an, ssl, sslMs, lat, country, city, lc, ok, fail, flags, fts, source, user, pass, cts] = r;
+  const type = code(CODE_TYPE, t);
+  if (!type || typeof host !== 'string' || !HOST_RE.test(host) || !Number.isInteger(port) || port < 1 || port > 65535) return null;
   const p = {
     id: `${type}://${host}:${port}`, type, host, port,
-    status: CODE_STATUS[st] || 'new', anon: CODE_ANON[an] || undefined,
+    status: code(CODE_STATUS, st) || 'new', anon: code(CODE_ANON, an),
     ssl: ssl === 1 ? true : ssl === 0 ? false : null,
     sslMs: num(sslMs) >= 0 ? sslMs : null, latency: num(lat) >= 0 ? lat : null,
     country: typeof country === 'string' && /^[A-Z]{2}$/.test(country) ? country : undefined,
     city: str(city, 80) || undefined,
-    lastCheck: num(lc) > 0 ? lc * 60000 : 0, ok: Math.max(0, num(ok)), fail: Math.max(0, num(fail)),
-    fav: !!(num(flags) & 1), mine: !!(num(flags) & 2), flagTs: num(fts) > 0 ? fts * 60000 : 0,
+    lastCheck: stamp(num(lc) * 60000, max), ok: Math.max(0, num(ok)), fail: Math.max(0, num(fail)),
+    fav: !!(num(flags) & 1), mine: !!(num(flags) & 2), flagTs: stamp(num(fts) * 60000, max),
     source: str(source, 40) || 'sync',
   };
-  if (typeof user === 'string' && user) Object.assign(p, { user: str(user, 256), pass: str(pass, 256) });
+  if (typeof user === 'string' && user) {
+    Object.assign(p, { user: str(user, 256), pass: str(pass, 256) });
+    // Eski sürümün satırında bu öğe yoktur (damga 0 sayılır). Kesirli dakika, milisaniyeye tam olarak geri döner.
+    const ct = stamp(Math.round(num(cts) * 60000), max);
+    if (ct) p.credTs = ct;
+  }
   return p;
 }
 
+// Kaynağın cihaza özgü alanları (indirme istatistikleri, süren indirmenin sayaçları): senkrona girmez,
+// uzaktan gelen kaynak yerelin yerini alırken korunur.
 const SOURCE_STATS = ['lastFetch', 'lastCount', 'lastNew', 'lastRemoved', 'error', 'failed', 'stat'];
 
-export function buildSnapshot({ proxies, settings, settingsTs, sources, sourcesTs, device }, maxProxies) {
+const TYPES = ['http', 'socks4', 'socks5', 'auto'];
+// Kimlik, damga haritalarında anahtar olur: harf ya da rakamla başlamalıdır ("__proto__" olamaz).
+const SOURCE_ID = /^[a-z0-9][\w.:-]{0,63}$/i;
+const typeList = (a) => Array.isArray(a) && a.length <= TYPES.length && a.every((t) => TYPES.includes(t));
+function parses(url) {
+  try {
+    return !!new URL(url);
+  } catch {
+    return false;
+  }
+}
+// Liste adresi ayrıştırılabilmelidir: "http://" gibi bir adres Kaynaklar ekranını (sourceHome) hataya düşürürdü.
+const feedOk = (f) => !!f && TYPES.includes(f.type) && typeof f.url === 'string' && f.url.length < 2048 && /^https?:\/\//i.test(f.url) && parses(f.url);
+
+// Kaynağın senkrona giren hâli: yalnızca bilinen alanlar, her biri denetlenmiş olarak; geçersiz kaynak için null.
+// Varsayılan kaynaklarda yalnızca seçim (açık/kapalı, türler) taşınır; adresleri her cihazın kendi listesindedir.
+// Kaynak olduğu gibi kopyalanırken başka cihazdan gelen her alan (ör. arayüzün HTML'e bastığı "failed") yerele giriyordu.
+export function cleanSource(s) {
+  if (!s || typeof s !== 'object' || typeof s.id !== 'string' || !SOURCE_ID.test(s.id)) return null;
+  if (s.types != null && !typeList(s.types)) return null;
+  const out = { id: s.id };
+  if (!s.custom) {
+    out.enabled = !!s.enabled;
+    if (s.types) out.types = [...s.types];
+    return out;
+  }
+  if (typeof s.name !== 'string') return null;
+  if (!Array.isArray(s.feeds) || !s.feeds.length || s.feeds.length > 10 || !s.feeds.every(feedOk)) return null;
+  if (s.autoTypes != null && !typeList(s.autoTypes)) return null;
+  Object.assign(out, { name: s.name.slice(0, 100), custom: true, enabled: !!s.enabled });
+  if (s.mine) out.mine = true;
+  if (s.types) out.types = [...s.types];
+  if (s.autoTypes) out.autoTypes = [...s.autoTypes];
+  out.feeds = s.feeds.map((f) => ({ type: f.type, url: f.url }));
+  return out;
+}
+
+export const validSource = (s) => !!cleanSource(s);
+
+// İki kaynağın senkrona giren hâli aynı mı diye bakmak için.
+const form = (s) => JSON.stringify(cleanSource(s));
+
+// Silme kayıtları ([kimlik, an] dizisi) → kimlik başına en yeni an. max: gelen damgaların üst sınırı.
+function tombstones(list, max = Infinity) {
+  const m = new Map();
+  for (const d of Array.isArray(list) ? list.slice(0, MAX_TOMBSTONES) : []) {
+    if (!Array.isArray(d) || typeof d[0] !== 'string' || !SOURCE_ID.test(d[0])) continue;
+    const t = stamp(d[1], max);
+    if (t > (m.get(d[0]) || 0)) m.set(d[0], t);
+  }
+  return m;
+}
+const tombList = (m) => [...m].sort((a, b) => b[1] - a[1]).slice(0, MAX_TOMBSTONES);
+
+// state: { proxies, settings, settingsTs, sources, sourcesTs, device } ve isteğe bağlı keyTs (ayar → an),
+// srcTs (kaynak kimliği → an), srcDel (silinen kullanıcı kaynakları: [kimlik, an]), creds (varsayılan true).
+// creds = false: kullanıcı adı/şifreler ve "Benim proxy'lerim" kaynakları (adresleri çoğu zaman sağlayıcı
+// anahtarını taşır) özete hiç yazılmaz.
+// keyTs / srcTs / srcDel yeni alanlardır; eski sürümler bunları yok sayar ve settingsTs / sourcesTs'ye bakar.
+export function buildSnapshot({ proxies, settings, settingsTs, sources, sourcesTs, device, keyTs, srcTs, srcDel, creds = true }, maxProxies) {
   const list = snapshotCandidates(proxies).slice(0, maxProxies);
   const s = { ...settings };
   for (const k of LOCAL_ONLY_SETTINGS) delete s[k];
+  // Varsayılan kaynaklar için yalnızca seçimler; kullanıcı kaynakları bilinen alanlarıyla.
+  const all = sources.map(cleanSource).filter(Boolean);
+  const src = creds ? all : all.filter((x) => !x.mine);
+  const pick = (map, keys) => Object.fromEntries(keys.filter((k) => tsOf(map, k)).map((k) => [k, map[k]]));
+  const kts = isObj(keyTs) ? pick(keyTs, Object.keys(s)) : null;
+  const sts = isObj(srcTs) ? pick(srcTs, src.map((x) => x.id)) : null;
+  const dels = Array.isArray(srcDel) ? tombList(tombstones(srcDel)) : null;
+  const top = (base, ...ts) => Math.max(stamp(base, Infinity), ...ts);
   return {
     v: SNAPSHOT_VERSION,
     ts: Date.now(),
     device,
     settings: s,
-    settingsTs: settingsTs || 0,
-    // Varsayılan kaynaklar için yalnızca seçimler; kullanıcı kaynakları tam olarak.
-    sources: sources.map((x) => {
-      if (x.custom) {
-        const c = { ...x };
-        for (const k of SOURCE_STATS) delete c[k];
-        return c;
-      }
-      return { id: x.id, enabled: x.enabled, types: x.types };
-    }),
-    sourcesTs: sourcesTs || 0,
-    proxies: list.map(packProxy),
+    // Eski sürümler tek damgaya bakar: en yeni değişikliğin anı.
+    settingsTs: top(settingsTs, ...Object.values(kts || {})),
+    ...(kts && { keyTs: kts }),
+    sources: src,
+    // Eski sürüm, damgası yeni olan listeyi kendi listesinin yerine koyar ve listede olmayan kullanıcı kaynaklarını
+    // siler. "Benim proxy'lerim" kaynakları bilerek çıkarılmış bir liste ona yeni diye sunulmaz (damga 0),
+    // yoksa o cihazdaki liste kaynakları silinirdi.
+    sourcesTs: src.length < all.length ? 0 : top(sourcesTs, ...Object.values(sts || {}), ...(dels || []).map((d) => d[1])),
+    ...(sts && { srcTs: sts }),
+    ...(dels && { srcDel: dels }),
+    proxies: list.map((p) => packProxy(p, creds)),
   };
+}
+
+/**
+ * Saati bir süre ileride kalmış cihazın kendi damgalarını şimdiye çeker: yoksa saat düzelince de her birleştirmeyi
+ * kazanır, "son gönderim / yoklama" anı ileride kaldığı için senkronu da durur.
+ * @param {object} local mergeSnapshot'taki local; isteğe bağlı status: senkron durum nesneleri ({ seenTs, lastPush… }).
+ * @param {number} [now]
+ * @returns {{ ids: string[], meta: boolean }} Damgası değişen proxy'ler; başka bir damga değişti mi.
+ */
+export function clampLocalStamps(local, now = Date.now()) {
+  const max = now + FUTURE_MS;
+  const fix = (o, k, to = now) => o[k] > max && ((o[k] = to), true);
+  let meta = false;
+  for (const m of [local.keyTs, local.srcTs]) if (isObj(m)) for (const k of Object.keys(m)) meta = fix(m, k) || meta;
+  for (const d of Array.isArray(local.srcDel) ? local.srcDel : []) if (Array.isArray(d)) meta = fix(d, 1) || meta;
+  for (const k of ['settingsTs', 'sourcesTs']) meta = fix(local, k) || meta;
+  // Görülen özet anı sıfırlanır: ileride kalırsa diğer cihazların özetleri "eski" sayılıp hiç alınmaz.
+  for (const s of Array.isArray(local.status) ? local.status : []) {
+    if (isObj(s)) for (const k of ['seenTs', 'lastPush', 'lastPull', 'lastCheck']) meta = fix(s, k, k === 'seenTs' ? 0 : now) || meta;
+  }
+  const ids = [];
+  for (const p of local.proxies.values()) {
+    let hit = false;
+    for (const k of ['lastCheck', 'flagTs', 'credTs']) hit = fix(p, k) || hit;
+    if (hit) ids.push(p.id);
+  }
+  return { ids, meta };
 }
 
 const TEST_FIELDS = ['status', 'anon', 'ssl', 'sslMs', 'latency', 'lastCheck', 'ok', 'fail', 'country', 'city'];
 
-// Uzak özeti yerel duruma uygular. local = { proxies: Map, settings, settingsTs, sources, sourcesTs }.
-// Dönüş: { added, updated, settings: bool, sources: bool } — değişen yerel nesneler yerinde güncellenir.
-export function mergeSnapshot(local, snap) {
-  const res = { added: [], updated: [], settings: false, sources: false };
+// Uzak özeti yerel duruma uygular.
+// local = { proxies: Map, settings, settingsTs, keyTs, sources, sourcesTs, srcTs, srcDel } (keyTs, srcTs ve srcDel yoksa boş sayılır).
+// Dönüş: { added, updated, healed, settings: bool, sources: bool }; settings / sources yalnızca ayarlar ya da kaynak
+// listesi gerçekten değiştiyse true olur; healed: yalnızca ileri kalmış damgası düzeltilen proxy'ler (kaydedilmeli).
+// Değişen yerel nesneler yerinde güncellenir ya da local üzerinde yenisiyle değiştirilir; damgalar (keyTs, srcTs,
+// srcDel, settingsTs, sourcesTs) değer değişmese de değişebilir, çağıran bunları her birleştirmeden sonra local'den
+// geri almalıdır.
+// opts.now: sınama için saat. Özetin kendi anı (snap.ts) da yerinde sınırlanır: çağıran onu "görüldü" işareti olarak saklar.
+export function mergeSnapshot(local, snap, opts) {
+  const res = { added: [], updated: [], healed: [], settings: false, sources: false };
   if (!snap || snap.v !== SNAPSHOT_VERSION) return res;
-  for (const row of Array.isArray(snap.proxies) ? snap.proxies : []) {
-    const r = unpackProxy(row);
+  const now = opts?.now ?? Date.now();
+  const max = now + FUTURE_MS;
+  if (snap.ts > max) snap.ts = max;
+  res.healed = clampLocalStamps(local, now).ids;
+  for (const row of Array.isArray(snap.proxies) ? snap.proxies.slice(0, MAX_ROWS) : []) {
+    const r = unpackProxy(row, max);
     if (!r) continue; // geçersiz satır
     const l = local.proxies.get(r.id);
     if (!l) {
-      local.proxies.set(r.id, { ...r, added: Date.now(), streak: 0 });
+      local.proxies.set(r.id, { ...r, added: now, streak: 0 });
       res.added.push(r.id);
       continue;
     }
@@ -115,49 +259,191 @@ export function mergeSnapshot(local, snap) {
       Object.assign(l, { fav: r.fav, mine: r.mine, flagTs: r.flagTs });
       changed = true;
     }
-    if (r.user && !l.user) Object.assign(l, { user: r.user, pass: r.pass }), (changed = true);
+    // Kimlik bilgisi: yerelde yoksa ya da uzaktaki daha yeni değiştirildiyse alınır. Damgasız satır (eski sürüm)
+    // yereldekinin yerini almaz; eskiden damga hiç yoktu ve değişen şifre diğer cihazlara hiç ulaşmıyordu.
+    if (r.user && (!l.user || (r.credTs || 0) > (l.credTs || 0))) {
+      if (r.user !== l.user || r.pass !== l.pass) changed = true;
+      Object.assign(l, { user: r.user, pass: r.pass }, r.credTs && { credTs: r.credTs });
+    }
     if (changed) res.updated.push(r.id);
   }
-  if ((snap.settingsTs || 0) > (local.settingsTs || 0) && snap.settings && typeof snap.settings === 'object') {
-    // Yalnızca bilinen ayarlar, yereldekiyle aynı türdeyse alınır.
-    const incoming = {};
-    for (const [k, v] of Object.entries(snap.settings)) {
-      if (LOCAL_ONLY_SETTINGS.includes(k) || !(k in local.settings)) continue;
-      const lv = local.settings[k];
-      if (Array.isArray(lv) ? Array.isArray(v) && v.every((x) => typeof x === 'string') : typeof v === typeof lv) incoming[k] = v;
-    }
-    local.settings = { ...local.settings, ...incoming };
-    local.settingsTs = snap.settingsTs;
-    res.settings = true;
-  }
-  if ((snap.sourcesTs || 0) > (local.sourcesTs || 0) && Array.isArray(snap.sources)) {
-    const byId = new Map(local.sources.map((s) => [s.id, s]));
-    const out = [];
-    for (const rs of snap.sources) {
-      if (!validSource(rs)) continue;
-      const ls = byId.get(rs.id);
-      if (rs.custom) out.push(ls ? { ...ls, ...rs } : rs);
-      else if (ls) out.push({ ...ls, enabled: rs.enabled, types: rs.types });
-      byId.delete(rs.id);
-    }
-    for (const ls of byId.values()) if (!ls.custom) out.push(ls); // uzakta olmayan varsayılanlar korunur
-    local.sources = out;
-    local.sourcesTs = snap.sourcesTs;
-    res.sources = true;
-  }
+  mergeSettings(local, snap, max, res);
+  mergeSources(local, snap, max, res);
   return res;
 }
 
-const TYPES = ['http', 'socks4', 'socks5', 'auto'];
-function validSource(s) {
-  if (!s || typeof s.id !== 'string' || s.id.length > 64) return false;
-  if (s.types !== undefined && !(Array.isArray(s.types) && s.types.every((t) => TYPES.includes(t)))) return false;
-  if (!s.custom) return true;
-  return (
-    typeof s.name === 'string' && s.name.length <= 100 &&
-    Array.isArray(s.feeds) && s.feeds.length > 0 && s.feeds.length <= 10 &&
-    s.feeds.every((f) => f && TYPES.includes(f.type) && typeof f.url === 'string' && /^https?:\/\//i.test(f.url) && f.url.length < 2048)
-  );
+// Ayarlar tek tek birleştirilir: uzaktaki ayar, damgası yereldekinden yeniyse alınır. Hiç değiştirilmemiş ayarın
+// damgası yoktur (0): değiştirilmiş bir değerin yerini alamaz, kendisi her değiştirilmiş değeri kabul eder.
+function mergeSettings(local, snap, max, res) {
+  const keyTs = isObj(local.keyTs) ? local.keyTs : (local.keyTs = {});
+  const rs = snap.settings;
+  if (!isObj(rs)) return;
+  // keyTs göndermeyen cihaz eski sürümdür: tek damgası, gönderdiği her ayarın damgası sayılır.
+  const perKey = isObj(snap.keyTs) ? snap.keyTs : null;
+  const block = stamp(snap.settingsTs, max);
+  const taken = {};
+  let top = 0;
+  for (const [k, def] of Object.entries(DEFAULT_SETTINGS)) {
+    // Yalnızca bilinen ve cihaza özgü olmayan ayarlar.
+    if (LOCAL_ONLY_SETTINGS.includes(k) || !Object.hasOwn(rs, k)) continue;
+    const t = perKey ? tsOf(perKey, k, max) : block;
+    if (t <= tsOf(keyTs, k)) continue;
+    // Önce tür (liste ise metin listesi), sonra ayarın kendi kuralı: aralık dışı sayı sınıra çekilir, listenin
+    // bozuk girişleri atılır, geçersiz değer hiç alınmaz.
+    const v = rs[k];
+    if (Array.isArray(def) ? !(Array.isArray(v) && v.every((x) => typeof x === 'string')) : typeof v !== typeof def) continue;
+    const c = cleanSetting(k, v);
+    if (c === undefined) continue;
+    keyTs[k] = t;
+    top = Math.max(top, t);
+    if (JSON.stringify(c) !== JSON.stringify(local.settings[k])) taken[k] = c;
+  }
+  if (Object.keys(taken).length) {
+    local.settings = { ...local.settings, ...taken };
+    res.settings = true;
+  }
+  if (top > (local.settingsTs || 0)) local.settingsTs = top;
+}
+
+const DEFAULT_IDS = new Set(DEFAULT_SOURCES.map((s) => s.id));
+
+// Kaynaklar da tek tek birleştirilir. Varsayılan kaynaklarda seçim (açık/kapalı, türler) damgası yeni olandan
+// alınır. Kullanıcı kaynakları birleşimdir: uzaktaki özette olmayan yerel kaynak silinmez (gönderen onu hiç
+// görmemiş, eski sürüm ya da "Benim proxy'lerim" kaynaklarını göndermeyen bir cihaz olabilir); silme yalnızca
+// silme kaydıyla (srcDel) taşınır.
+function mergeSources(local, snap, max, res) {
+  // srcTs göndermeyen cihaz eski sürümdür: liste damgası, gönderdiği her kaynağın damgası sayılır.
+  const perSrc = isObj(snap.srcTs) ? snap.srcTs : null;
+  const block = stamp(snap.sourcesTs, max);
+  const srcTs = isObj(local.srcTs) ? local.srcTs : (local.srcTs = {});
+  const dels = tombstones(local.srcDel);
+  const rdels = tombstones(snap.srcDel, max);
+  const list = Array.isArray(local.sources) ? local.sources : [];
+  const byId = new Map(list.map((s) => [s.id, s]));
+  const fresh = [];
+  const swap = new Map();
+  const gone = new Set();
+  const seen = new Set();
+  let top = 0;
+  for (const raw of Array.isArray(snap.sources) ? snap.sources.slice(0, MAX_SOURCES) : []) {
+    const rs = cleanSource(raw);
+    if (!rs || seen.has(rs.id)) continue;
+    seen.add(rs.id);
+    const t = perSrc ? tsOf(perSrc, rs.id, max) : block;
+    const ls = byId.get(rs.id);
+    // Kimlik çakışması (varsayılan kaynağın kimliğini taşıyan kullanıcı kaynağı ya da tersi) ve bu sürümde
+    // olmayan varsayılan kaynak alınmaz.
+    if (ls ? !ls.custom !== !rs.custom : !rs.custom || DEFAULT_IDS.has(rs.id)) continue;
+    if (rs.custom) {
+      // Gönderenin kendi silme kaydı bu hâlinden eski değilse kaynak onda da silinmiştir.
+      if (rdels.has(rs.id) && rdels.get(rs.id) >= t) continue;
+      if (!ls) {
+        // Burada silinmiş kaynak, silindikten sonra değiştirilmediyse geri gelmez.
+        if (dels.has(rs.id) && dels.get(rs.id) >= t) continue;
+        fresh.push(rs);
+        if (t) srcTs[rs.id] = t;
+        top = Math.max(top, t);
+        continue;
+      }
+    }
+    if (t <= tsOf(srcTs, rs.id)) continue;
+    srcTs[rs.id] = t;
+    top = Math.max(top, t);
+    if (form(ls) === JSON.stringify(rs)) continue;
+    if (rs.custom) {
+      const next = { ...rs };
+      for (const k of SOURCE_STATS) if (k in ls) next[k] = ls[k];
+      swap.set(rs.id, next);
+    } else {
+      const next = { ...ls, enabled: rs.enabled, types: rs.types };
+      if (!rs.types) delete next.types;
+      swap.set(rs.id, next);
+    }
+  }
+  let delChanged = false;
+  for (const [id, t] of rdels) {
+    const ls = byId.get(id);
+    // Silme, kaynağın yereldeki son hâlinden yeniyse geçerlidir (silindikten sonra düzenlenen kaynak kalır).
+    if (ls && ls.custom && t > tsOf(srcTs, id)) {
+      gone.add(id);
+      delete srcTs[id];
+    }
+    if (t > (dels.get(id) || 0)) {
+      dels.set(id, t);
+      top = Math.max(top, t);
+      delChanged = true;
+    }
+  }
+  if (fresh.length || swap.size || gone.size) {
+    local.sources = [...fresh, ...list.filter((s) => !gone.has(s.id)).map((s) => swap.get(s.id) || s)];
+    res.sources = true;
+  }
+  if (!Array.isArray(local.srcDel)) local.srcDel = tombList(dels);
+  else if (delChanged) local.srcDel.splice(0, local.srcDel.length, ...tombList(dels));
+  if (top > (local.sourcesTs || 0)) local.sourcesTs = top;
+}
+
+// ---------------------------------------------------------------- damgalar (arka plan kullanır)
+
+// Kaydedilen ayarları damgalar: değeri değişen her ayar now damgasını alır. Cihaza özgü ayarlar damgalanmaz;
+// yalnızca onlar değiştiyse changed false kalır (eskiden kaydedilen her ayar, hepsinin ortak damgasını yeniliyordu).
+export function stampSettings(prev, next, keyTs, now = Date.now()) {
+  const out = { ...keyTs };
+  let changed = false;
+  for (const k of Object.keys(DEFAULT_SETTINGS)) {
+    if (LOCAL_ONLY_SETTINGS.includes(k) || !next || !Object.hasOwn(next, k)) continue;
+    if (JSON.stringify(prev?.[k]) === JSON.stringify(next[k])) continue;
+    out[k] = now;
+    changed = true;
+  }
+  return { keyTs: out, changed };
+}
+
+// Kaydedilen kaynak listesini damgalar. Senkrona giren hâli (varsayılan kaynakta seçim, kullanıcı kaynağında
+// bilinen alanlar) değişen ya da yeni eklenen her kaynak now damgasını alır; listeden çıkan kullanıcı kaynağı için
+// silme kaydı tutulur ki başka bir cihazın özeti onu geri getirmesin. İndirme istatistikleri değişiklik sayılmaz.
+export function stampSources(prev, next, srcTs, srcDel, now = Date.now()) {
+  const out = { ...srcTs };
+  const dels = tombstones(srcDel);
+  const before = new Map((prev || []).map((s) => [s.id, s]));
+  let changed = false;
+  for (const s of next || []) {
+    const old = before.get(s.id);
+    before.delete(s.id);
+    if (old && form(old) === form(s)) continue;
+    out[s.id] = now;
+    changed = true;
+  }
+  for (const s of before.values()) {
+    if (!s.custom) continue;
+    delete out[s.id];
+    dels.set(s.id, Math.max(now, dels.get(s.id) || 0));
+    changed = true;
+  }
+  return { srcTs: out, srcDel: tombList(dels), changed };
+}
+
+// 1.2.7'den yükseltilen kurulum için (damga haritaları henüz kayıtlı değil): varsayılandan farklı her ayar ve kaynak
+// seçimi ile kullanıcının eklediği her kaynak, o sürümün tek damgasını alır; böylece ilk birleştirmede korunurlar.
+// O damga da yoksa 1: hiç değiştirilmemişten (0) yeni, gerçek her değişiklikten eski. Var olan harita aynen döner.
+export function initSyncMeta({ settings, settingsTs, sources, sourcesTs, keyTs, srcTs } = {}) {
+  if (!isObj(keyTs)) {
+    keyTs = {};
+    const t = stamp(settingsTs, Infinity) || 1;
+    for (const [k, def] of Object.entries(DEFAULT_SETTINGS)) {
+      if (LOCAL_ONLY_SETTINGS.includes(k) || !isObj(settings) || !Object.hasOwn(settings, k)) continue;
+      if (JSON.stringify(settings[k]) !== JSON.stringify(def)) keyTs[k] = t;
+    }
+  }
+  if (!isObj(srcTs)) {
+    srcTs = {};
+    const t = stamp(sourcesTs, Infinity) || 1;
+    const defs = new Map(DEFAULT_SOURCES.map((s) => [s.id, form(s)]));
+    for (const s of Array.isArray(sources) ? sources : []) {
+      if (s.custom ? !DEFAULT_IDS.has(s.id) : defs.has(s.id) && form(s) !== defs.get(s.id)) srcTs[s.id] = t;
+    }
+  }
+  return { keyTs, srcTs };
 }
 
 // ---------------------------------------------------------------- sıkıştırma ve parçalama
@@ -184,9 +470,22 @@ export async function compress(obj) {
   return toBase64(await streamBytes(input));
 }
 
+// Açılan veri MAX_BYTES'ı geçerse okuma kesilir: birkaç KB'lik bir gzip yüzlerce MB'ye açılıp belleği doldurabilir.
 export async function decompress(b64) {
-  const input = new Blob([fromBase64(b64)]).stream().pipeThrough(new DecompressionStream('gzip'));
-  return JSON.parse(new TextDecoder().decode(await streamBytes(input)));
+  const reader = new Blob([fromBase64(b64)]).stream().pipeThrough(new DecompressionStream('gzip')).getReader();
+  const parts = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.length;
+    if (size > MAX_BYTES) {
+      reader.cancel().catch(() => {});
+      throw new Error('e.syncTooLarge');
+    }
+    parts.push(value);
+  }
+  return JSON.parse(await new Blob(parts).text());
 }
 
 // chrome.storage.sync sınırları: öğe başına 8 KB, toplam 100 KB.

@@ -53,6 +53,9 @@ body { display: flex; flex-direction: column; overflow: hidden; }
 .cat.c-dead .n { color: var(--err); }
 .side-sep { height: 1px; background: var(--line); margin: 10px 6px; }
 .side-foot { margin-top: auto; padding: 12px 8px 4px; color: var(--muted); font-size: 11.5px; line-height: 1.6; }
+/* Kenar çubuğundaki uyarılar (gizli pencereler, WebRTC): metin, altında küçük düğme. */
+.side-warn { margin-bottom: 8px; color: var(--warn); line-height: 1.45; }
+.side-warn .btn { display: flex; width: max-content; max-width: 100%; margin-top: 5px; color: var(--text); }
 .rate-note { display: flex; align-items: center; gap: 4px; margin-top: 6px; }
 .rate-note a { color: var(--faint); text-decoration: none; }
 .rate-note a:hover { color: var(--muted); text-decoration: underline; }
@@ -291,14 +294,14 @@ main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
 .google-btn:hover { background: #f8f9fa; border-color: #c6c9cd; }
 .google-btn svg { width: 18px; height: 18px; }
 .drive-account { font-weight: 600; }
-.drive-account .ok, .sync-status .warn { color: var(--ok); }
-.sync-status .warn { color: var(--warn); }
+.drive-account .ok { color: var(--ok); }
+.sync-status .warn, .sync-status.warn { color: var(--warn); }
 .adv summary { cursor: pointer; color: var(--muted); font-size: 12.5px; }
 .adv[open] summary { margin-bottom: 10px; }
 .adv label { display: flex; flex-direction: column; gap: 5px; color: var(--muted); font-size: 12.5px; margin-bottom: 10px; }
 
-/* Yalnızca dar ekranda görünen öğeler (çark düğmesi, Ayarlar/Kaynaklar sekmeleri). */
-.m-only, .m-tabs { display: none; }
+/* Yalnızca dar ekranda görünen öğeler (çark düğmesi, Ayarlar/Kaynaklar sekmeleri, uyarı satırı). */
+.m-only, .m-tabs, .m-warn { display: none; }
 .app-version { margin-top: 4px; font: 12px var(--mono); }
 
 /* Site testi: tablodaki küçük rozetler ve Ayarlar'daki site listesi */
@@ -362,6 +365,7 @@ body.grabbing, body.grabbing * { cursor: grabbing !important; }
   .cat .n { margin-left: 4px; }
   .side-sep { width: 1px; height: 22px; margin: 0 4px; flex: none; }
   .side-foot { display: none; }
+  .m-warn { display: block; padding: 8px 12px 0; font-size: 12px; line-height: 1.4; color: var(--warn); }
   /* Araç çubuğu tek satır, yana kayar; açılır menüler alttan açılan sayfa olur (kayan çubukta kırpılmasın). */
   .toolbar { padding: 8px 6px; gap: 5px; flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; }
   .toolbar .btn { padding: 0 9px; gap: 5px; }

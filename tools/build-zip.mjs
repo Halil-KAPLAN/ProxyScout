@@ -109,6 +109,8 @@ export function firefoxManifest(m) {
     homepage_url: m.homepage_url,
     permissions: [...permissions, ...(m.host_permissions || [])],
     ...(m.optional_permissions ? { optional_permissions: m.optional_permissions } : {}),
+    // MV2'de sayfa politikası nesne değil tek bir metindir; Firefox sayfaları da aynı politikayla çalışır.
+    content_security_policy: m.content_security_policy?.extension_pages,
     background: { page: 'background.html', persistent: true },
     browser_action: m.action,
     options_ui: m.options_ui,

@@ -59,6 +59,7 @@
         <button type="button" data-mview="settings" data-i18n="nav.settings"></button>
         <button type="button" data-mview="sources" data-i18n="nav.sources"></button>
       </nav>
+      <div class="m-warn" id="mWarn" role="status" hidden></div>
       <!-- Proxy listesi -->
       <section class="view" id="view-list">
         <div class="toolbar">
@@ -85,8 +86,8 @@
               <button data-copy="visible" data-i18n="menu.copy.visible"></button>
               <button data-copy="visible-scheme" data-i18n="menu.copy.visibleScheme"></button>
               <hr />
-              <button data-copy="file-mine" data-i18n="menu.copy.fileMine"></button>
-              <button data-copy="file-visible" data-i18n="menu.copy.fileVisible"></button>
+              <button data-copy="file-mine" data-i18n="menu.copy.fileMine" data-i18n-title="menu.copy.fileTitle"></button>
+              <button data-copy="file-visible" data-i18n="menu.copy.fileVisible" data-i18n-title="menu.copy.fileTitle"></button>
             </div>
           </div>
           <div class="menu-wrap">
@@ -154,8 +155,8 @@
           </div>
         </div>
         <form class="src-add" id="srcAdd">
-          <input class="input" name="name" data-i18n-ph="src.namePh" required />
-          <input class="input grow" name="url" type="url" data-i18n-ph="src.urlPh" required />
+          <input class="input" name="name" data-i18n-ph="src.namePh" maxlength="100" required />
+          <input class="input grow" name="url" type="url" data-i18n-ph="src.urlPh" maxlength="2047" autocapitalize="off" autocomplete="off" spellcheck="false" required />
           <select class="input" name="type">
             <option value="http">HTTP</option>
             <option value="socks4">SOCKS4</option>
@@ -186,9 +187,9 @@
           </fieldset>
           <fieldset>
             <legend data-i18n="set.test"></legend>
-            <label><span data-i18n="set.concurrency"></span> <input class="input" type="number" name="concurrency" min="5" max="250" /></label>
-            <label><span data-i18n="set.timeout"></span> <input class="input" type="number" name="timeout" min="1000" max="60000" step="500" /></label>
-            <label><span data-i18n="set.sslTimeout"></span> <input class="input" type="number" name="sslTimeout" min="1000" max="60000" step="500" /></label>
+            <label><span data-i18n="set.concurrency"></span> <input class="input" type="number" name="concurrency" min="5" max="250" required /></label>
+            <label><span data-i18n="set.timeout"></span> <input class="input" type="number" name="timeout" min="1000" max="60000" step="500" required /></label>
+            <label><span data-i18n="set.sslTimeout"></span> <input class="input" type="number" name="sslTimeout" min="1000" max="60000" step="500" required /></label>
             <label class="wide"><span data-i18n="set.judge"></span> <input class="input" type="url" name="judgeUrl" /><small data-i18n="set.judgeHint"></small></label>
             <label class="check"><span class="switch"><input type="checkbox" name="sslTest" /><span></span></span> <span data-i18n="set.sslTest"></span></label>
             <label class="check"><span class="switch"><input type="checkbox" name="geo" /><span></span></span> <span data-i18n="set.geo"></span></label>
@@ -199,7 +200,7 @@
             <label class="check"><span class="switch"><input type="checkbox" name="siteTest" /><span></span></span> <span data-i18n="set.siteTestOn"></span></label>
             <div class="wide site-list" id="siteList"></div>
             <div class="wide site-add">
-              <input class="input" id="siteAddUrl" data-i18n-ph="set.siteAddPh" />
+              <input class="input" id="siteAddUrl" data-i18n-ph="set.siteAddPh" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" />
               <button type="button" class="btn" id="siteAddBtn"></button>
             </div>
             <small class="wide" data-i18n="set.siteTestNote"></small>
@@ -207,7 +208,7 @@
           <fieldset>
             <legend data-i18n="set.download"></legend>
             <label class="check"><span class="switch"><input type="checkbox" name="autoTestAfterDownload" /><span></span></span> <span data-i18n="set.autoTest"></span></label>
-            <label><span data-i18n="set.maxPerSource"></span> <input class="input" type="number" name="maxPerSource" min="0" /></label>
+            <label><span data-i18n="set.maxPerSource"></span> <input class="input" type="number" name="maxPerSource" min="0" required /></label>
           </fieldset>
           <!-- Dar ekranda araç çubuğundaki "İçe aktar" buraya taşınır. -->
           <fieldset class="m-only">
@@ -219,16 +220,17 @@
             <legend data-i18n="set.connection"></legend>
             <!-- Dar ekranda üst çubuktaki "Otomatik geçiş" buraya taşınır. -->
             <label class="check m-only" data-i18n-title="auto.title"><span class="switch"><input type="checkbox" id="autoSwitchM" /><span></span></span> <span data-i18n="auto.label"></span></label>
-            <label><span data-i18n="set.watch"></span> <input class="input" type="number" name="watchMinutes" min="1" max="60" /></label>
-            <label><span data-i18n="set.recheck"></span> <input class="input" type="number" name="recheckMinutes" min="0" max="1440" /></label>
+            <label><span data-i18n="set.watch"></span> <input class="input" type="number" name="watchMinutes" min="1" max="60" required /></label>
+            <label><span data-i18n="set.recheck"></span> <input class="input" type="number" name="recheckMinutes" min="0" max="1440" required /></label>
             <label class="check wide" id="webrtcRow"><span class="switch"><input type="checkbox" name="webrtcProtect" /><span></span></span> <span data-i18n="set.webrtc"></span></label>
             <small class="wide" data-i18n="set.webrtcHelp"></small>
             <label class="check wide"><span class="switch"><input type="checkbox" name="routeOnly" id="routeOnly" /><span></span></span> <span data-i18n="set.routeOnly"></span></label>
+            <!-- Alan adı kutuları: telefon klavyesi ilk harfi büyütmesin / düzeltmesin (Türkçe düzende "İ" üretir). -->
             <label class="wide" id="onlySitesRow"><span data-i18n-html="set.onlySites"></span>
-              <textarea class="input mono" name="onlySites" rows="4" placeholder="youtube.com&#10;*.example.org"></textarea>
+              <textarea class="input mono" name="onlySites" rows="4" placeholder="youtube.com&#10;*.example.org" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false"></textarea>
             </label>
             <label class="wide"><span data-i18n-html="set.bypass"></span>
-              <textarea class="input mono" name="bypass" rows="5"></textarea>
+              <textarea class="input mono" name="bypass" rows="5" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false"></textarea>
             </label>
           </fieldset>
           <fieldset class="sync-box">
@@ -242,9 +244,13 @@
             <div class="wide drive-row drive-part">
               <button type="button" class="btn google-btn" id="driveConnect"></button>
               <div class="drive-account" id="driveAccount" hidden></div>
-              <button type="button" class="btn sm danger" id="driveDisconnect" data-i18n="sync.disconnect"></button>
+              <button type="button" class="btn sm danger" id="driveDisconnect" data-i18n="sync.disconnect" data-i18n-title="sync.disconnectTitle"></button>
             </div>
             <div class="wide sync-status drive-part" id="syncDriveStatus"></div>
+            <!-- Şifreler ve liste adresleri yalnızca bu seçenek açıkken senkrona yazılır (cihaza özel, varsayılan kapalı). -->
+            <div class="wide sync-sep" id="syncCredsSep"></div>
+            <label class="check" id="syncCredsRow"><span class="switch"><input type="checkbox" name="syncCreds" /><span></span></span> <span data-i18n="set.syncCreds"></span></label>
+            <small class="wide" id="syncCredsHelp" data-i18n="set.syncCredsHelp"></small>
             <div class="wide sync-status warn" id="syncCredsNote" hidden></div>
             <div class="wide sync-actions" id="syncActions"><button type="button" class="btn" id="syncNow"></button></div>
             <details class="wide adv drive-part" id="driveAdvanced">

@@ -3,17 +3,20 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import { readFileSync } from 'node:fs';
-import { buildPac, findProxy, toProxyInfo, shExpMatch, checkMarker, directMarker, directiveFor, httpsCheckHost, activeCheckHost } from '../extension/lib/pac.js';
+import { buildPac, findProxy, toProxyInfo, shExpMatch, checkMarker, markDirect, directiveFor, httpsCheckHost, activeCheckHost, MARKER_TTL } from '../extension/lib/pac.js';
 import { firefoxManifest, GECKO_ID } from '../tools/build-zip.mjs';
 
-// Chrome'un PAC'ini ve Firefox'un findProxy'sini aynı girdilerle çalıştırıp sonuçları karşılaştırır.
+// Chrome'un PAC'ini ve Firefox'un findProxy'sini aynı istekle çalıştırıp sonuçları karşılaştırır. PAC çıplak bir
+// ortamda (hazır shExpMatch yok) ve Chrome'un yaptığı gibi çağrılır: alan adı köşeli parantezsiz, https/wss'de adres
+// olarak yalnızca "şema://alan-adı/". Firefox ise proxy.onRequest'te tam adresi görür.
 function both(cfg) {
-  const ctx = { shExpMatch };
-  vm.createContext(ctx);
+  const ctx = vm.createContext({});
   vm.runInContext(buildPac(cfg), ctx);
   return (url) => {
-    const host = new URL(url).hostname;
-    return [ctx.FindProxyForURL(url, host), findProxy(cfg, url, host)];
+    const u = new URL(url);
+    const host = u.hostname.replace(/^\[|\]$/g, '');
+    const seen = /^(https|wss):$/.test(u.protocol) ? `${u.protocol}//${u.host}/` : url;
+    return [ctx.FindProxyForURL(seen, host), findProxy(cfg, url, host)];
   };
 }
 
@@ -22,18 +25,31 @@ test('findProxy, PAC betiğiyle her durumda aynı kararı verir', () => {
   const ph = { type: 'http', host: '1.2.3.4', port: 8080 };
   const p5 = { type: 'socks5', host: '5.6.7.8', port: 1080 };
   const p4 = { type: 'socks4', host: '9.9.9.9', port: 4145 };
+  const past = Date.now() - 2 * MARKER_TTL * 1000; // süresi geçmiş işaretler
   const urls = [
     `http://httpbin.org/get?${checkMarker(T, p5)}&_=x`,
     `http://httpbin.org/get?${checkMarker(T, p4)}`,
     `http://httpbin.org/get?${checkMarker(T, ph)}`,
-    `http://httpbin.org/get?__pxc${T}=BOZUK`,
-    `http://httpbin.org/ip?${directMarker(T)}`,
+    `http://httpbin.org/get?${checkMarker(T, ph, past)}`,
+    `http://httpbin.org/get?${checkMarker('ffffffffffffffff', ph)}`,
+    'http://httpbin.org/get?__pxc=BOZUK',
+    `http://httpbin.org/get?__pxc${T}=PROXY~6.6.6.6~80`, // eski biçim
+    markDirect(T, 'http://httpbin.org/ip'),
+    markDirect(T, 'http://httpbin.org/ip', past),
+    markDirect(T, 'http://httpbin.org/ip').replace('httpbin.org', 'evil.com'), // başka alan adına taşınmış işaret
+    `http://httpbin.org/ip?__pxd${T}=1`, // eski biçim
     `https://${httpsCheckHost(T, ph, 'n1')}/cdn-cgi/trace`,
     `https://${httpsCheckHost(T, p5, 'n2')}/cdn-cgi/trace`,
     `https://${httpsCheckHost(T, p4, 'n3')}/cdn-cgi/trace`,
+    `https://${httpsCheckHost(T, ph, 'n1', past)}/cdn-cgi/trace`,
     `https://pxs${T.slice(0, 10)}-h-bozuk.cloudflareaccess.com/`,
+    `https://pxs${T.slice(0, 10)}-h-6-6-6-6-80-x.cloudflareaccess.com/`, // eski biçim
     `https://${httpsCheckHost('ffffffffffffffff', ph, 'a')}/`,
     'http://evil.com/?__pxcWRONG=PROXY~6.6.6.6~80',
+    'http://[2001:db8::1]/',
+    'https://[2001:db8::1]:8443/x',
+    'http://[::ffff:192.0.2.9]/',
+    'http://[::1]:3000/',
     'https://api.ipify.org/',
     'https://example.com/path?q=1',
     'http://router/',
@@ -44,12 +60,15 @@ test('findProxy, PAC betiğiyle her durumda aynı kararı verir', () => {
     'https://git.corp.lan/',
     'https://corp.lan/',
     `https://${activeCheckHost(T, 'n4')}/cdn-cgi/trace`,
+    `https://${activeCheckHost(T, 'n4', past)}/cdn-cgi/trace`,
     `https://${activeCheckHost('ffffffffffffffff', 'n5')}/`,
+    `https://pxa${T.slice(0, 10)}-n6.cloudflareaccess.com/`, // eski biçim
     'https://www.youtube.com/watch',
     'https://youtube.com/',
     'https://notyoutube.com/',
     'https://m.wikipedia.org/',
     'https://192.168.5.5/',
+    'https://oauth2.googleapis.com/token',
   ];
   const cfgs = [
     { token: T, active: directiveFor(ph), bypass: ['<local>', 'localhost', '192.168.0.0/16', '10.0.0.0/8', '*.corp.lan'], hostMap: { 'api.ipify.org': 'PROXY 7.7.7.7:80' } },
@@ -58,14 +77,21 @@ test('findProxy, PAC betiğiyle her durumda aynı kararı verir', () => {
     { token: T },
     { token: T, active: directiveFor(ph), bypass: ['<local>', '192.168.0.0/16'], only: ['youtube.com', '*.wikipedia.org', '192.168.0.0/16'] },
     { token: T, active: directiveFor(p5), bypass: [], only: [] },
+    { token: T, active: directiveFor(ph), bypass: ['<local>', '(ofis', '[::1]', 'Git.Corp.LAN'], only: ['YouTube.com', '+.corp.example', '2001:db8::1'], direct: ['OAuth2.googleapis.com'] },
   ];
+  const seen = new Set();
   for (const cfg of cfgs) {
     const run = both(cfg);
     for (const u of urls) {
       const [pac, js] = run(u);
       assert.equal(js, pac, `${u} (active=${cfg.active})`);
+      seen.add(pac);
     }
   }
+  // Karşılaştırma boş değil: her tür karar (doğrudan, aktif proxy, işaretteki proxy, hostMap) en az bir kez çıktı;
+  // eski sürümün bozuk işaretleri gönderdiği kara delik artık hiç dönmüyor.
+  for (const d of ['DIRECT', directiveFor(ph), directiveFor(p5), directiveFor(p4), 'PROXY 7.7.7.7:80']) assert.ok(seen.has(d), d);
+  assert.ok(!seen.has('PROXY 0.0.0.0:9') && !seen.has('PROXY 6.6.6.6:80'));
 });
 
 test('toProxyInfo: PAC yönergesi → Firefox ProxyInfo', () => {
@@ -84,6 +110,12 @@ test('shExpMatch: * ve ? joker karakterleri, tam eşleşme', () => {
   assert.ok(!shExpMatch('host12', 'host?'));
   assert.ok(shExpMatch('x.local', '*.local'));
   assert.ok(!shExpMatch('evil.com', 'evil.c'));
+  // Büyük/küçük harf ayırmaz; düzenli ifade karakterleri düz karakterdir ve hataya yol açmaz.
+  assert.ok(shExpMatch('Git.Corp.LAN', '*.corp.lan'));
+  assert.ok(shExpMatch('a.corp.lan', '*.CORP.lan'));
+  assert.ok(shExpMatch('(ofis', '(ofis') && !shExpMatch('ofis', '(ofis'));
+  assert.ok(!shExpMatch('axb', 'a.b') && shExpMatch('a.b', 'a.b'));
+  assert.ok(shExpMatch('', '') && shExpMatch('', '***') && !shExpMatch('', '?') && shExpMatch('abc', '*') && shExpMatch('abc', 'a*c*'));
 });
 
 test('Firefox manifesti: MV2, kalıcı arka plan, Firefox izinleri, kimlik ve veri beyanı', () => {

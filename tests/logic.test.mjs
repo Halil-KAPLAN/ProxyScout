@@ -3,12 +3,13 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import { parseProxyList, parseManualList, formatProxy } from '../extension/lib/parse.js';
-import { buildPac, checkMarker, directMarker, directiveFor, activeCheckHost, cleanSiteEntry } from '../extension/lib/pac.js';
+import { buildPac, checkMarker, markDirect, directiveFor, activeCheckHost, cleanSiteEntry } from '../extension/lib/pac.js';
 
 test('düz liste, önekler ve hatalı satırlar', () => {
-  const txt = '1.2.3.4:8080\n5.6.7.8:3128:Indonesia\nsocks5://9.9.9.9:1080\n999.1.1.1:80\n0.0.0.0:80\n1.2.3.4:8080\n10.0.0.1 8000\n';
+  const txt = '1.2.3.4:8080\n5.6.7.8:3128:Indonesia\nsocks5://9.9.9.9:1080\n999.1.1.1:80\n0.0.0.0:80\n1.2.3.4:8080\n10.0.0.1 8000\n11.0.0.1 8000\n';
   const r = parseProxyList(txt, 'http');
-  assert.deepEqual(r.map((p) => `${p.type}://${p.host}:${p.port}`), ['http://1.2.3.4:8080', 'http://5.6.7.8:3128', 'http://9.9.9.9:1080', 'http://10.0.0.1:8000']);
+  // 10.0.0.1 özel ağ adresidir: herkese açık listede proxy sayılmaz (ayrıntı: tests/parse.test.mjs).
+  assert.deepEqual(r.map((p) => `${p.type}://${p.host}:${p.port}`), ['http://1.2.3.4:8080', 'http://5.6.7.8:3128', 'http://9.9.9.9:1080', 'http://11.0.0.1:8000']);
   const auto = parseProxyList('http://1.1.1.1:80\nsocks5://2.2.2.2:1080\nsocks4://3.3.3.3:4145', 'auto');
   assert.deepEqual(auto.map((p) => p.type), ['http', 'socks5', 'socks4']);
 });
@@ -54,13 +55,15 @@ test('"yalnızca bu siteler" girişleri alan adına indirilir', () => {
   );
 });
 
+// PAC'i Chrome'un yaptığı gibi çalıştırır: çıplak ortamda (shExpMatch gibi hazır işlevler yok), alan adı köşeli
+// parantezsiz, https/wss adreslerinde ise adres olarak yalnızca "şema://alan-adı/" verilerek.
 function pacFn(opts) {
-  const ctx = {
-    shExpMatch: (s, p) => new RegExp('^' + p.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.') + '$').test(s),
-  };
-  vm.createContext(ctx);
+  const ctx = vm.createContext({});
   vm.runInContext(buildPac(opts), ctx);
-  return (url) => ctx.FindProxyForURL(url, new URL(url).hostname);
+  return (url) => {
+    const u = new URL(url);
+    return ctx.FindProxyForURL(/^(https|wss):$/.test(u.protocol) ? `${u.protocol}//${u.host}/` : url, u.hostname.replace(/^\[|\]$/g, ''));
+  };
 }
 
 test('PAC: test işaretçisi, doğrudan işaretçi, aktif proxy, bypass, hostMap', () => {
@@ -72,14 +75,15 @@ test('PAC: test işaretçisi, doğrudan işaretçi, aktif proxy, bypass, hostMap
   assert.equal(F(`http://httpbin.org/get?${checkMarker(T, p5)}&_=x`), 'SOCKS5 5.6.7.8:1080');
   assert.equal(F(`http://httpbin.org/get?${checkMarker(T, p4)}`), 'SOCKS 9.9.9.9:4145');
   assert.equal(F(`http://httpbin.org/get?${checkMarker(T, ph)}`), 'PROXY 1.2.3.4:8080');
-  assert.equal(F(`http://httpbin.org/ip?${directMarker(T)}`), 'DIRECT');
+  assert.equal(F(markDirect(T, 'http://httpbin.org/ip')), 'DIRECT');
   assert.equal(F('https://api.ipify.org/'), 'PROXY 7.7.7.7:80');
   assert.equal(F('https://example.com/'), 'PROXY 1.2.3.4:8080');
   assert.equal(F('http://router/'), 'DIRECT');
   assert.equal(F('http://192.168.1.10/'), 'DIRECT');
   assert.equal(F('http://192.169.1.10/'), 'PROXY 1.2.3.4:8080');
   assert.equal(F('https://git.corp.lan/'), 'DIRECT');
-  // Yanlış token'lı işaretçi bir web sayfası tarafından kötüye kullanılamaz.
+  // Başka anahtarla (ya da eski biçimde) üretilen işaretçi bir web sayfası tarafından kötüye kullanılamaz.
+  assert.equal(F(`http://evil.com/?${checkMarker('WRONG', { type: 'http', host: '6.6.6.6', port: 80 })}`), 'PROXY 1.2.3.4:8080');
   assert.equal(F('http://evil.com/?__pxcWRONG=PROXY~6.6.6.6~80'), 'PROXY 1.2.3.4:8080');
   // Aktif proxy yoksa her şey doğrudan.
   const D = pacFn({ token: T });

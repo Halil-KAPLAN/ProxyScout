@@ -22,6 +22,24 @@ export function storeReviewUrl() {
   return 'https://chromewebstore.google.com/detail/dldogmkmofnbapihicpkholeldcipmik/reviews';
 }
 
+// Eklentinin gizli / özel pencerelerde çalışma izni var mı? İzin yoksa tarayıcı, eklentinin proxy ayarını o pencerelere
+// uygulamaz: bağlıyken bile doğrudan (gerçek IP ile) çıkarlar; bu koddan değiştirilemez, yalnızca sorulup uyarılabilir.
+// Sorgu Promise ya da geri çağırma biçiminde, tarayıcı hangisini sunuyorsa. API yoksa ya da hata verirse true döner:
+// yanlış uyarı çıkmasın.
+export async function incognitoAllowed() {
+  try {
+    const api = chrome.extension;
+    let r;
+    try {
+      r = api.isAllowedIncognitoAccess();
+    } catch {}
+    if (typeof r?.then !== 'function') r = new Promise((res) => api.isAllowedIncognitoAccess((v) => res(chrome.runtime.lastError ? true : v)));
+    return (await r) !== false;
+  } catch {
+    return true;
+  }
+}
+
 // Google Drive girişi identity.launchWebAuthFlow ister; Firefox for Android'de bu API yoktur.
 export const HAS_WEB_AUTH = typeof chrome.identity?.launchWebAuthFlow === 'function';
 
