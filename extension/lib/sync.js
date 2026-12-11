@@ -8,6 +8,7 @@
 // açıp kapatınca onların eklediği kaynakları siliyordu.
 import { DEFAULT_SETTINGS, LOCAL_ONLY_SETTINGS, cleanSetting } from './settings.js';
 import { DEFAULT_SOURCES } from './sources.js';
+import { validProxyHost, isPublicIPv4 } from './parse.js';
 
 export const SNAPSHOT_VERSION = 1;
 // Cihazda kalan (senkronize edilmeyen) ayarlar: bkz. lib/settings.js.
@@ -69,7 +70,6 @@ function packProxy(p, creds = true) {
 }
 
 // Senkron verisi başka bir cihazdan / Drive'dan gelir: eklentiye alınmadan önce her alan doğrulanır.
-const HOST_RE = /^(?:(?:\d{1,3}\.){3}\d{1,3}|[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?)$/i;
 const num = (v) => (Number.isFinite(v) ? v : -1);
 const str = (v, max) => (typeof v === 'string' ? v.slice(0, max) : '');
 // Kod → değer. Yalnızca tablonun kendi anahtarı geçerlidir: "constructor" gibi prototipten gelen bir ad da tabloda
@@ -81,7 +81,9 @@ function unpackProxy(r, max) {
   if (!Array.isArray(r)) return null;
   const [t, host, port, st, an, ssl, sslMs, lat, country, city, lc, ok, fail, flags, fts, source, user, pass, cts] = r;
   const type = code(CODE_TYPE, t);
-  if (!type || typeof host !== 'string' || !HOST_RE.test(host) || !Number.isInteger(port) || port < 1 || port > 65535) return null;
+  if (!type || typeof host !== 'string' || !validProxyHost(host.toLowerCase()) || !Number.isInteger(port) || port < 1 || port > 65535) return null;
+  // Kullanıcının eklemediği ve favorilemediği kayıt yalnızca internetten erişilen bir IPv4 adresi olabilir (indirmedeki kural).
+  if (!(num(flags) & 3) && !isPublicIPv4(host)) return null;
   const p = {
     id: `${type}://${host}:${port}`, type, host, port,
     status: code(CODE_STATUS, st) || 'new', anon: code(CODE_ANON, an),
@@ -135,8 +137,8 @@ export function cleanSource(s) {
   if (typeof s.name !== 'string') return null;
   if (!Array.isArray(s.feeds) || !s.feeds.length || s.feeds.length > 10 || !s.feeds.every(feedOk)) return null;
   if (s.autoTypes != null && !typeList(s.autoTypes)) return null;
-  Object.assign(out, { name: s.name.slice(0, 100), custom: true, enabled: !!s.enabled });
-  if (s.mine) out.mine = true;
+  // mine her zaman yazılır: eski sürüm (1.2.7) eksik alanı "değişmedi" sayar, kaldırılan işaret ona hiç ulaşmazdı.
+  Object.assign(out, { name: s.name.slice(0, 100), custom: true, enabled: !!s.enabled, mine: !!s.mine });
   if (s.types) out.types = [...s.types];
   if (s.autoTypes) out.autoTypes = [...s.autoTypes];
   out.feeds = s.feeds.map((f) => ({ type: f.type, url: f.url }));
@@ -245,6 +247,7 @@ export function mergeSnapshot(local, snap, opts) {
     if (!r) continue; // geçersiz satır
     const l = local.proxies.get(r.id);
     if (!l) {
+      if (local.proxies.size >= (opts?.maxProxies ?? Infinity)) continue;
       local.proxies.set(r.id, { ...r, added: now, streak: 0 });
       res.added.push(r.id);
       continue;

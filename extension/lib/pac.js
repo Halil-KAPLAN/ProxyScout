@@ -122,6 +122,22 @@ function pxIp4(s) {
   return n;
 }
 
+// Tarayıcının proxy adresi diye ayrıştırabileceği ad mı? Son etiketi sayı olan ad (onluk ya da 0x'li onaltılık) IPv4
+// diye okunur: o zaman yalnızca düzgün yazılmış noktalı dörtlü geçerlidir ("08.8.8.8", "1.2.3", "a.0x1" değildir).
+function pxHostOk(h) {
+  var a = (h.charAt(h.length - 1) === '.' ? h.substring(0, h.length - 1) : h).split('.'), i;
+  if (!/^(?:[0-9]+|0[xX][0-9a-fA-F]*)$/.test(a[a.length - 1])) return true;
+  if (a.length !== 4) return false;
+  for (i = 0; i < 4; i++) if (!/^(?:0|[1-9][0-9]{0,2})$/.test(a[i]) || +a[i] > 255) return false;
+  return true;
+}
+
+// İşaretin taşıdığı yönerge. Tarayıcı ayrıştıramadığı yönergeyi sessizce DIRECT sayar: test isteği doğrudan çıkıp
+// proxy'yi çalışıyor gösterirdi; böyle bir adres ya da port kara deliğe gider.
+function pxVia(kind, host, port) {
+  return pxHostOk(host) && +port > 0 && +port < 65536 ? kind + ' ' + host + ':' + port : 'PROXY 0.0.0.0:9';
+}
+
 // Listede eşleşme. wide: düz bir alan adı (joker içermeyen) alt alan adlarını da kapsar ("ornek.com" → "www.ornek.com").
 // <local> yalnızca noktasız adlardır; IP adresleri (IPv6'da nokta yoktur) yerel sayılmaz, yoksa bir sayfa
 // "http://[2001:db8::1]/" gibi bir adresle proxy'yi atlayıp gerçek IP'yi öğrenebilirdi.
@@ -164,12 +180,12 @@ function pxDecide(cfg, url, host, now) {
   i = url.lastIndexOf('__pxc=');
   if (i !== -1) {
     m = /^__pxc=([0-9a-z]{1,8})~(PROXY|SOCKS5?)~([0-9A-Za-z.-]{1,253})~([0-9]{1,5})~([0-9a-f]{16})(?:[&#]|$)/.exec(url.substring(i, i + 300));
-    if (m && pxValid(key, now, m[1], 'c|' + m[1] + '|' + m[2] + '~' + m[3] + '~' + m[4], m[5])) return m[2] + ' ' + m[3] + ':' + m[4];
+    if (m && pxValid(key, now, m[1], 'c|' + m[1] + '|' + m[2] + '~' + m[3] + '~' + m[4], m[5])) return pxVia(m[2], m[3], m[4]);
   }
   if (host.substring(0, 3) === 'pxs') {
     m = /^pxs([0-9a-z]{1,8})-([h45])-([0-9]{1,3})-([0-9]{1,3})-([0-9]{1,3})-([0-9]{1,3})-([0-9]{1,5})-([0-9a-z]{1,16})-([0-9a-f]{12})\.cloudflareaccess\.com$/.exec(host);
     ip = m && m[3] + '.' + m[4] + '.' + m[5] + '.' + m[6];
-    if (m && pxValid(key, now, m[1], 's|' + m[1] + '|' + m[2] + '|' + ip + '|' + m[7] + '|' + m[8], m[9])) return (m[2] === 'h' ? 'PROXY ' : m[2] === '4' ? 'SOCKS ' : 'SOCKS5 ') + ip + ':' + m[7];
+    if (m && pxValid(key, now, m[1], 's|' + m[1] + '|' + m[2] + '|' + ip + '|' + m[7] + '|' + m[8], m[9])) return pxVia(m[2] === 'h' ? 'PROXY' : m[2] === '4' ? 'SOCKS' : 'SOCKS5', ip, m[7]);
   }
   i = url.lastIndexOf('__pxd=');
   if (i !== -1) {
@@ -188,7 +204,7 @@ function pxDecide(cfg, url, host, now) {
   return act;
 }
 
-const PX = [pxSha256, pxMac, pxValid, pxGlob, pxIp4, pxInList, pxDecide];
+const PX = [pxSha256, pxMac, pxValid, pxGlob, pxIp4, pxHostOk, pxVia, pxInList, pxDecide];
 
 // ---------------------------------------------------------------- işaretler
 
@@ -347,9 +363,7 @@ const BLACKHOLE = 'PROXY 0.0.0.0:9';
 function cleanDirective(d) {
   if (d === 'DIRECT') return d;
   const m = /^(?:PROXY|SOCKS5?) ([A-Za-z0-9.-]{1,253}):(\d{1,5})$/.exec(String(d || ''));
-  if (!m || +m[2] < 1 || +m[2] > 65535 || !/^[A-Za-z0-9]/.test(m[1])) return BLACKHOLE;
-  // Son etiketi yalnızca rakam olan adı tarayıcı IPv4 diye okur: düzgün bir noktalı dörtlü olmalıdır.
-  return /(?:^|\.)\d+$/.test(m[1]) && pxIp4(m[1]) === -1 ? BLACKHOLE : d;
+  return m && +m[2] >= 1 && +m[2] <= 65535 && /^[A-Za-z0-9]/.test(m[1]) && pxHostOk(m[1]) ? d : BLACKHOLE;
 }
 
 function cleanConfig(cfg) {

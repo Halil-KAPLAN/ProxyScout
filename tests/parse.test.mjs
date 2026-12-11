@@ -4,7 +4,7 @@
 // Buradaki bir test kırılıyorsa testi değil kodu düzeltin.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { TYPES, normalizeType, proxyId, parseProxyList, parseManualList, formatProxy, isPublicIPv4 } from '../extension/lib/parse.js';
+import { TYPES, normalizeType, proxyId, parseProxyList, parseManualList, formatProxy, isPublicIPv4, validProxyHost } from '../extension/lib/parse.js';
 
 const addr = (list) => list.map((p) => `${p.host}:${p.port}`);
 
@@ -178,14 +178,19 @@ test('elle içe aktarma: adres düzgün bir IPv4 ya da alan adı olmalı; sayı 
     '01.2.3.4:80', '1.2.3.04:80', '1.2.3.999:80', '256.1.1.1:80', '1.2.3.4.5:80', '1.2.3:80', '127.1:80', // bozuk ya da kısaltılmış noktalı yazım
     '2130706433:80', '12345 8080', '0:80', '00:80', // yalnızca rakam (tarayıcı bunları IPv4 diye okur)
     'a.b.c.123:80', 'proxy.8080:80', // son etiketi sayı olan ad
+    '0x7f000001:80', '0x7f.0.0.1:80', '1.2.3.0x4:80', 'foo.0x1:80', 'x.0x:80', // son etiketi onaltılık sayı (tarayıcı bunu da IPv4 diye okur)
     '-bad.example.com:80', 'bad-.example.com:80', 'a..b:80', '.example.com:80', 'example.com.:80', 'a_b.example.com:80', 'exa mple.com:80', 'münchen.de:80', 'a*b.com:80', '[::1]:8080',
     'a'.repeat(64) + '.com:80', ('a'.repeat(60) + '.').repeat(4) + 'toolong.example:80', // etiket 63, toplam 253 karakteri aşar
     '<script>:80', 'a,b:80', '"proxy.example.com":80', 'http:///:80', 'bozuk', '# yorum', 'Error 401: Unauthorized',
   ];
   for (const line of bad) assert.deepEqual(parseManualList(line, 'http'), [], line);
-  const good = ['1.2.3.4:80', '0.0.0.1:80', '255.255.255.255:80', 'proxy.example.com:80', 'proxy-1.example.com:80', 'p:80', '4chan.org:80', '1a.2b:80', 'xn--mnchen-3ya.de:80', 'a'.repeat(63) + '.com:80', ('a'.repeat(61) + '.').repeat(4) + 'abc:80'];
+  const good = ['1.2.3.4:80', '0.0.0.1:80', '255.255.255.255:80', 'proxy.example.com:80', 'proxy-1.example.com:80', 'p:80', '4chan.org:80', '1a.2b:80', '0x1.example:80', 'x.0xg:80', 'xn--mnchen-3ya.de:80', 'a'.repeat(63) + '.com:80', ('a'.repeat(61) + '.').repeat(4) + 'abc:80'];
   assert.equal(good.at(-1).length, 248 + 3 + 3);
   for (const line of good) assert.deepEqual(addr(parseManualList(line, 'http')), [line], line);
+  // Aynı kural senkrondan gelen kayıtlara da uygulanır (validProxyHost; küçük harfli ad bekler).
+  for (const line of bad.filter((l) => /^[\w.-]+:80$/.test(l))) assert.equal(validProxyHost(line.slice(0, -3).toLowerCase()), false, line);
+  for (const line of good) assert.equal(validProxyHost(line.slice(0, -3)), true, line);
+  for (const v of [undefined, null, 5, {}, '', 'A.example']) assert.equal(validProxyHost(v), false, String(v));
 });
 
 test('elle içe aktarma: kullanıcı adı varsa kimlik bilgisi korunur (şifre boş olabilir)', () => {

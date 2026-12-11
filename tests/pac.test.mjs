@@ -5,6 +5,7 @@
 //      denenen proxy) istediği isteği doğrudan ya da kendi üzerinden geçirtecek işareti üretebiliyordu.
 //  K4: karar iki ayrı yerde (PAC metni ve findProxy) yazılıydı ve ayrışmıştı; PAC tarayıcının shExpMatch'ini
 //      kullanıyordu: büyük/küçük harf ayırır ve "(" içeren tek bir girişte hata verip her şeyi doğrudan çıkarır.
+//  K44: tarayıcının ayrıştıramadığı proxy adresi ("08.8.8.8", "a.0x1") yönergeyi düşürüyor, istek doğrudan çıkıyordu.
 // Buradaki bir test kırılıyorsa testi değil kodu düzeltin: her biri denetimde bulunan gerçek bir açığı tutuyor.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -221,6 +222,32 @@ test('K4: tarayıcının ayrıştıramayacağı yönerge kara deliğe çevrilir 
   assert.equal(M('https://a.example/'), 'PROXY 0.0.0.0:9');
   assert.equal(M('https://b.example/'), 'SOCKS5 5.6.7.8:1080');
   assert.equal(M('https://c.example/'), 'DIRECT');
+});
+
+test('K44: tarayıcının IPv4 diye okuyup ayrıştıramadığı adresler (sıfır dolgulu, onaltılık, eksik) kara deliğe gider', () => {
+  // Son etiketi sayı olan adı tarayıcı IPv4 sayar; düzgün dörtlü değilse yönergeyi atar ve isteği doğrudan çıkarır.
+  const bad = ['08.8.8.8', '127.0.0.08', '127.0.0.300.', '1.2.3.4.5', '1.2.3', '2130706433', '0x7f000001', '0X7F.0.0.1', '1.2.3.0x4', 'foo.0x1', 'x.0x', 'a.1.', 'proxy.example.5'];
+  const good = ['1.2.3.4', '1.2.3.4.', '0.0.0.1', '255.255.255.255', 'proxy.example.com', 'proxy.example.com.', 'a1.b2', '3com.example', 'p1', 'x.0xg', 'My-Proxy.LAN'];
+  const D = decide({ token: T, active: ACTIVE, bypass: BYPASS });
+  for (const [hosts, ok] of [[bad, false], [good, true]]) {
+    for (const host of hosts) {
+      for (const kind of ['PROXY', 'SOCKS', 'SOCKS5']) {
+        const dir = `${kind} ${host}:8080`;
+        assert.equal(decide({ token: T, active: dir })('https://example.com/'), ok ? dir : 'PROXY 0.0.0.0:9', dir);
+        assert.equal(decide({ token: T, active: ACTIVE, hostMap: { 'a.example': dir } })('https://a.example/'), ok ? dir : 'PROXY 0.0.0.0:9', dir);
+      }
+      // Böyle bir kaydın testi de (imzası geçerli işaret) doğrudan çıkmaz: çıksaydı proxy "çalışıyor" görünürdü.
+      const p = { type: 'socks5', host, port: 1080 };
+      assert.equal(D(`http://httpbin.org/get?${checkMarker(T, p)}&_=x`), ok ? `SOCKS5 ${host}:1080` : 'PROXY 0.0.0.0:9', host);
+    }
+  }
+  // HTTPS test adı: sekizli taşıyan dört sayı. Sıfır dolgulu ya da 255'i aşan sayı da kara deliğe gider.
+  for (const [host, ok] of [['5.6.7.8', true], ['05.6.7.8', false], ['5.6.7.256', false], ['0.0.0.0', true]]) {
+    const h = httpsCheckHost(T, { type: 'http', host, port: 80 }, 'ab12cd34');
+    assert.equal(D(`https://${h}/cdn-cgi/trace`), ok ? `PROXY ${host}:80` : 'PROXY 0.0.0.0:9', host);
+  }
+  // Port da denetlenir.
+  for (const port of [0, 65536, 99999]) assert.equal(D(`http://httpbin.org/get?${checkMarker(T, { type: 'http', host: '6.6.6.6', port })}`), 'PROXY 0.0.0.0:9', String(port));
 });
 
 test('K4: liste girişleri temizlenir (cleanSiteEntry / cleanBypassEntry): tek biçim, yalnızca güvenli karakterler', () => {
@@ -609,6 +636,23 @@ test('K2: başka anahtarlı, süresi geçmiş, değiştirilmiş ve eski biçimli
   // HTTPS'de Chrome PAC'e sorguyu vermez: işaret görülmez. Firefox tam adresi görür ve aynı işareti tanır.
   assert.equal(D(`https://httpbin.org/get?${good}`), ACTIVE);
   assert.equal(findProxy(cfgs[0][0], `https://httpbin.org/get?${good}`, 'httpbin.org'), 'PROXY 6.6.6.6:80');
+});
+
+test('K2: adreste birden çok işaret varsa yalnızca sonuncusu değerlendirilir; işaretin sonu "&", "#" ya da adresin sonudur', () => {
+  const D = decide({ token: T, active: ACTIVE, bypass: BYPASS });
+  const pxc = checkMarker(T, PH);
+  const pxd = directMarker(T, 'httpbin.org');
+  // Eklenti işareti adresin sonuna ekler: adreste daha önce geçen (ör. test sunucusu adresine yazılmış) bir işaret onu bozamaz.
+  assert.equal(D(`http://httpbin.org/get?__pxc=sahte&${pxc}&_=x`), 'PROXY 6.6.6.6:80');
+  assert.equal(D(`http://httpbin.org/get?${checkMarker(OTHER, P5)}&${pxc}`), 'PROXY 6.6.6.6:80');
+  assert.equal(D(`http://httpbin.org/get?${pxc}&__pxc=sahte`), ACTIVE);
+  assert.equal(D(`http://httpbin.org/ip?__pxd=sahte&${pxd}`), 'DIRECT');
+  assert.equal(D(`http://httpbin.org/ip?${pxd}&__pxd=sahte`), ACTIVE);
+  // İşaretin ardından başka karakter gelemez (imza uzatılamaz).
+  for (const [tail, ok] of [['', true], ['&_=1', true], ['#x', true], ['0', false], ['~', false], ['/x', false], ['%26', false]]) {
+    assert.equal(D(`http://httpbin.org/ip?${pxd}${tail}`), ok ? 'DIRECT' : ACTIVE, 'pxd' + tail);
+    assert.equal(D(`http://httpbin.org/get?${pxc}${tail}`), ok ? 'PROXY 6.6.6.6:80' : ACTIVE, 'pxc' + tail);
+  }
 });
 
 test('K2: doğrudan işareti alan adına bağlıdır; görülen bir işaret başka siteye taşınamaz', () => {

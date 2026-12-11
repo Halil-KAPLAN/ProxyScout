@@ -10,12 +10,21 @@
 //  K13/K14/K33  canlılık kontrolü: araya giren kullanıcı işlemini eziyor, ağ kesilince ya da tek hatada ölü
 //      işaretliyor, bozuk rotayı zayıf kontrolle yeşile çeviriyor, hata olayıyla 5 saniyede bir yineleniyordu
 //  K15  bağlı proxy siliniyor, trafik sessizce doğrudan çıkıyordu
-//  K16  ayarın denetimi bağlıyken kaybedilince fark edilmiyordu
+//  K16  ayarın denetimi bağlıyken kaybedilince fark edilmiyor, geri gelince rota doğrulanmadan yeşile dönüyordu
 //  K17/K18/K20/K40  Durdur ve iş akışı hataları
 //  K19  site testi haritası portlu sitelerde işlemiyor, kullanıcının açık sekmeleri denenen proxy'lerden geçiyordu
 //  K25  şifreler ve "Benim proxy'lerim" adresleri sorulmadan senkrona yazılıyor, senkron kapatılınca kopya kalıyordu
 //  K35  "Benim proxy'lerim" liste adresi (müşteri anahtarı) bağlı proxy'den geçiyordu
 //  K36  Firefox dinleyicisi hata verince istek tarayıcının kendi rotasına düşüyordu
+//  K43  1.2.7'nin adreslerde açıkta gitmiş işaret anahtarı yükseltmeden sonra da geçerli kalıyordu
+//  K44  listelerden gelmiş özel ağ adresli kayıtlar saklanıp yoklanıyordu
+//  K45  uzun süren canlılık kontrolünün / senkronun ortasında servis çalışanı boşta sayılıp sonlandırılıyordu
+//  K46  test sunucusuna doğrudan ulaşılamayınca ölen bağlı proxy hiç fark edilmiyordu
+//  K47  otomatik geçiş, HTTPS taşımayan adayı doğrulamadan bağlayıp bağlı gösteriyordu
+//  K49  elle içe aktarma ve senkron, liste sınırını aşabiliyordu
+//  K50  ayar kaydı senkron sırasını bekliyor, başka cihazdan gelen değişiklik süren senkronla iç içe işleniyordu
+//  K51  Durdur hazırlıkta işlemiyor; denetim ya da harita iş sürerken kaybedilince sonuçlar yanlış yazılıyordu
+//  K52  depolama açılışta bir kez okunamayınca eklenti o oturumda hiç çalışmıyordu
 // Buradaki bir test kırılıyorsa testi değil kodu düzeltin: her biri denetimde bulunan gerçek bir hatayı tutuyor.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -26,14 +35,14 @@ import { packForChromeSync } from '../extension/lib/sync.js';
 const TOKEN = 'a1b2c3d4e5f60718293a4b5c6d7e8f90'; // kayıtlı, kuruluma özel anahtar
 const QUIET = { siteTest: false, geo: false }; // site testi ve konum sorgusu kapalı: test kısa sürer
 const MIN = 60000;
-const P1 = 'http://10.1.0.1:8080';
-const P2 = 'http://10.1.0.2:8080';
-const P3 = 'http://10.1.0.3:8080';
+const P1 = 'http://31.1.0.1:8080';
+const P2 = 'http://31.1.0.2:8080';
+const P3 = 'http://31.1.0.3:8080';
 const OFF = { enabled: false, id: null, autoSwitch: false, since: null };
 const on = (id, extra) => ({ enabled: true, id, autoSwitch: false, since: 1, ...extra });
-const local = (extra = {}) => ({ token: TOKEN, realIp: REAL_IP, settings: QUIET, ...extra });
+const local = (extra = {}) => ({ markKey: TOKEN, realIp: REAL_IP, settings: QUIET, ...extra });
 // Üç çalışan proxy (P1 en hızlısı).
-const three = () => [px({ host: '10.1.0.1' }), px({ host: '10.1.0.2', sslMs: 500 }), px({ host: '10.1.0.3', sslMs: 700 })];
+const three = () => [px({ host: '31.1.0.1' }), px({ host: '31.1.0.2', sslMs: 500 }), px({ host: '31.1.0.3', sslMs: 700 })];
 const FRESH = { status: 'new', ssl: null, anon: undefined, latency: null, sslMs: undefined };
 // Sahte ağda yanıt veren proxy'ler (kimlikleriyle).
 const online = (b, ...ids) => ids.forEach((id) => (b.net.proxies[id.replace(/^\w+:\/\//, '')] = {}));
@@ -50,19 +59,19 @@ test('K2: hiçbir istek kayıtlı anahtarı taşımaz; işaretler imzalıdır ve
   const raw = { ...FRESH, country: undefined, city: undefined };
   const b = await mockBrowser(t, {
     local: local({
-      proxies: [px({ host: '10.2.0.1', ...raw }), px({ host: '10.2.0.2', type: 'socks5', port: 1080, ...raw }), px({ host: '10.2.0.3', type: 'socks4', port: 4145, ...raw })],
+      proxies: [px({ host: '31.2.0.1', ...raw }), px({ host: '31.2.0.2', type: 'socks5', port: 1080, ...raw }), px({ host: '31.2.0.3', type: 'socks4', port: 4145, ...raw })],
       settings: { sites: ['https://www.youtube.com/'], routeOnly: true, onlySites: ['example.com'] },
     }),
   });
-  online(b, 'http://10.2.0.1:8080', 'socks5://10.2.0.2:1080', 'socks4://10.2.0.3:4145');
+  online(b, 'http://31.2.0.1:8080', 'socks5://31.2.0.2:1080', 'socks4://31.2.0.3:4145');
   // Her tür istek: HTTP ve HTTPS testi, site testi, konum sorgusu, bağlantı doğrulaması, IP sorgusu, senkron.
   await b.cmd('test', { filter: 'all' });
   await b.advance(2 * MIN);
   assert.equal((await b.state()).job, null);
-  assert.equal((await b.cmd('connect', { id: 'http://10.2.0.1:8080' })).ok, true);
+  assert.equal((await b.cmd('connect', { id: 'http://31.2.0.1:8080' })).ok, true);
   await b.cmd('checkIp', { real: true });
   await b.cmd('syncNow');
-  assert.equal(b.local.token, TOKEN);
+  assert.equal(b.local.markKey, TOKEN);
   // Anahtarın kendisi de, 8 karakterlik hiçbir parçası da (eski alan adı biçimi ilk 10 karakterini taşıyordu) görünmez.
   const pieces = Array.from({ length: TOKEN.length - 7 }, (_, i) => TOKEN.slice(i, i + 8));
   for (const q of b.requests) {
@@ -91,7 +100,7 @@ test('K2: hiçbir istek kayıtlı anahtarı taşımaz; işaretler imzalıdır ve
       seen.s++;
     } else if ((m = /^pxa([0-9a-z]+)-([0-9a-z]+)-([0-9a-f]{12})\.cloudflareaccess\.com$/.exec(u.hostname))) {
       assert.deepEqual([m[1], m[3]], [exp, mac(`a|${exp}|${m[2]}`, 12)], q.url);
-      assert.equal(q.directive, 'PROXY 10.2.0.1:8080');
+      assert.equal(q.directive, 'PROXY 31.2.0.1:8080');
       seen.a++;
     } else assert.ok(!/__px|cloudflareaccess/.test(q.url), 'tanınmayan işaret: ' + q.url);
   }
@@ -132,7 +141,7 @@ test("K4: proxy ayarı yazılamazsa bağlanma 'apply' hatasıyla biter; yazılab
   await b.advance(20000);
   st = await b.state();
   assert.equal(st.active.failed, null);
-  assert.equal(b.route('https://example.com/').directive, 'PROXY 10.1.0.1:8080');
+  assert.equal(b.route('https://example.com/').directive, 'PROXY 31.1.0.1:8080');
   assert.equal(b.badge.icon, 'icons/on16.png');
 });
 
@@ -165,7 +174,7 @@ test('K4: bağlıyken PAC zorunludur (hata verirse istek doğrudan çıkmaz, ba�
   assert.equal((await b.state()).active.failed, null);
 });
 
-test('K16: bağlıyken ayarın denetimi başka bir eklentiye geçerse bağlantı hatalı görünür, geri gelince düzelir', async (t) => {
+test('K16: bağlıyken ayarın denetimi başka bir eklentiye geçerse bağlantı hatalı görünür; geri gelince rota doğrulanıp düzelir', async (t) => {
   const b = await mockBrowser(t, { local: local({ proxies: three(), active: { ...OFF, autoSwitch: true } }) });
   online(b, P1, P2, P3);
   assert.equal((await b.cmd('connect', { id: P1 })).ok, true);
@@ -182,18 +191,33 @@ test('K16: bağlıyken ayarın denetimi başka bir eklentiye geçerse bağlantı
   assert.ok(st.proxies.every((p) => p.status === 'alive'));
   assert.deepEqual([count(logsOf(st), 'log.controlLost'), count(logsOf(st), 'log.autoSwitch')], [1, 0]);
   b.otherExtension(null);
-  await b.advance(50);
+  await b.advance(5000);
   st = await b.state();
   assert.deepEqual([st.active.failed, b.local.active.failed], [null, null]);
   assert.equal(b.badge.icon, 'icons/on16.png');
+  assert.equal(checks(b, VERIFY).filter((q) => q.t > b.now - 5000).length, 3); // gerçek HTTPS doğrulaması yapıldı
+});
+
+test('K16: denetim geri geldiğinde rota doğrulanamazsa bağlantı hatalı kalır (işaret kendiliğinden kalkmaz)', async (t) => {
+  const b = await mockBrowser(t, { local: local({ proxies: three() }) });
+  online(b, P1, P2, P3);
+  assert.equal((await b.cmd('connect', { id: P1 })).ok, true);
+  b.otherExtension(() => 'DIRECT');
+  await b.advance(50);
+  assert.equal((await b.state()).active.failed, 'control');
+  b.net.proxies['31.1.0.1:8080'] = { https: false }; // denetim başkasındayken proxy HTTPS taşımaz oldu
+  b.otherExtension(null);
+  await b.advance(30000);
+  const st = await b.state();
+  assert.deepEqual([st.active.id, st.active.failed, b.local.active.failed, b.badge.icon], [P1, 'connect', 'connect', 'icons/bad16.png']);
 });
 
 test("K16: bağlantı doğrulanırken denetim kaybedilirse sonuç 'control' olur (doğrulama istekleri proxy'den geçmiş olsa da)", async (t) => {
   const b = await mockBrowser(t, { local: local({ proxies: three() }) });
-  b.net.proxies['10.1.0.1:8080'] = { delay: 500 };
+  b.net.proxies['31.1.0.1:8080'] = { delay: 500 };
   const reply = b.send({ cmd: 'connect', id: P1 });
   await b.advance(100);
-  assert.deepEqual([(await b.state()).connecting, checks(b, VERIFY).map((q) => q.directive + ' ' + q.done)], [P1, Array(3).fill('PROXY 10.1.0.1:8080 null')]);
+  assert.deepEqual([(await b.state()).connecting, checks(b, VERIFY).map((q) => q.directive + ' ' + q.done)], [P1, Array(3).fill('PROXY 31.1.0.1:8080 null')]);
   b.otherExtension(() => 'DIRECT'); // doğrulama istekleri yoldayken
   await b.advance(2000);
   assert.deepEqual((await reply).data, { ok: false, error: 'control' });
@@ -248,14 +272,14 @@ test("K20: yalnızca liste indiren iş tarayıcının proxy ayarına dokunmaz; t
 const authLocal = () =>
   local({
     proxies: [
-      px({ host: '10.5.0.1', user: 'bob', pass: 'secret' }),
-      px({ host: '10.5.0.2' }),
-      px({ host: 'Proxy.Example.COM', port: 7000, user: 'kate', pass: '' }), // eski sürüm büyük harfle kaydetmiş; şifre boş
-      px({ host: '10.5.0.7', type: 'socks5', port: 1080 }),
-      px({ host: '10.5.0.7', port: 1080, user: 'u7', pass: 'p7' }),
-      px({ host: '10.5.0.8', port: 3128, user: 'act', pass: 'ive' }),
+      px({ host: '31.5.0.1', user: 'bob', pass: 'secret' }),
+      px({ host: '31.5.0.2' }),
+      px({ host: 'Proxy.Example.COM', port: 7000, user: 'kate', pass: '', mine: true }), // eski sürüm büyük harfle kaydetmiş; şifre boş
+      px({ host: '31.5.0.7', type: 'socks5', port: 1080 }),
+      px({ host: '31.5.0.7', port: 1080, user: 'u7', pass: 'p7' }),
+      px({ host: '31.5.0.8', port: 3128, user: 'act', pass: 'ive' }),
     ],
-    active: on('http://10.5.0.8:3128'),
+    active: on('http://31.5.0.8:3128'),
   });
 const creds = (username, password) => ({ authCredentials: { username, password } });
 
@@ -263,20 +287,20 @@ for (const firefox of [false, true]) {
   test(`K5: tanınmayan proxy giriş isterse {} döner (tarayıcının giriş penceresi ve diğer eklentiler çalışır)${firefox ? ' (Firefox)' : ''}`, async (t) => {
     const b = await mockBrowser(t, { firefox, local: authLocal() });
     assert.deepEqual(await b.authAnswer({ host: 'corp-proxy.example', port: 3128 }), {}); // sistem / kurum proxy'si
-    assert.deepEqual(await b.authAnswer({ host: '10.5.0.1', port: 8081 }), {}); // bilinen adres, başka port
+    assert.deepEqual(await b.authAnswer({ host: '31.5.0.1', port: 8081 }), {}); // bilinen adres, başka port
     assert.deepEqual(await b.authAnswer({ host: 'intranet.example', port: 443, isProxy: false }), {}); // proxy değil, site
-    assert.deepEqual(await b.authAnswer({ host: '10.5.0.1', port: 8080 }), creds('bob', 'secret'));
+    assert.deepEqual(await b.authAnswer({ host: '31.5.0.1', port: 8080 }), creds('bob', 'secret'));
   });
 }
 
 test('K5: bilinen proxy kimlik bilgisini istek başına bir kez verir, yinelenirse iptal eder; bilgisi yoksa iptal eder', async (t) => {
   const b = await mockBrowser(t, { local: authLocal() });
-  assert.deepEqual(await b.authAnswer({ host: '10.5.0.1', port: 8080, requestId: '7' }), creds('bob', 'secret'));
-  assert.deepEqual(await b.authAnswer({ host: '10.5.0.1', port: 8080, requestId: '7' }), { cancel: true }); // şifre reddedildi: döngüye girilmez
-  assert.deepEqual(await b.authAnswer({ host: '10.5.0.1', port: 8080, requestId: '8' }), creds('bob', 'secret'));
-  assert.deepEqual(await b.authAnswer({ host: '10.5.0.2', port: 8080 }), { cancel: true }); // giriş isteyen ücretsiz proxy
-  assert.deepEqual(await b.authAnswer({ host: '10.5.0.7', port: 1080 }), creds('u7', 'p7')); // aynı adres iki kayıtta: bilgili olan
-  assert.deepEqual(await b.authAnswer({ host: '10.5.0.8', port: 3128 }), creds('act', 'ive')); // bağlı proxy
+  assert.deepEqual(await b.authAnswer({ host: '31.5.0.1', port: 8080, requestId: '7' }), creds('bob', 'secret'));
+  assert.deepEqual(await b.authAnswer({ host: '31.5.0.1', port: 8080, requestId: '7' }), { cancel: true }); // şifre reddedildi: döngüye girilmez
+  assert.deepEqual(await b.authAnswer({ host: '31.5.0.1', port: 8080, requestId: '8' }), creds('bob', 'secret'));
+  assert.deepEqual(await b.authAnswer({ host: '31.5.0.2', port: 8080 }), { cancel: true }); // giriş isteyen ücretsiz proxy
+  assert.deepEqual(await b.authAnswer({ host: '31.5.0.7', port: 1080 }), creds('u7', 'p7')); // aynı adres iki kayıtta: bilgili olan
+  assert.deepEqual(await b.authAnswer({ host: '31.5.0.8', port: 3128 }), creds('act', 'ive')); // bağlı proxy
 });
 
 test('K5: alan adı büyük/küçük harf ayrılmadan karşılaştırılır; boş şifre "" olarak gönderilir', async (t) => {
@@ -289,7 +313,7 @@ test('K5: init bitmeden gelen giriş isteği (çalışanı bu olay uyandırdı) 
   const b = await mockBrowser(t, { boot: false, local: authLocal() });
   b.apiDelay['storage.local.get'] = 200; // ilk depo okuması 200 ms sürer
   let answer = 'bekliyor';
-  b.auth({ host: '10.5.0.1', port: 8080 }).then((a) => (answer = a));
+  b.auth({ host: '31.5.0.1', port: 8080 }).then((a) => (answer = a));
   await b.advance(100);
   assert.equal(answer, 'bekliyor');
   await b.advance(400);
@@ -299,7 +323,7 @@ test('K5: init bitmeden gelen giriş isteği (çalışanı bu olay uyandırdı) 
 test('K5: init başarısız olursa giriş isteği iptal edilmez ({})', async (t) => {
   const b = await mockBrowser(t, { boot: false, local: authLocal() });
   b.apiFail['storage.local.get'] = 'depo okunamadı';
-  assert.deepEqual(await b.authAnswer({ host: '10.5.0.1', port: 8080 }), {});
+  assert.deepEqual(await b.authAnswer({ host: '31.5.0.1', port: 8080 }), {});
 });
 
 // ---------------------------------------------------------------- K6 / K7
@@ -316,20 +340,20 @@ test('K6: checkIp yalnızca doğrulanmış alanları döndürür; konum yanıtı
     'metin',
   ];
   for (const body of hostile) {
-    b.net.on('ip-api.com', ({ u }) => (u.pathname.startsWith('/json/1') ? { json: body } : null));
+    b.net.on('ip-api.com', ({ u }) => (u.pathname.startsWith('/json/3') ? { json: body } : null));
     const r = await b.cmd('checkIp', { real: true });
     assert.deepEqual(Object.keys(r).sort(), ['city', 'country', 'countryCode', 'ip', 'ms', 'only', 'realIp'].filter((k) => r[k] !== undefined), JSON.stringify(body));
-    assert.deepEqual([r.ip, typeof r.ms, r.realIp, r.only, r.countryCode, r.city], ['10.1.0.1', 'number', REAL_IP, 0, undefined, undefined]);
+    assert.deepEqual([r.ip, typeof r.ms, r.realIp, r.only, r.countryCode, r.city], ['31.1.0.1', 'number', REAL_IP, 0, undefined, undefined]);
     assert.ok(r.country === undefined || (typeof r.country === 'string' && r.country.length <= 80));
   }
   // Düzgün yanıtın alanları gelir.
   b.net.routes.length = 0;
-  assert.deepEqual(await b.cmd('checkIp'), { ip: '10.1.0.1', ms: 140, realIp: REAL_IP, countryCode: 'DE', country: 'Germany', city: 'Berlin', only: 0 });
+  assert.deepEqual(await b.cmd('checkIp'), { ip: '31.1.0.1', ms: 140, realIp: REAL_IP, countryCode: 'DE', country: 'Germany', city: 'Berlin', only: 0 });
 });
 
 test('K7: uzak yanıttaki metin olmayan ülke kodu / şehir hiçbir kayda yazılmaz', async (t) => {
   const raw = { ...FRESH, country: undefined, city: undefined };
-  const b = await mockBrowser(t, { local: local({ proxies: [px({ host: '10.1.0.1', ...raw }), px({ host: '10.1.0.2', ...raw })], settings: { siteTest: false } }) });
+  const b = await mockBrowser(t, { local: local({ proxies: [px({ host: '31.1.0.1', ...raw }), px({ host: '31.1.0.2', ...raw })], settings: { siteTest: false } }) });
   online(b, P1, P2);
   const hostile = (q) => ({ status: 'success', countryCode: ['US'], country: ['<img src=x onerror=alert(1)>'], city: { a: 1 }, isp: 5, query: q });
   b.net.on('ip-api.com', ({ u, body, src }) => ({ json: u.pathname.startsWith('/batch') ? JSON.parse(body).map(hostile) : hostile(u.pathname.split('/')[2] || src) }));
@@ -338,7 +362,7 @@ test('K7: uzak yanıttaki metin olmayan ülke kodu / şehir hiçbir kayda yazıl
   assert.equal((await b.cmd('connect', { id: P1 })).ok, true); // bağlanırken de konum sorulur
   await b.advance(10000);
   const st = await b.state();
-  assert.equal(checks(b, /ip-api\.com\/(batch|json\/1)/).length, 2);
+  assert.equal(checks(b, /ip-api\.com\/(batch|json\/3)/).length, 2);
   for (const p of [...st.proxies, ...b.local.proxies]) {
     assert.equal(p.status, 'alive');
     for (const k of ['country', 'countryName', 'city', 'isp']) assert.equal(p[k], undefined, k);
@@ -354,11 +378,11 @@ test('K7: uzak yanıttaki metin olmayan ülke kodu / şehir hiçbir kayda yazıl
 });
 
 test('K7: eski sürümün bozduğu kayıtlar açılışta onarılır; init tamamlanır ve komutlar çalışır', async (t) => {
-  const bad = { ...px({ host: '10.1.0.1' }), country: ['US'], countryName: { a: 1 }, city: 7, isp: null };
+  const bad = { ...px({ host: '31.1.0.1' }), country: ['US'], countryName: { a: 1 }, city: 7, isp: null };
   const b = await mockBrowser(t, {
     local: {
-      token: TOKEN, realIp: REAL_IP, settings: 'bozuk', sources: [null, 5, { id: 'fpl', enabled: false }], active: on(P1),
-      proxies: [bad, px({ host: '10.1.0.2' }), null, 'metin', { host: 'kimliksiz', port: 1 }, { id: 5, type: 'http', host: 'x' }, { id: 'http://y:1', type: 'http', host: ['y'] }],
+      markKey: TOKEN, realIp: REAL_IP, settings: 'bozuk', sources: [null, 5, { id: 'fpl', enabled: false }], active: on(P1),
+      proxies: [bad, px({ host: '31.1.0.2' }), null, 'metin', { host: 'kimliksiz', port: 1 }, { id: 5, type: 'http', host: 'x' }, { id: 'http://y:1', type: 'http', host: ['y'] }],
     },
   });
   const st = await b.state();
@@ -367,7 +391,7 @@ test('K7: eski sürümün bozduğu kayıtlar açılışta onarılır; init tamam
   assert.deepEqual([st.settings.timeout, st.settings.syncCreds, st.sources.find((s) => s.id === 'fpl').enabled], [8000, false, false]);
   // Rozet çizildi, kayıtlı bağlantı yürürlükte.
   assert.deepEqual([b.badge.text, b.badge.icon], ['ON', 'icons/on16.png']);
-  assert.equal(b.route('https://example.com/').directive, 'PROXY 10.1.0.1:8080');
+  assert.equal(b.route('https://example.com/').directive, 'PROXY 31.1.0.1:8080');
   await b.advance(2000);
   assert.deepEqual(b.local.proxies.map((p) => [p.id, p.country]), [[P1, undefined], [P2, 'DE']]); // onarılan liste kaydedildi
   const ui = await b.openPort();
@@ -385,7 +409,7 @@ test("K7: init, geç adımları hata verse de tamamlanır (alarm ve rozet API'si
   await b.advance(500);
   const st = await b.state();
   assert.ok(logsOf(st).includes('log.jobError {"label":"init","err":"alarms broke"}'), logsOf(st).join(' | '));
-  assert.equal(b.route('https://example.com/').directive, 'PROXY 10.1.0.1:8080'); // kayıtlı bağlantı yürürlükte
+  assert.equal(b.route('https://example.com/').directive, 'PROXY 31.1.0.1:8080'); // kayıtlı bağlantı yürürlükte
   assert.deepEqual(await b.cmd('setEnabled', { enabled: false }), { ok: true });
   assert.equal(b.proxy.value, null);
 });
@@ -449,10 +473,10 @@ test("K8: liste 200.000 proxy'de dolar; fazlası eklenmez ve bir kez bildirilir"
 });
 
 test('K8: gövdesi hiç bitmeyen yanıt zaman aşımıyla kesilir (iş asılı kalmaz)', async (t) => {
-  const b = await mockBrowser(t, { local: local({ proxies: [px({ host: '10.1.0.1' })], settings: { ...QUIET, sslTest: false, timeout: 3000 } }) });
+  const b = await mockBrowser(t, { local: local({ proxies: [px({ host: '31.1.0.1' })], settings: { ...QUIET, sslTest: false, timeout: 3000 } }) });
   online(b, P1);
   // Proxy başlıkları ve gövdenin başını yollar, gerisi hiç gelmez.
-  b.net.on('httpbin.org', (q) => (q.directive === 'DIRECT' ? null : { chunks: ['{"origin":"10.1.0.1"'], hang: true }));
+  b.net.on('httpbin.org', (q) => (q.directive === 'DIRECT' ? null : { chunks: ['{"origin":"31.1.0.1"'], hang: true }));
   await b.cmd('test', { filter: 'all' });
   await b.advance(30000);
   const st = await b.state();
@@ -463,7 +487,7 @@ test('K8: gövdesi hiç bitmeyen yanıt zaman aşımıyla kesilir (iş asılı k
 // ---------------------------------------------------------------- K11 / K12
 
 test('K11: çalışan gönderim alarmıyla uyandığında açılıştaki alma gönderimi yutmaz', async (t) => {
-  const b = await mockBrowser(t, { boot: false, local: local({ proxies: [px({ host: '10.1.0.1', fav: true })], sync: { deviceId: 'dev-A', settingsTs: 0, sourcesTs: 0, chrome: {}, drive: {} } }) });
+  const b = await mockBrowser(t, { boot: false, local: local({ proxies: [px({ host: '31.1.0.1', fav: true })], sync: { deviceId: 'dev-A', settingsTs: 0, sourcesTs: 0, chrome: {}, drive: {} } }) });
   await b.fireAlarm('syncPush'); // uyuyan çalışan bu olayla başlar: açılış alması ve alarmın gönderimi aynı anda istenir
   await b.advance(5000);
   assert.deepEqual([b.boots.length, b.sync.pxs_meta?.device, b.syncSnapshot()?.proxies.length], [1, 'dev-A', 1]);
@@ -471,7 +495,7 @@ test('K11: çalışan gönderim alarmıyla uyandığında açılıştaki alma g�
 });
 
 test('K11: aynı anda gelen senkron istekleri düşürülmez (hepsi bir gönderim tamamlandıktan sonra yanıtlanır)', async (t) => {
-  const b = await mockBrowser(t, { local: local({ proxies: [px({ host: '10.1.0.1', fav: true })] }) });
+  const b = await mockBrowser(t, { local: local({ proxies: [px({ host: '31.1.0.1', fav: true })] }) });
   const writes = () => b.apiLog.filter((a) => a.api === 'storage.sync.set').length;
   b.apiDelay['storage.sync.set'] = 300;
   const replies = [b.send({ cmd: 'syncNow' }), b.send({ cmd: 'syncNow' })];
@@ -565,7 +589,7 @@ test('K10: saati ileride kalmış kurulum açılışta damgalarını düzeltir; 
   Date.now = () => START - 5 * MIN;
   let remote;
   try {
-    remote = await packForChromeSync({ proxies: [px({ host: '10.9.9.9', fav: true, flagTs: START - 5 * MIN })], settings: {}, settingsTs: 0, sources: [], sourcesTs: 0, device: 'dev-B', creds: false });
+    remote = await packForChromeSync({ proxies: [px({ host: '31.9.9.9', fav: true, flagTs: START - 5 * MIN })], settings: {}, settingsTs: 0, sources: [], sourcesTs: 0, device: 'dev-B', creds: false });
   } finally {
     Date.now = realNow;
   }
@@ -573,7 +597,7 @@ test('K10: saati ileride kalmış kurulum açılışta damgalarını düzeltir; 
   const b = await mockBrowser(t, {
     sync: remote.items,
     local: local({
-      proxies: [px({ host: '10.1.0.1', fav: true, flagTs: FUTURE, lastCheck: FUTURE })],
+      proxies: [px({ host: '31.1.0.1', fav: true, flagTs: FUTURE, lastCheck: FUTURE })],
       sync: { deviceId: 'dev-A', settingsTs: FUTURE, sourcesTs: FUTURE, keyTs: { timeout: FUTURE }, srcTs: { fpl: FUTURE }, srcDel: [['custom-x', FUTURE]], chrome: stuck, drive: {} },
     }),
   });
@@ -583,7 +607,7 @@ test('K10: saati ileride kalmış kurulum açılışta damgalarını düzeltir; 
   assert.ok(b.alarms.get('syncPush').scheduledTime <= b.now + 3 * MIN);
   await b.advance(3 * MIN);
   const st = await b.state();
-  assert.deepEqual(st.proxies.map((p) => p.host).sort(), ['10.1.0.1', '10.9.9.9']); // diğer cihazın özeti alındı
+  assert.deepEqual(st.proxies.map((p) => p.host).sort(), ['31.1.0.1', '31.9.9.9']); // diğer cihazın özeti alındı
   assert.ok(by(st, P1).lastCheck <= b.now && by(st, P1).flagTs <= b.now);
   const snap = b.syncSnapshot();
   assert.deepEqual([b.sync.pxs_meta.device, snap.proxies.length, snap.ts <= b.now, snap.settingsTs <= b.now], ['dev-A', 2, true, true]);
@@ -595,7 +619,7 @@ test('K10: saati ileride kalmış kurulum açılışta damgalarını düzeltir; 
 test('K13: canlılık kontrolü sürerken proxy kapatılırsa kontrolün sonucu hiçbir şeyi değiştirmez', async (t) => {
   const b = await mockBrowser(t, { local: local({ proxies: three(), active: on(P1, { autoSwitch: true }) }) });
   online(b, P2, P3);
-  b.net.proxies['10.1.0.1:8080'] = { hang: true }; // kontrol zaman aşımına dek sürer
+  b.net.proxies['31.1.0.1:8080'] = { hang: true }; // kontrol zaman aşımına dek sürer
   await b.fireAlarm('watch');
   await b.advance(1000);
   assert.deepEqual(await b.cmd('setEnabled', { enabled: false }), { ok: true });
@@ -610,14 +634,14 @@ test('K13: canlılık kontrolü sürerken proxy kapatılırsa kontrolün sonucu 
 test('K13: canlılık kontrolü sürerken başka bir proxy seçilirse yeni seçim ezilmez', async (t) => {
   const b = await mockBrowser(t, { local: local({ proxies: three(), active: on(P1, { autoSwitch: true }) }) });
   online(b, P2, P3);
-  b.net.proxies['10.1.0.1:8080'] = { hang: true };
+  b.net.proxies['31.1.0.1:8080'] = { hang: true };
   await b.fireAlarm('watch');
   await b.advance(1000);
   assert.equal((await b.cmd('connect', { id: P2 })).ok, true);
   await b.advance(MIN);
   const st = await b.state();
   assert.deepEqual([st.active.enabled, st.active.id, st.active.failed, b.local.active.id], [true, P2, null, P2]);
-  assert.equal(b.route('https://example.com/').directive, 'PROXY 10.1.0.2:8080');
+  assert.equal(b.route('https://example.com/').directive, 'PROXY 31.1.0.2:8080');
   assert.deepEqual([by(st, P1).status, count(logsOf(st), 'log.watchFail'), count(logsOf(st), 'log.autoSwitch')], ['alive', 0, 0]);
 });
 
@@ -634,7 +658,7 @@ test('K14: ağ kesikken hiçbir proxy ölü işaretlenmez, geçiş yapılmaz; uy
   assert.deepEqual([st.active.id, st.active.failed ?? null, count(logsOf(st), 'log.watchNetDown')], [P1, null, 1]);
   // Ağ geldi, proxy gerçekten ölü: işaretlenir ve geçilir.
   b.net.up = true;
-  b.net.proxies['10.1.0.1:8080'] = { dead: true };
+  b.net.proxies['31.1.0.1:8080'] = { dead: true };
   await b.fireAlarm('watch');
   await b.advance(30000);
   st = await b.state();
@@ -646,59 +670,168 @@ test('K14: ağ kesikken hiçbir proxy ölü işaretlenmez, geçiş yapılmaz; uy
 });
 
 test('K14: çalışan proxy tek hatayla ölü sayılmaz, hemen bir kez daha denenir; iki hata tek test sayılır', async (t) => {
-  const b = await mockBrowser(t, { local: local({ proxies: [...three(), px({ host: '10.1.0.4', ...FRESH })], active: on(P1) }) });
-  online(b, P1, P2, P3, 'http://10.1.0.4:8080');
+  const b = await mockBrowser(t, { local: local({ proxies: [...three(), px({ host: '31.1.0.4', ...FRESH })], active: on(P1) }) });
+  online(b, P1, P2, P3, 'http://31.1.0.4:8080');
   // Canlılık kontrolü: ilk deneme düşer, ikincisi geçer.
-  b.net.proxies['10.1.0.1:8080'].failNext = 1;
+  b.net.proxies['31.1.0.1:8080'].failNext = 1;
   await b.fireAlarm('watch');
   await b.advance(5000);
   let st = await b.state();
   assert.deepEqual([by(st, P1).status, by(st, P1).fail, st.active.failed ?? null, count(logsOf(st), 'log.watchFail'), checks(b).length], ['alive', 0, null, 0, 2]);
   // Test işi: çalışan proxy yeniden denenir, yeni proxy denenmez.
-  b.net.proxies['10.1.0.2:8080'].failNext = 1;
-  b.net.proxies['10.1.0.4:8080'].failNext = 1;
-  await b.cmd('test', { ids: [P2, 'http://10.1.0.4:8080'] });
+  b.net.proxies['31.1.0.2:8080'].failNext = 1;
+  b.net.proxies['31.1.0.4:8080'].failNext = 1;
+  await b.cmd('test', { ids: [P2, 'http://31.1.0.4:8080'] });
   await b.advance(30000);
   st = await b.state();
-  assert.deepEqual([st.job, by(st, P2).status, by(st, P2).fail, by(st, 'http://10.1.0.4:8080').status], [null, 'alive', 0, 'dead']);
-  assert.deepEqual([checks(b, /__pxc=[^&]*~10\.1\.0\.2~/).length, checks(b, /__pxc=[^&]*~10\.1\.0\.4~/).length], [2, 1]);
+  assert.deepEqual([st.job, by(st, P2).status, by(st, P2).fail, by(st, 'http://31.1.0.4:8080').status], [null, 'alive', 0, 'dead']);
+  assert.deepEqual([checks(b, /__pxc=[^&]*~31\.1\.0\.2~/).length, checks(b, /__pxc=[^&]*~31\.1\.0\.4~/).length], [2, 1]);
   // İki deneme de düşerse ölü; hata sayacı bir artar.
-  b.net.proxies['10.1.0.1:8080'].failNext = 2;
+  b.net.proxies['31.1.0.1:8080'].failNext = 2;
   await b.fireAlarm('watch');
   await b.advance(5000);
   st = await b.state();
   assert.deepEqual([by(st, P1).status, by(st, P1).fail, st.active.failed, count(logsOf(st), 'log.watchFail')], ['dead', 1, 'connect', 1]);
 });
 
-test('K14: test sunucusuna doğrudan da ulaşılamıyorsa test yapılmaz, hiçbir proxy ölü işaretlenmez', async (t) => {
-  const b = await mockBrowser(t, { local: local({ proxies: [...three(), px({ host: '10.1.0.4', ...FRESH })] }) });
-  online(b, P1, P2, P3, 'http://10.1.0.4:8080');
+const marks = (st) => st.proxies.map((p) => [p.status, p.fail, !!p.checking].join()).join(' ');
+
+test('K14: test sunucusu hiç yanıt vermiyorsa (doğrudan da, proxy üzerinden de) hiçbir proxy ölü işaretlenmez', async (t) => {
+  const b = await mockBrowser(t, { local: local({ proxies: [...three(), px({ host: '31.1.0.4', ...FRESH })] }) });
+  online(b, P1, P2, P3, 'http://31.1.0.4:8080');
   b.net.on('httpbin.org', { status: 503, body: '<html>503 Service Temporarily Unavailable</html>' });
   await b.cmd('test', { filter: 'all' });
   await b.advance(MIN);
   const st = await b.state();
-  assert.deepEqual([st.job, st.proxies.map((p) => p.status).join()], [null, 'alive,alive,alive,new']);
-  assert.ok(logsOf(st).includes('log.judgeDown {"judge":"httpbin.org"}'));
-  assert.deepEqual(checks(b), []);
+  assert.deepEqual([st.job, marks(st)], [null, 'alive,0,false alive,0,false alive,0,false new,0,false']);
+  assert.ok(logsOf(st).includes('log.judgeIndirect {"judge":"httpbin.org"}'));
+  assert.ok(logsOf(st).includes('log.judgeUnsure {"judge":"httpbin.org","n":4}'));
+  assert.ok(logsOf(st).includes('log.result {"alive":0,"dead":0}'));
 });
 
-test('K14: test sunucusu test sürerken düşerse test durur; hiçbir proxy ölü işaretlenmez', async (t) => {
-  const b = await mockBrowser(t, { local: local({ proxies: [...three(), px({ host: '10.1.0.4', ...FRESH })] }) });
-  online(b, P1, P2, P3, 'http://10.1.0.4:8080');
+test('K14: test sunucusu test sürerken düşerse hiçbir proxy ölü işaretlenmez (baştaki yoklama kanıt sayılmaz)', async (t) => {
+  const b = await mockBrowser(t, { local: local({ proxies: [...three(), px({ host: '31.1.0.4', ...FRESH })] }) });
+  online(b, P1, P2, P3, 'http://31.1.0.4:8080');
   // Test başındaki doğrudan yoklama geçer; ardından sunucu herkese (proxy'lerden gelen isteklere de) 503 verir.
   let probes = 0;
   b.net.on('httpbin.org', (q) => (q.u.pathname === '/get' && (q.directive !== 'DIRECT' || probes++ > 0) ? { status: 503, body: 'down' } : null));
   await b.cmd('test', { filter: 'all' });
   await b.advance(MIN);
   const st = await b.state();
-  assert.deepEqual([st.job, st.proxies.map((p) => [p.status, p.fail, !!p.checking].join()).join(' ')], [null, 'alive,0,false alive,0,false alive,0,false new,0,false']);
-  assert.deepEqual([count(logsOf(st), 'log.judgeLost'), count(logsOf(st), 'log.judgeDown'), count(logsOf(st), 'log.jobStopped')], [1, 0, 1]);
-  assert.ok(logsOf(st).includes('log.judgeLost {"judge":"httpbin.org"}'));
+  assert.deepEqual([st.job, marks(st)], [null, 'alive,0,false alive,0,false alive,0,false new,0,false']);
+  assert.deepEqual([count(logsOf(st), 'log.judgeUnsure'), count(logsOf(st), 'log.judgeIndirect'), count(logsOf(st), 'log.judgeLost')], [1, 0, 0]);
+});
+
+test("K14: test sunucusuna yalnızca doğrudan ulaşılamıyorsa test yapılır; ölü proxy, yanıt veren proxy'ler kanıt sayılarak işaretlenir", async (t) => {
+  const b = await mockBrowser(t, { local: local({ proxies: [...three(), px({ host: '31.1.0.4', ...FRESH })] }) });
+  online(b, P1, P2, 'http://31.1.0.4:8080');
+  b.net.proxies['31.1.0.3:8080'] = { dead: true };
+  b.net.on('httpbin.org', (q) => (q.directive === 'DIRECT' ? { status: 503, body: 'blocked' } : null));
+  await b.cmd('test', { filter: 'all' });
+  await b.advance(MIN);
+  let st = await b.state();
+  assert.deepEqual([st.job, st.proxies.map((p) => p.status).join()], [null, 'alive,alive,dead,alive']);
+  assert.deepEqual([count(logsOf(st), 'log.judgeIndirect'), count(logsOf(st), 'log.judgeUnsure'), count(logsOf(st), 'log.judgeLost')], [1, 0, 0]);
+  // Yalnızca ölü proxy yeniden denenir: listede bilinen çalışan proxy'ler tanık olur.
+  b.requests.length = 0;
+  await b.cmd('test', { ids: [P3] });
+  await b.advance(MIN);
+  st = await b.state();
+  assert.deepEqual([st.job, by(st, P3).status, by(st, P3).fail, count(logsOf(st), 'log.judgeUnsure')], [null, 'dead', 2, 0]);
+  assert.ok(checks(b, /__pxc=[^&]*~31\.1\.0\.[124]~/).length >= 1);
+});
+
+test('K14: kanıtsız sonuçlar art arda sürerse test durur (kesintide liste boşuna taranmaz); hiçbir proxy işaretlenmez', async (t) => {
+  const many = Array.from({ length: 450 }, (_, i) => px({ host: `31.20.${i >> 8}.${i & 255}`, ...FRESH }));
+  const b = await mockBrowser(t, { local: local({ proxies: [...three(), ...many] }) });
+  online(b, P1, P2, P3);
+  b.net.up = false;
+  await b.cmd('test', { filter: 'all' });
+  await b.advance(6000);
+  assert.equal((await b.state()).job, null); // olumsuz karar hatırlanır: kesinti birkaç saniyede anlaşılır
+  await b.advance(3 * MIN);
+  const st = await b.state();
+  assert.deepEqual([st.job, st.proxies.filter((p) => p.status === 'dead' || p.fail || p.checking).length], [null, 0]);
+  assert.deepEqual([count(logsOf(st), 'log.judgeLost'), count(logsOf(st), 'log.jobStopped'), count(logsOf(st), 'log.judgeUnsure')], [1, 1, 0]);
+  assert.ok(checks(b).length < 453 * 2);
+});
+
+test('K14: çalışan proxy, başarısızlığından önce gelmiş kanıtla ölü işaretlenmez (kanıt sonuçtan sonra aranır)', async (t) => {
+  const b = await mockBrowser(t, { local: local({ proxies: [px({ host: '31.1.0.1' }), px({ host: '31.1.0.2' })], settings: { ...QUIET, sslTest: false, timeout: 3000 } }) });
+  b.net.proxies['31.1.0.1:8080'] = { delay: 2500 }; // üçüncü saniyeye doğru yanıt verir: o anki kanıt
+  b.net.proxies['31.1.0.2:8080'] = { hang: true }; // iki deneme: altıncı saniyede zaman aşımı
+  await b.cmd('test', { filter: 'all' });
+  await b.advance(4000);
+  assert.equal(by(await b.state(), P1).checking ?? false, false); // P1 yanıtladı
+  b.net.up = false; // kanıttan sonra, sonuçtan önce ağ kesilir
+  await b.advance(MIN);
+  const st = await b.state();
+  assert.deepEqual([st.job, marks(st)], [null, 'alive,0,false alive,0,false']);
+  assert.equal(count(logsOf(st), 'log.judgeUnsure {"judge":"httpbin.org","n":1}'), 1);
+});
+
+test('K14: test sürerken ağ kesilirse sıradaki (hemen hata veren) proxy\'ler az önceki kanıtla toplu hâlde ölü işaretlenmez', async (t) => {
+  const hosts = Array.from({ length: 60 }, (_, i) => `31.2.0.${i + 1}`);
+  const b = await mockBrowser(t, { local: local({ proxies: hosts.map((host) => px({ host, ...FRESH })), settings: { ...QUIET, sslTest: false, concurrency: 10 } }) });
+  for (const h of hosts) b.net.proxies[h + ':8080'] = { delay: 500 };
+  await b.cmd('test', { filter: 'all' });
+  assert.ok(await b.until(() => checks(b).filter((q) => q.done === 'ok').length >= 10, 10000)); // ilk on proxy yanıt verdi
+  b.net.up = false;
+  await b.advance(MIN);
+  const st = await b.state();
+  const n = (s) => st.proxies.filter((p) => p.status === s).length;
+  // Kesinti anında yolda olanlar yanıtını aldı; sonrakiler denendi ama sonuçları yazılmadı.
+  assert.deepEqual([st.job, n('alive'), n('dead'), n('new')], [null, 20, 0, 40]);
+  assert.equal(count(logsOf(st), 'log.judgeUnsure {"judge":"httpbin.org","n":40}'), 1);
+});
+
+test('K14: kesinti bitince test sürer: yanıt veren bir proxy olumsuz kararı kaldırır, sonraki ölü proxy işaretlenir', async (t) => {
+  const hosts = Array.from({ length: 11 }, (_, i) => `31.2.0.${i + 1}`);
+  const b = await mockBrowser(t, { boot: false, local: local({ proxies: hosts.map((host) => px({ host, ...FRESH })), settings: { ...QUIET, sslTest: false, concurrency: 5, timeout: 1000 } }) });
+  // İlk beşi kesintide denenir; altıncı çalışır, sonraki dördü yanıt vermez, sonuncusu bağlantıyı reddeder.
+  b.net.proxies['31.2.0.6:8080'] = {};
+  for (const h of hosts.slice(6, 10)) b.net.proxies[h + ':8080'] = { hang: true };
+  await b.boot();
+  await b.advance(100);
+  b.net.up = false;
+  await b.cmd('test', { filter: 'all' });
+  await b.advance(1000);
+  b.net.up = true; // olumsuz karar verilmeden önce ağ geri gelir
+  await b.advance(MIN);
+  const st = await b.state();
+  assert.deepEqual([st.job, st.proxies.map((p) => p.status[0]).join('')], [null, 'nnnnnaddddd']);
+  assert.equal(count(logsOf(st), 'log.judgeUnsure {"judge":"httpbin.org","n":5}'), 1);
+});
+
+test('K14: HTTPS aşamasında ağ kesilirse proxy "yalnız HTTP" diye işaretlenmez (HTTPS durumu olduğu gibi kalır)', async (t) => {
+  const b = await mockBrowser(t, { local: local({ proxies: [px({ host: '31.1.0.1' }), px({ host: '31.1.0.2', ...FRESH })], settings: { ...QUIET, timeout: 3000 } }) });
+  online(b, P1);
+  b.net.proxies['31.1.0.2:8080'] = { hang: true }; // HTTP aşamasını üçüncü saniyeye dek açık tutar
+  await b.cmd('test', { filter: 'all' });
+  await b.advance(2000);
+  b.net.up = false; // HTTPS aşaması başlamadan ağ kesilir
+  await b.advance(MIN);
+  const st = await b.state();
+  assert.deepEqual([st.job, by(st, P1).status, by(st, P1).ssl, by(st, P1).sslError ?? null], [null, 'alive', true, null]);
+  assert.ok(checks(b, /cdn-cgi\/trace/).length > 0); // HTTPS denemesi yapıldı, sonucu yazılmadı
+});
+
+test('K14: site aşamasında ağ kesilirse eski site sonuçları yerinde kalır', async (t) => {
+  const b = await mockBrowser(t, { local: siteLocal({ proxies: [...siteLocal().proxies, px({ host: '31.1.0.3', ...FRESH })], settings: { geo: false, sslTest: false, sites: [YT, SHOP], timeout: 3000 } }) });
+  online(b, P1, P2);
+  b.net.proxies['31.1.0.3:8080'] = { hang: true }; // HTTP aşamasını üçüncü saniyeye dek açık tutar
+  await b.cmd('test', { filter: 'all' });
+  await b.advance(2000);
+  b.net.up = false; // site aşaması başlamadan ağ kesilir
+  await b.advance(2 * MIN);
+  const st = await b.state();
+  assert.deepEqual([st.job, by(st, P1).sites, by(st, P2).sites], [null, { [YT]: { ok: true, ms: 111 }, [SHOP]: { ok: true, ms: 222 } }, undefined]);
+  assert.ok(b.requests.some((q) => q.url.startsWith(YT) && q.t > START + 2000)); // siteler denendi, sonucu yazılmadı
 });
 
 test('K14: çalışan proxy tek bir 5xx yanıtıyla ölü sayılmaz (bir kez daha denenir); çalışmayan proxy yeniden denenmez', async (t) => {
-  const P4 = 'http://10.1.0.4:8080';
-  const b = await mockBrowser(t, { local: local({ proxies: [...three(), px({ host: '10.1.0.4', ...FRESH })] }) });
+  const P4 = 'http://31.1.0.4:8080';
+  const b = await mockBrowser(t, { local: local({ proxies: [...three(), px({ host: '31.1.0.4', ...FRESH })] }) });
   online(b, P1, P2, P3, P4);
   // Proxy'nin kendi geçici hatası: her proxy'den geçen ilk istek 502 alır. Sunucu doğrudan yanıt veriyor.
   const hit = new Set();
@@ -707,13 +840,13 @@ test('K14: çalışan proxy tek bir 5xx yanıtıyla ölü sayılmaz (bir kez dah
   await b.advance(30000);
   const st = await b.state();
   assert.deepEqual([st.job, by(st, P2).status, by(st, P2).fail, by(st, P4).status, by(st, P4).error], [null, 'alive', 0, 'dead', 'http:502']);
-  assert.deepEqual([checks(b, /__pxc=[^&]*~10\.1\.0\.2~/).length, checks(b, /__pxc=[^&]*~10\.1\.0\.4~/).length], [2, 1]);
-  assert.equal(count(logsOf(st), 'log.judgeLost'), 0);
+  assert.deepEqual([checks(b, /__pxc=[^&]*~31\.1\.0\.2~/).length, checks(b, /__pxc=[^&]*~31\.1\.0\.4~/).length], [2, 1]);
+  assert.deepEqual([count(logsOf(st), 'log.judgeLost'), count(logsOf(st), 'log.judgeUnsure')], [0, 0]);
 });
 
 test('K33: bağlanma doğrulamasının düşürdüğü hata yalnızca aynı doğrulamayla kalkar (düz HTTP kontrolü yeşile çeviremez)', async (t) => {
   const b = await mockBrowser(t, { local: local({ proxies: three() }) });
-  b.net.proxies['10.1.0.1:8080'] = { https: false }; // test sunucusuna (HTTP) yanıt verir, HTTPS taşımaz
+  b.net.proxies['31.1.0.1:8080'] = { https: false }; // test sunucusuna (HTTP) yanıt verir, HTTPS taşımaz
   assert.deepEqual(await b.cmd('connect', { id: P1 }), { ok: false, error: 'connect' });
   for (let i = 0; i < 2; i++) {
     await b.fireAlarm('watch');
@@ -722,7 +855,7 @@ test('K33: bağlanma doğrulamasının düşürdüğü hata yalnızca aynı doğ
   let st = await b.state();
   assert.deepEqual([st.active.id, st.active.failed, b.local.active.failed, b.badge.icon], [P1, 'connect', 'connect', 'icons/bad16.png']);
   assert.deepEqual(checks(b), []); // zayıf kontrol hiç yapılmadı
-  b.net.proxies['10.1.0.1:8080'] = {};
+  b.net.proxies['31.1.0.1:8080'] = {};
   await b.fireAlarm('watch');
   await b.advance(30000);
   st = await b.state();
@@ -748,7 +881,7 @@ test("K33: proxy hatası olayı ölü proxy'yi 5 saniyede bir yoklatmaz (kontrol
 
 test('K15: "Ölüleri sil" ve Sil bağlı proxy\'yi silmez (bağlantı sessizce kapanıp trafik doğrudan çıkmaz)', async (t) => {
   const b = await mockBrowser(t, {
-    local: local({ proxies: [px({ host: '10.1.0.1', status: 'dead', error: 'connect' }), px({ host: '10.1.0.2', status: 'dead' }), px({ host: '10.1.0.3' })], active: on(P1, { failed: 'connect' }) }),
+    local: local({ proxies: [px({ host: '31.1.0.1', status: 'dead', error: 'connect' }), px({ host: '31.1.0.2', status: 'dead' }), px({ host: '31.1.0.3' })], active: on(P1, { failed: 'connect' }) }),
   });
   assert.equal(await b.cmd('purge', { mode: 'dead' }), 1);
   let st = await b.state();
@@ -757,7 +890,7 @@ test('K15: "Ölüleri sil" ve Sil bağlı proxy\'yi silmez (bağlantı sessizce 
   st = await b.state();
   assert.deepEqual([st.proxies.map((p) => p.id), st.active.enabled, st.active.id], [[P1], true, P1]);
   assert.equal(count(logsOf(st), 'log.activeKept'), 1);
-  assert.equal(b.route('https://example.com/').directive, 'PROXY 10.1.0.1:8080');
+  assert.equal(b.route('https://example.com/').directive, 'PROXY 31.1.0.1:8080');
   await b.advance(2000);
   assert.deepEqual([b.local.proxies.map((p) => p.id), b.local.active.enabled], [[P1], true]);
   // Önce kapatılırsa silinebilir.
@@ -766,10 +899,10 @@ test('K15: "Ölüleri sil" ve Sil bağlı proxy\'yi silmez (bağlantı sessizce 
 });
 
 test("K17: Durdur, HTTPS testi yapılmamış SOCKS proxy'sini HTTPS destekli saymaz", async (t) => {
-  const S5 = 'socks5://10.1.0.5:1080';
-  const b = await mockBrowser(t, { local: local({ proxies: [px({ host: '10.1.0.5', type: 'socks5', port: 1080, ...FRESH }), px({ host: '10.1.0.1', ...FRESH })] }) });
+  const S5 = 'socks5://31.1.0.5:1080';
+  const b = await mockBrowser(t, { local: local({ proxies: [px({ host: '31.1.0.5', type: 'socks5', port: 1080, ...FRESH }), px({ host: '31.1.0.1', ...FRESH })] }) });
   online(b, S5);
-  b.net.proxies['10.1.0.1:8080'] = { hang: true }; // HTTP aşaması bu proxy yüzünden sürer
+  b.net.proxies['31.1.0.1:8080'] = { hang: true }; // HTTP aşaması bu proxy yüzünden sürer
   await b.cmd('test', { filter: 'all' });
   await b.advance(2000);
   let st = await b.state();
@@ -788,15 +921,15 @@ test("K17: Durdur, HTTPS testi yapılmamış SOCKS proxy'sini HTTPS destekli say
 
 test('K18: anonimliği bilinmeyen proxy en iyi aday seçiminde elit ve şeffaf olanların önüne geçmez', async (t) => {
   const b = await mockBrowser(t, {
-    local: local({ proxies: [px({ host: '10.1.0.1', anon: undefined, sslMs: 50 }), px({ host: '10.1.0.2', anon: 'elite', sslMs: 300 }), px({ host: '10.1.0.3', anon: 'transparent', sslMs: 100 })], active: { ...OFF, autoSwitch: true } }),
+    local: local({ proxies: [px({ host: '31.1.0.1', anon: undefined, sslMs: 50 }), px({ host: '31.1.0.2', anon: 'elite', sslMs: 300 }), px({ host: '31.1.0.3', anon: 'transparent', sslMs: 100 })], active: { ...OFF, autoSwitch: true } }),
   });
   online(b, P1, P3);
-  b.net.proxies['10.1.0.2:8080'] = { https: false };
+  b.net.proxies['31.1.0.2:8080'] = { https: false };
   // Son bağlanılan yok: en iyi aday (elit) seçilir; doğrulamayı geçemeyince sıradaki (şeffaf), en son bilinmeyen.
   const r = await b.cmd('connect', { id: P2 });
   assert.deepEqual([r.ok, r.switchedTo], [true, P3]);
   await b.cmd('setEnabled', { enabled: false });
-  b.net.proxies['10.1.0.2:8080'] = {};
+  b.net.proxies['31.1.0.2:8080'] = {};
   b.local.active = OFF;
   await b.restart();
   await b.emit('command', 'toggle-proxy'); // klavye kısayolu: son bağlanılan yoksa en iyi aday
@@ -806,8 +939,8 @@ test('K18: anonimliği bilinmeyen proxy en iyi aday seçiminde elit ve şeffaf o
 });
 
 test('K40: Durdur yalnızca işin kendi isteklerini iptal eder (aynı anda süren IP sorgusu tamamlanır)', async (t) => {
-  const b = await mockBrowser(t, { local: local({ proxies: [px({ host: '10.1.0.1', ...FRESH }), px({ host: '10.1.0.2', ...FRESH })] }) });
-  b.net.proxies['10.1.0.1:8080'] = b.net.proxies['10.1.0.2:8080'] = { hang: true };
+  const b = await mockBrowser(t, { local: local({ proxies: [px({ host: '31.1.0.1', ...FRESH }), px({ host: '31.1.0.2', ...FRESH })] }) });
+  b.net.proxies['31.1.0.1:8080'] = b.net.proxies['31.1.0.2:8080'] = { hang: true };
   b.net.on('api.ipify.org', { body: REAL_IP + '\n', delay: 3000 });
   await b.cmd('test', { filter: 'all' });
   await b.advance(1000);
@@ -829,7 +962,7 @@ const YT = 'https://www.youtube.com/';
 const SHOP = 'https://shop.example.com:8443/';
 const siteLocal = (extra) =>
   local({
-    proxies: [px({ host: '10.1.0.1', ...FRESH, sites: { [YT]: { ok: true, ms: 111 }, [SHOP]: { ok: true, ms: 222 } } }), px({ host: '10.1.0.2', ...FRESH })],
+    proxies: [px({ host: '31.1.0.1', ...FRESH, sites: { [YT]: { ok: true, ms: 111 }, [SHOP]: { ok: true, ms: 222 } } }), px({ host: '31.1.0.2', ...FRESH })],
     settings: { geo: false, sslTest: false, sites: [YT, SHOP] },
     ...extra,
   });
@@ -845,7 +978,7 @@ test("K19: site testi haritası alan adıyla (portsuz) kurulur: portlu site de d
   assert.equal(st.job, null);
   assert.deepEqual(hostMaps(b), ['shop.example.com,www.youtube.com', 'shop.example.com,www.youtube.com']);
   assert.deepEqual(b.requests.filter((q) => q.url.includes('giris.example.com')), []);
-  for (const site of [SHOP, YT]) assert.deepEqual(b.requests.filter((q) => q.url.startsWith(site)).map((q) => q.directive).sort(), ['PROXY 10.1.0.1:8080', 'PROXY 10.1.0.2:8080'], site);
+  for (const site of [SHOP, YT]) assert.deepEqual(b.requests.filter((q) => q.url.startsWith(site)).map((q) => q.directive).sort(), ['PROXY 31.1.0.1:8080', 'PROXY 31.1.0.2:8080'], site);
   assert.deepEqual([by(st, P1).sites[SHOP], by(st, P2).sites[YT]], [{ ok: true, ms: 140 }, { ok: true, ms: 140 }]);
   assert.equal(count(logsOf(st), 'log.siteSkipOpen'), 0);
   assert.deepEqual(b.pac(), null); // iş bitince PAC kalkar
@@ -893,9 +1026,9 @@ test("K19: Firefox'ta site testi haritası yalnızca eklentinin kendi isteklerin
   const st = await b.state();
   assert.equal(st.job, null);
   const [tab, own, ...others] = await asked;
-  const active = [{ type: 'http', host: '10.1.0.1', port: 8080 }, null];
+  const active = [{ type: 'http', host: '31.1.0.1', port: 8080 }, null];
   assert.deepEqual(tab, active); // sekme bağlı proxy'de kalır
-  assert.deepEqual(own, [{ type: 'http', host: '10.1.0.2', port: 8080 }, null]); // eklentinin isteği denenen proxy'den
+  assert.deepEqual(own, [{ type: 'http', host: '31.1.0.2', port: 8080 }, null]); // eklentinin isteği denenen proxy'den
   assert.deepEqual(others, [active, active, active]); // başka eklenti, servis çalışanı, kaynağı bilinmeyen istek
   assert.deepEqual([count(logsOf(st), 'log.siteSkipOpen'), by(st, P2).sites[YT].ok], [0, true]); // Firefox'ta açık sekme atlanmaz
   assert.deepEqual(b.proxyLog, []); // Firefox'ta proxy.settings kullanılmaz
@@ -903,9 +1036,9 @@ test("K19: Firefox'ta site testi haritası yalnızca eklentinin kendi isteklerin
 
 // Test isteklerinin işaretini test sunucusu, denenen proxy ve (HTTP olduğu için) ağdaki herkes görür; 60 sn geçerlidir.
 test("K2/K35: Firefox'ta işaretler ve doğrudan listesi yalnızca eklentinin kendi isteklerine uygulanır", async (t) => {
-  const b = await mockBrowser(t, { firefox: true, local: mineLocal({ proxies: [px({ host: '10.1.0.1' }), px({ host: '10.1.0.2' })], active: on(P1) }) });
+  const b = await mockBrowser(t, { firefox: true, local: mineLocal({ proxies: [px({ host: '31.1.0.1' }), px({ host: '31.1.0.2' })], active: on(P1) }) });
   online(b, P1, P2);
-  const active = [{ type: 'http', host: '10.1.0.1', port: 8080 }, null];
+  const active = [{ type: 'http', host: '31.1.0.1', port: 8080 }, null];
   const other = (url) => b.ffRequest({ url, tabId: -1, originUrl: 'moz-extension://11111111-2222-3333-4444-555555555555/bg.html' });
   // İndirme sürerken sağlayıcının alan adı: eklentinin isteği doğrudan, sekme ve başka eklenti bağlı proxy'den.
   b.net.on('provider.example', { body: '45.1.1.1:8000:user1:pw1\n', delay: 3000 });
@@ -920,7 +1053,7 @@ test("K2/K35: Firefox'ta işaretler ve doğrudan listesi yalnızca eklentinin ke
   await b.advance(1000);
   const viaP2 = checks(b).at(-1).url;
   const direct = b.requests.findLast((q) => /__pxd=/.test(q.url)).url;
-  assert.deepEqual([await b.ffRequest(viaP2, -1), await b.ffRequest(direct, -1)], [[{ type: 'http', host: '10.1.0.2', port: 8080 }, null], { type: 'direct' }]);
+  assert.deepEqual([await b.ffRequest(viaP2, -1), await b.ffRequest(direct, -1)], [[{ type: 'http', host: '31.1.0.2', port: 8080 }, null], { type: 'direct' }]);
   for (const ask of [(u) => b.ffRequest(u, 3), other]) assert.deepEqual([await ask(viaP2), await ask(direct)], [active, active]);
 });
 
@@ -928,7 +1061,7 @@ test("K2/K35: Firefox'ta işaretler ve doğrudan listesi yalnızca eklentinin ke
 
 const credLocal = (extra) =>
   local({
-    proxies: [px({ host: '10.1.0.1', mine: true, user: 'bob', pass: 'secret', source: 'manual' }), px({ host: '10.1.0.2' })],
+    proxies: [px({ host: '31.1.0.1', mine: true, user: 'bob', pass: 'secret', source: 'manual' }), px({ host: '31.1.0.2' })],
     sources: [{ ...MINE, enabled: false }, { ...PLAIN, enabled: false }],
     ...extra,
   });
@@ -945,7 +1078,7 @@ test('K25: şifre senkronu kapalıyken özete kullanıcı adı / şifre ve "Beni
   await b.cmd('saveSettings', { settings: { syncCreds: true } });
   await b.cmd('syncNow');
   snap = b.syncSnapshot();
-  assert.deepEqual(snap.proxies.find((r) => r[1] === '10.1.0.1').slice(16, 18), ['bob', 'secret']);
+  assert.deepEqual(snap.proxies.find((r) => r[1] === '31.1.0.1').slice(16, 18), ['bob', 'secret']);
   assert.deepEqual([customIds(snap), snap.sources.find((s) => s.id === MINE.id).feeds[0].url], [[MINE.id, PLAIN.id], MINE.feeds[0].url]);
 });
 
@@ -954,7 +1087,7 @@ test('K25: Firefox\'ta şifre senkronu açık olsa da "kimlik doğrulama bilgisi
     const b = await mockBrowser({ firefox: true, dataCollection: granted, local: credLocal({ settings: { ...QUIET, syncCreds: true } }) });
     try {
       await b.cmd('syncNow');
-      assert.deepEqual([b.syncSnapshot().proxies.find((r) => r[1] === '10.1.0.1').length, customIds(b.syncSnapshot()).includes(MINE.id)], [len, len > 16]);
+      assert.deepEqual([b.syncSnapshot().proxies.find((r) => r[1] === '31.1.0.1').length, customIds(b.syncSnapshot()).includes(MINE.id)], [len, len > 16]);
     } finally {
       b.close();
     }
@@ -1053,7 +1186,7 @@ test('K25: Drive bağlantısı kaldırılınca Drive\'daki dosya silinir, anahta
 
 // ---------------------------------------------------------------- K35
 
-const mineLocal = (extra) => local({ proxies: [px({ host: '10.1.0.1' })], sources: [MINE, PLAIN], settings: { ...QUIET, sslTest: false, autoTestAfterDownload: false }, ...extra });
+const mineLocal = (extra) => local({ proxies: [px({ host: '31.1.0.1' })], sources: [MINE, PLAIN], settings: { ...QUIET, sslTest: false, autoTestAfterDownload: false }, ...extra });
 const lists = (b, pw = 'pw1') => {
   b.net.on('provider.example', () => `user1:${pw}@45.1.1.1:8000\n45.1.1.2:8000:user2:pw2\n`);
   b.net.on('lists.example', '46.1.1.1:3128\n');
@@ -1070,7 +1203,7 @@ test("K35: bağlıyken \"Benim proxy'lerim\" liste adresi doğrudan istenir (mü
   await b.advance(2000);
   let st = await b.state();
   assert.equal(st.job, null);
-  assert.deepEqual([routeOf(b, 'provider.example'), routeOf(b, 'lists.example')], [['DIRECT'], ['PROXY 10.1.0.1:8080']]);
+  assert.deepEqual([routeOf(b, 'provider.example'), routeOf(b, 'lists.example')], [['DIRECT'], ['PROXY 31.1.0.1:8080']]);
   assert.deepEqual(b.pac().direct, []); // iş bitince sıfırlanır
   assert.deepEqual(st.proxies.filter((p) => p.mine).map((p) => [p.host, p.user, p.pass]), [['45.1.1.1', 'user1', 'pw1'], ['45.1.1.2', 'user2', 'pw2']]);
   // Saatlik yenileme de doğrudan gider; sağlayıcıda değişen şifre yeni damgasıyla kaydedilir.
@@ -1095,7 +1228,7 @@ test('K35: indirme sürerken bağlanılırsa da sağlayıcı adresi doğrudan ka
   assert.equal((await b.cmd('connect', { id: P1 })).ok, true);
   assert.deepEqual([b.pac().direct, b.route('http://provider.example/list.txt?key=SECRET').directive], [['provider.example'], 'DIRECT']);
   await b.advance(5000);
-  assert.deepEqual([(await b.state()).job, b.pac().direct, b.route('http://provider.example/x').directive], [null, [], 'PROXY 10.1.0.1:8080']);
+  assert.deepEqual([(await b.state()).job, b.pac().direct, b.route('http://provider.example/x').directive], [null, [], 'PROXY 31.1.0.1:8080']);
 });
 
 // Doğrudan kuralı alan adının tamamını (Chromium'da sekmeleri de) kapsar: yalnızca indirme sürerken yürürlükte kalır.
@@ -1108,7 +1241,7 @@ test('K35: doğrudan kuralı indirme bitince kalkar (ardından gelen test boyunc
   await b.advance(20);
   assert.deepEqual(b.pac().direct, ['provider.example']);
   await b.advance(2000);
-  assert.deepEqual([(await b.state()).job?.phase, b.pac().direct, b.route('http://provider.example/x').directive], ['http', [], 'PROXY 10.1.0.1:8080']);
+  assert.deepEqual([(await b.state()).job?.phase, b.pac().direct, b.route('http://provider.example/x').directive], ['http', [], 'PROXY 31.1.0.1:8080']);
   await b.cmd('stop');
   await b.advance(2000);
   assert.equal((await b.state()).job, null);
@@ -1139,18 +1272,18 @@ test('K35: bağlıyken "Benim proxy\'lerim" liste adresinin yönlendirmesi izlen
 // ---------------------------------------------------------------- K36
 
 test("K36: Firefox dinleyicisi proxy'li kararı [bilgi, null] olarak döndürür (tarayıcıda tanımlı proxy'ye geçilmez)", async (t) => {
-  const S5 = 'socks5://10.1.0.5:1080';
-  const b = await mockBrowser(t, { firefox: true, local: local({ proxies: [px({ host: '10.1.0.1' }), px({ host: '10.1.0.5', type: 'socks5', port: 1080, user: 'su', pass: 'sp' })], active: on(P1) }) });
+  const S5 = 'socks5://31.1.0.5:1080';
+  const b = await mockBrowser(t, { firefox: true, local: local({ proxies: [px({ host: '31.1.0.1' }), px({ host: '31.1.0.5', type: 'socks5', port: 1080, user: 'su', pass: 'sp' })], active: on(P1) }) });
   online(b, P1, S5);
-  const http = [{ type: 'http', host: '10.1.0.1', port: 8080 }, null];
+  const http = [{ type: 'http', host: '31.1.0.1', port: 8080 }, null];
   assert.deepEqual(await b.ffRequest('https://example.com/x', 7), http); // sekme
   assert.deepEqual(await b.ffRequest('wss://chat.example.com/s', -1), http); // eklentinin kendi isteği
   assert.deepEqual(await b.ffRequest('http://localhost:3000/', 7), { type: 'direct' }); // atlama listesi
   assert.deepEqual(await b.ffRequest('about:blank', 7), { type: 'direct' });
   // SOCKS5 proxy'sinde kimlik bilgisi de eklenir.
   assert.equal((await b.cmd('connect', { id: S5 })).ok, true);
-  assert.deepEqual(await b.ffRequest('https://example.com/', 4), [{ type: 'socks', host: '10.1.0.5', port: 1080, proxyDNS: true, username: 'su', password: 'sp' }, null]);
-  assert.deepEqual(b.requests.filter((q) => VERIFY.test(q.url)).map((q) => q.directive), Array(3).fill('SOCKS5 10.1.0.5:1080'));
+  assert.deepEqual(await b.ffRequest('https://example.com/', 4), [{ type: 'socks', host: '31.1.0.5', port: 1080, proxyDNS: true, username: 'su', password: 'sp' }, null]);
+  assert.deepEqual(b.requests.filter((q) => VERIFY.test(q.url)).map((q) => q.directive), Array(3).fill('SOCKS5 31.1.0.5:1080'));
   await b.cmd('setEnabled', { enabled: false });
   assert.deepEqual(await b.ffRequest('https://example.com/x', 7), { type: 'direct' });
   assert.deepEqual(b.proxyLog, []);
@@ -1162,4 +1295,247 @@ test('K36: Firefox dinleyicisi hata verirse proxy açıkken istek kara deliğe g
   assert.deepEqual(await b.ffRequest(boom), [{ type: 'http', host: '0.0.0.0', port: 9 }, null]);
   await b.cmd('setEnabled', { enabled: false });
   assert.deepEqual(await b.ffRequest(boom), { type: 'direct' });
+});
+
+// ---------------------------------------------------------------- K43 / K44
+
+test('K43: 1.2.7 anahtarı (adreslerde açıkta gitmişti) yükseltmede kullanılmaz ve silinir; onunla imzalanan işaretler geçmez', async (t) => {
+  const OLD = 'ffeeddccbbaa99887766554433221100';
+  const b = await mockBrowser(t, { local: { token: OLD, realIp: REAL_IP, settings: QUIET, proxies: three(), active: on(P1) } });
+  const key = b.local.markKey;
+  assert.ok(/^[0-9a-f]{32}$/.test(key) && key !== OLD, key);
+  assert.equal('token' in b.local, false);
+  const exp = (Math.floor(b.now / 1000) + 60).toString(36);
+  const mac = (k, text) => createHash('sha256').update(k + '\n' + text).digest('hex').slice(0, 16);
+  const pxd = (k) => `http://example.com/?__pxd=${exp}~${mac(k, `d|${exp}|example.com`)}`;
+  const pxc = (k) => `http://example.com/?__pxc=${exp}~PROXY~203.0.113.66~8080~${mac(k, `c|${exp}|PROXY~203.0.113.66~8080`)}`;
+  // Eski anahtarı görmüş bir sunucunun üreteceği işaretler sıradan istek gibi bağlı proxy'den geçer.
+  assert.deepEqual([b.route(pxd(OLD)).directive, b.route(pxc(OLD)).directive], ['PROXY 31.1.0.1:8080', 'PROXY 31.1.0.1:8080']);
+  assert.deepEqual([b.route(pxd(key)).directive, b.route(pxc(key)).directive], ['DIRECT', 'PROXY 203.0.113.66:8080']);
+  await b.restart();
+  assert.equal(b.local.markKey, key); // yeni anahtar kalıcıdır
+  // Biçimi bozuk kayıtlı anahtar da yenilenir.
+  b.local.markKey = 'kısa';
+  await b.restart();
+  assert.ok(/^[0-9a-f]{32}$/.test(b.local.markKey) && b.local.markKey !== key);
+});
+
+test('K44: yükseltmede listelerden gelmiş özel ağ adresli kayıtlar atılır; kullanıcının kendi kayıtları, favoriler ve bağlı proxy kalır', async (t) => {
+  const b = await mockBrowser(t, {
+    local: local({
+      proxies: [
+        px({ host: '31.1.0.1' }),
+        px({ host: '10.0.0.5' }), px({ host: '192.168.1.9' }), px({ host: '127.0.0.1' }), px({ host: '08.8.8.8' }), px({ host: 'intranet.example' }), // listelerden gelmiş
+        px({ host: '10.0.0.6', mine: true }), px({ host: 'Proxy.Corp.Example', mine: true }), px({ host: '192.168.1.10', fav: true }), // kullanıcının
+        px({ host: '10.0.0.7' }), // bağlı
+      ],
+      active: on('http://10.0.0.7:8080'),
+    }),
+  });
+  const kept = ['10.0.0.6', '10.0.0.7', '192.168.1.10', '31.1.0.1', 'Proxy.Corp.Example'];
+  const st = await b.state();
+  assert.deepEqual(st.proxies.map((p) => p.host).sort(), kept);
+  assert.deepEqual([count(logsOf(st), 'log.purged {"n":5}'), st.active.enabled, st.active.id], [1, true, 'http://10.0.0.7:8080']);
+  await b.advance(5000);
+  assert.deepEqual(b.local.proxies.map((p) => p.host).sort(), kept); // kalıcı
+  // Atılan adresler bir daha yoklanmaz.
+  await b.cmd('test', { filter: 'all' });
+  await b.advance(2 * MIN);
+  assert.deepEqual(b.requests.filter((q) => /~(10\.0\.0\.5|192\.168\.1\.9|127\.0\.0\.1|08\.8\.8\.8|intranet\.example)~/.test(q.url)), []);
+});
+
+// ---------------------------------------------------------------- K45 / K46 / K47
+
+test('K45: canlılık kontrolü uzun zaman aşımıyla da tamamlanır: çalışan, kontrolün ortasında boşta sayılıp sonlandırılmaz', async (t) => {
+  const b = await mockBrowser(t, { idleKill: true, local: local({ proxies: three(), settings: { ...QUIET, timeout: 20000 }, active: on(P1, { autoSwitch: true }) }) });
+  online(b, P2, P3);
+  b.net.proxies['31.1.0.1:8080'] = { hang: true }; // bağlı proxy yanıt vermiyor: iki deneme 40 sn sürer
+  const t0 = b.now;
+  await b.fireAlarm('watch');
+  await b.advance(60000);
+  assert.deepEqual(b.kills.filter((k) => k.t < t0 + 45000), []);
+  assert.deepEqual([b.local.active.id, b.local.active.failed ?? null, b.local.proxies.find((p) => p.id === P1).status], [P2, null, 'dead']);
+});
+
+test("K46: test sunucusuna doğrudan ulaşılamasa da ölen bağlı proxy fark edilir (yanıt veren başka bir proxy kanıttır) ve geçiş yapılır", async (t) => {
+  const b = await mockBrowser(t, { local: local({ proxies: three(), active: on(P1, { autoSwitch: true }) }) });
+  online(b, P2, P3);
+  b.net.proxies['31.1.0.1:8080'] = { dead: true };
+  b.net.on('httpbin.org', (q) => (q.directive === 'DIRECT' ? { status: 503, body: 'blocked' } : null));
+  await b.fireAlarm('watch');
+  await b.advance(30000);
+  const st = await b.state();
+  assert.deepEqual([by(st, P1).status, st.active.id, st.active.failed ?? null], ['dead', P2, null]);
+  assert.deepEqual([count(logsOf(st), 'log.watchNetDown'), count(logsOf(st), 'log.autoSwitch {')], [0, 1]);
+});
+
+test('K47: otomatik geçiş adayı gerçek doğrulamayla bağlar: HTTPS taşımayan aday seçilmez (yeşil ikon göstermez)', async (t) => {
+  const b = await mockBrowser(t, { local: local({ proxies: three(), active: on(P1, { autoSwitch: true }) }) });
+  online(b, P3);
+  b.net.proxies['31.1.0.1:8080'] = { dead: true };
+  b.net.proxies['31.1.0.2:8080'] = { https: false }; // test sunucusuna (HTTP) yanıt verir, HTTPS taşımaz
+  await b.fireAlarm('watch');
+  await b.advance(MIN);
+  const st = await b.state();
+  assert.deepEqual([st.active.id, st.active.failed ?? null, by(st, P2).status, by(st, P2).ssl, by(st, P1).status], [P3, null, 'alive', false, 'dead']);
+  assert.deepEqual(logsOf(st).filter((l) => l.startsWith('log.autoSwitch')), ['log.autoSwitch {"from":"31.1.0.1:8080","to":"31.1.0.3:8080"}']);
+  assert.deepEqual([b.route('https://example.com/').directive, b.badge.icon, b.local.active.id], ['PROXY 31.1.0.3:8080', 'icons/on16.png', P3]);
+});
+
+test("K47: adayların hiçbiri doğrulanamazsa son denenen değil, kullanıcının proxy'si (hatasıyla) etkin kalır", async (t) => {
+  const b = await mockBrowser(t, { local: local({ proxies: three(), active: on(P1, { autoSwitch: true }) }) });
+  b.net.proxies['31.1.0.1:8080'] = { dead: true };
+  b.net.proxies['31.1.0.2:8080'] = b.net.proxies['31.1.0.3:8080'] = { https: false };
+  await b.fireAlarm('watch');
+  await b.advance(MIN); // sıradaki alarmdan önce
+  const st = await b.state();
+  assert.deepEqual([st.active.enabled, st.active.id, st.active.failed, b.local.active.id, b.local.active.failed, st.connecting], [true, P1, 'connect', P1, 'connect', null]);
+  assert.deepEqual([by(st, P2).ssl, by(st, P3).ssl, count(logsOf(st), 'log.autoSwitchNone'), count(logsOf(st), 'log.autoSwitch {')], [false, false, 1, 0]);
+  assert.deepEqual([b.route('https://example.com/').directive, b.badge.icon], ['PROXY 31.1.0.1:8080', 'icons/bad16.png']);
+});
+
+// ---------------------------------------------------------------- K49 / K50 / K51 / K52
+
+// Başka bir cihazın tarayıcı senkronuna yazdığı özet (sanal saatle damgalanır).
+async function remotePack(proxies) {
+  const realNow = Date.now;
+  Date.now = () => START;
+  try {
+    return (await packForChromeSync({ proxies, settings: {}, settingsTs: 0, sources: [], sourcesTs: 0, device: 'dev-B', creds: false })).items;
+  } finally {
+    Date.now = realNow;
+  }
+}
+
+test('K49: liste doluyken elle içe aktarma ve senkron yeni kayıt eklemez; var olan kayıt yine güncellenir', async (t) => {
+  const remote = await remotePack([px({ host: '31.9.9.8', fav: true, flagTs: START }), px({ host: '31.9.9.9', fav: true, flagTs: START })]);
+  const b = await mockBrowser(t, { boot: false, sync: remote, local: local({ sync: { deviceId: 'dev-A', settingsTs: 0, sourcesTs: 0, chrome: { lastCheck: START - 6 * MIN }, drive: {} } }) });
+  b.local.proxies = Array.from({ length: 199999 }, (_, i) => {
+    const host = `45.${(i >> 16) & 255}.${(i >> 8) & 255}.${i & 255}`;
+    return { id: `http://${host}:80`, type: 'http', host, port: 80, status: 'dead', country: 'DE' };
+  });
+  await b.boot();
+  await b.advance(100);
+  // Bir satır listede var, üçü yeni: yalnızca biri sığar.
+  assert.equal(await b.cmd('import', { text: '45.0.0.0:80\n46.0.0.1:8080\n46.0.0.2:8080\n46.0.0.3:8080', type: 'http', test: false }), 2);
+  const lines = await b.logs();
+  assert.deepEqual([count(lines, 'log.listFull {"max":200000}'), count(lines, 'log.imported {"n":2}')], [1, 1]);
+  await b.fireAlarm('syncPull'); // hesaptaki özette iki yeni kayıt var
+  await b.advance(5000);
+  assert.ok(b.apiLog.some((a) => a.api === 'storage.sync.get'));
+  assert.equal(b.local.proxies.length, 200000);
+  assert.deepEqual(b.local.proxies.filter((p) => /^(46\.|31\.9\.)/.test(p.host)).map((p) => p.host), ['46.0.0.1']);
+  assert.equal(b.local.proxies.find((p) => p.host === '45.0.0.0').mine, true);
+});
+
+test('K50: yönlendirmeyi değiştiren ayar, süren senkron işini beklemeden uygulanır', async (t) => {
+  const b = await mockBrowser(t, { local: local({ proxies: three(), active: on(P1) }) });
+  online(b, P1);
+  b.apiDelay['storage.sync.set'] = 60000; // gönderim bir dakika sürüyor
+  const push = b.send({ cmd: 'syncNow' });
+  await b.advance(100);
+  assert.equal(b.route('https://banka.example/').directive, 'PROXY 31.1.0.1:8080');
+  const save = b.send({ cmd: 'saveSettings', settings: { bypass: ['banka.example'], syncChrome: false } });
+  await b.advance(2000);
+  // Atlama listesi hemen yürürlükte; hesaptaki kopyanın silinmesi gönderimin bitmesini bekler.
+  assert.deepEqual([b.route('https://banka.example/').directive, (await b.state()).settings.bypass], ['DIRECT', ['banka.example']]);
+  await b.advance(2 * MIN);
+  assert.ok((await push).ok && (await save).ok);
+  assert.deepEqual(Object.keys(b.sync), []);
+});
+
+test('K50: başka cihazdan gelen değişiklik, süren senkron işiyle iç içe işlenmez (sıraya girer)', async (t) => {
+  const remote = await remotePack([px({ host: '31.9.9.9', fav: true, flagTs: START })]);
+  const b = await mockBrowser(t, { local: local({ proxies: [px({ host: '31.1.0.1', fav: true })] }) });
+  b.apiDelay['storage.sync.set'] = 3000;
+  const push = b.send({ cmd: 'syncNow' });
+  assert.ok(await b.until(() => b.apiLog.some((a) => a.api === 'storage.sync.set'), 5000));
+  const t0 = b.now;
+  await b.emit('storageChanged', { pxs_meta: { newValue: remote.pxs_meta } }, 'sync');
+  await b.advance(2000); // gönderim sürüyor
+  assert.deepEqual(b.apiLog.filter((a) => a.t > t0 && a.api.startsWith('storage.sync.get')), []);
+  await b.advance(10000);
+  assert.ok((await push).ok);
+  assert.ok(b.apiLog.some((a) => a.t >= t0 + 3000 - 1 && a.api.startsWith('storage.sync.get')));
+});
+
+test('K51: hazırlık sırasında Durdur: sıradaki IP sorgusu ve test sunucusu yoklaması yapılmaz', async (t) => {
+  const b = await mockBrowser(t, { local: local({ proxies: three() }) });
+  online(b, P1, P2, P3);
+  b.net.on('httpbin.org', (q) => (q.u.pathname === '/ip' ? { hang: true } : null)); // gerçek IP sorgusu asılı
+  await b.cmd('test', { filter: 'all' });
+  await b.advance(1000);
+  assert.equal((await b.state()).job.phase, 'prepare');
+  b.requests.length = 0;
+  await b.cmd('stop');
+  await b.advance(5000);
+  const st = await b.state();
+  assert.deepEqual([st.job, count(logsOf(st), 'log.jobStopped')], [null, 1]);
+  assert.deepEqual(b.requests.map((q) => q.url), []);
+});
+
+test('K51: test sürerken ayarın denetimi başka bir eklentiye geçerse iş durur; o andan sonra hiçbir sonuç yazılmaz', async (t) => {
+  const b = await mockBrowser(t, { local: local({ proxies: three() }) });
+  online(b, P1, P2, P3);
+  for (const hp of ['31.1.0.1:8080', '31.1.0.2:8080', '31.1.0.3:8080']) b.net.proxies[hp] = { delay: 2000 };
+  await b.cmd('test', { filter: 'all' });
+  assert.ok(await b.until(() => checks(b).length === 3, 10000));
+  b.otherExtension(() => 'DIRECT'); // yoldaki ve sonraki istekler artık denenen proxy'lerden geçmez
+  await b.advance(MIN);
+  const st = await b.state();
+  assert.deepEqual([st.job, marks(st), st.proxies.map((p) => p.ssl).join()], [null, 'alive,0,false alive,0,false alive,0,false', 'true,true,true']);
+  assert.deepEqual([count(logsOf(st), 'log.applyFail {"err":"@err.control"}'), count(logsOf(st), 'log.jobStopped')], [1, 1]);
+  assert.deepEqual(checks(b, /cdn-cgi\/trace/), []); // HTTPS aşamasına geçilmedi
+});
+
+test('K51: site testi sürerken denetim kaybedilirse aşama durur; yoldaki sonuç yazılmaz', async (t) => {
+  const b = await mockBrowser(t, { local: siteLocal() });
+  online(b, P1, P2);
+  b.net.on('www.youtube.com', { body: 'ok', delay: 3000 });
+  await b.cmd('test', { filter: 'all' });
+  assert.ok(await b.until(() => b.requests.some((q) => q.url.startsWith(YT)), MIN));
+  const before = JSON.stringify(by(await b.state(), P1).sites);
+  b.otherExtension(() => 'DIRECT');
+  await b.advance(2 * MIN);
+  const st = await b.state();
+  assert.deepEqual([st.job, JSON.stringify(by(st, P1).sites), by(st, P2).sites], [null, before, undefined]);
+  assert.equal(count(logsOf(st), 'log.applyFail {"err":"@err.control"}'), 1);
+});
+
+test("K51: site testi haritası yazılamazsa iş durur; sıradaki proxy'ye öncekinin haritasıyla sonuç yazılmaz", async (t) => {
+  const b = await mockBrowser(t, { local: siteLocal() });
+  online(b, P1, P2);
+  b.net.on('www.youtube.com', { body: 'ok', delay: 3000 });
+  await b.cmd('test', { filter: 'all' });
+  assert.ok(await b.until(() => b.requests.some((q) => q.url.startsWith(YT)), MIN)); // ilk proxy'nin siteleri deneniyor
+  b.apiFail['proxy.settings.set'] = 'yazılamadı'; // sıradaki proxy'nin haritası kurulamayacak
+  await b.advance(2 * MIN);
+  delete b.apiFail['proxy.settings.set'];
+  const st = await b.state();
+  const tried = b.requests.filter((q) => q.url.startsWith(YT) || q.url.startsWith(SHOP)).map((q) => q.directive);
+  assert.deepEqual([st.job, new Set(tried).size, st.proxies.filter((p) => p.sitesTs).length], [null, 1, 1]);
+  assert.deepEqual([count(logsOf(st), 'log.applyFail {"err":"yazılamadı"}') > 0, count(logsOf(st), 'log.jobStopped')], [true, 1]);
+});
+
+test('K45: uzun süren senkron gönderimi boyunca çalışan boşta sayılıp sonlandırılmaz (gönderim yarıda kalmaz)', async (t) => {
+  const b = await mockBrowser(t, { idleKill: true, local: local({ proxies: [px({ host: '31.1.0.1', fav: true })] }) });
+  b.apiDelay['storage.sync.set'] = 45000;
+  const t0 = b.now;
+  const push = b.send({ cmd: 'syncNow' });
+  await b.advance(50000);
+  assert.deepEqual(b.kills.filter((k) => k.t > t0), []);
+  assert.ok((await push).ok && b.local.sync.chrome.lastPush > t0);
+});
+
+test('K52: depolama açılışta geçici olarak okunamazsa yeniden denenir; init tamamlanır', async (t) => {
+  const b = await mockBrowser(t, { boot: false, local: local({ proxies: three(), active: on(P1) }) });
+  b.apiFail['storage.local.get'] = 'IO error';
+  const reply = b.send({ cmd: 'state' });
+  await b.advance(600); // iki deneme başarısız
+  delete b.apiFail['storage.local.get'];
+  await b.advance(5000);
+  const r = await reply;
+  assert.deepEqual([r.ok, r.data.proxies.length, r.data.active.id], [true, 3, P1]);
+  assert.equal(b.route('https://example.com/').directive, 'PROXY 31.1.0.1:8080');
+  assert.ok(b.apiLog.filter((a) => a.api.startsWith('storage.local.get')).length >= 3);
 });

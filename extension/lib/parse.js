@@ -90,11 +90,10 @@ export function parseProxyList(text, sourceType = 'http') {
   return [...out.values()];
 }
 
-// Elle girilen proxy adresi: IPv4 ya da alan adı (harf, rakam ve iç tireden oluşan etiketler, toplam en çok 253 karakter).
-// Son etiketi yalnızca rakam olan adı ("2130706433", "127.1") tarayıcı IPv4 diye okur; bunlardan yalnızca düzgün
-// yazılmış noktalı dörtlü kabul edilir. Özel ağ adresleri burada serbesttir (kullanıcının kendi proxy'si).
+// Kullanıcının kendi proxy'sinin adresi (küçük harfli): IPv4 ya da alan adı. Özel ağ adresleri burada serbesttir.
+// Son etiketi sayı olan adı ("2130706433", "127.1", "0x7f000001") tarayıcı IPv4 diye okur: yalnızca düzgün dörtlü geçer.
 const NAME_RE = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
-const validHost = (h) => h.length <= 253 && NAME_RE.test(h) && (!/(?:^|\.)\d+$/.test(h) || !!octets(h));
+export const validProxyHost = (h) => typeof h === 'string' && h.length <= 253 && NAME_RE.test(h) && (!/(?:^|\.)(?:\d+|0x[0-9a-f]*)$/.test(h) || !!octets(h));
 
 // Kullanıcının elle yapıştırdığı satırlar: alan adları ve "ip:port:kullanıcı:şifre" biçimini de destekler.
 export function parseManualList(text, defaultType = 'http') {
@@ -129,7 +128,7 @@ export function parseManualList(text, defaultType = 'http') {
     // Port yalnızca rakamdır ("8080abc", 8080 diye okunmasın); URL biçiminde sondaki tek "/" porttan sayılmaz.
     port = String(port ?? '').replace(/\/$/, '');
     host = String(host || '').toLowerCase();
-    if (!/^\d{1,5}$/.test(port) || !validPort(port) || !validHost(host)) continue;
+    if (!/^\d{1,5}$/.test(port) || !validPort(port) || !validProxyHost(host)) continue;
     port = +port;
     const p = { type, host, port };
     if (user) Object.assign(p, { user, pass: pass || '' });

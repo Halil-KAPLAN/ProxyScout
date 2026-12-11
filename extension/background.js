@@ -4,7 +4,7 @@ import { IS_FIREFOX, HAS_BROWSER_SYNC, HAS_WEB_AUTH, authRedirectUrl, credsSyncA
 import { DEFAULT_SETTINGS, sanitizeSettings } from './lib/settings.js';
 import { DEFAULT_SOURCES, enabledTypes } from './lib/sources.js';
 import { siteHost, siteHostname, siteInfo } from './lib/sites.js';
-import { parseProxyList, parseManualList, proxyId } from './lib/parse.js';
+import { parseProxyList, parseManualList, proxyId, isPublicIPv4 } from './lib/parse.js';
 import { buildPac, findProxy, toProxyInfo, directiveFor, checkMarker, markDirect, httpsCheckHost, activeCheckHost, cleanSiteEntry } from './lib/pac.js';
 import { t, has, setLang, resolveLang } from './lib/i18n.js';
 import { loadGeo } from './lib/geoip.js';
@@ -42,8 +42,24 @@ let ready = init();
 
 // ---------------------------------------------------------------- başlangıç
 
+// Depolama geçici olarak yanıt vermeyebilir: ilk okuma birkaç kez denenir (istekler ve komutlar bu sürede bekler).
+async function readState(keys) {
+  for (let i = 0; ; i++) {
+    try {
+      return await chrome.storage.local.get(keys);
+    } catch (e) {
+      if (i === 4) throw e;
+      await sleep(250 << i);
+    }
+  }
+}
+
+// Kullanıcının eklemediği (mine) ve favorilemediği kayıt ancak internetten erişilen bir IPv4 adresiyse saklanır:
+// listelerden gelen özel ağ adresleri yoklanmaz. Kullanıcının kendi kayıtlarına dokunulmaz.
+const keepProxy = (p) => !!(p.mine || p.fav) || isPublicIPv4(p.host);
+
 async function init() {
-  const d = await chrome.storage.local.get(['proxies', 'settings', 'sources', 'active', 'token', 'realIp', 'sync']);
+  const d = await readState(['proxies', 'settings', 'sources', 'active', 'markKey', 'token', 'realIp', 'sync']);
   // Yalnızca bu ilk okuma vazgeçilmezdir. Sonraki adımlardan biri hata verse de init tamamlanmalı: ready reddedilirse
   // hiçbir komut (proxy'yi kapatmak dahil) çalışmaz, Firefox'ta istekler tarayıcının kendi rotasına düşer.
   const step = async (fn) => {
@@ -53,8 +69,11 @@ async function init() {
       log('err', 'log.jobError', { label: 'init', err: errParam(e) });
     }
   };
-  S.token = d.token || randomHex(16);
-  if (!d.token) await step(() => chrome.storage.local.set({ token: S.token }));
+  // İşaret anahtarı "markKey" adıyla saklanır. 1.2.7'nin "token" kaydı kullanılmaz ve silinir: o sürüm anahtarı
+  // isteklerin adresine yazıyordu, onu görmüş bir sunucu ya da proxy yeni işaretleri de üretebilirdi.
+  S.token = typeof d.markKey === 'string' && /^[0-9a-f]{32}$/.test(d.markKey) ? d.markKey : randomHex(16);
+  if (S.token !== d.markKey) await step(() => chrome.storage.local.set({ markKey: S.token }));
+  if ('token' in d) await step(() => chrome.storage.local.remove('token'));
   const stored = d.settings && typeof d.settings === 'object' && !Array.isArray(d.settings) ? d.settings : {};
   const sy = d.sync || {};
   // 1.2.7'den yükseltme: şifre senkronu ayarı yoktu, şifreler her zaman senkronlanıyordu. Bu kurulum daha önce
@@ -72,15 +91,24 @@ async function init() {
   S.realIp = d.realIp || null;
   // Bozuk kayıtlar (kimliği, türü ya da adresi metin olmayan) atılır, metin olmayan konum alanları silinir: eski sürüm
   // uzak yanıtı olduğu gibi yazabiliyordu ve böyle bir kayıt rozeti, liste çizimini ve testleri hataya düşürüyordu.
+  // Eski sürümün listelerden aldığı özel ağ adresli kayıtlar da atılır (bkz. keepProxy); bağlı olunan kayıt kalır:
+  // silinseydi bağlantı sessizce kapanır, trafik doğrudan çıkardı.
   let fixed = 0;
+  let purged = 0;
   for (const p of Array.isArray(d.proxies) ? d.proxies : []) {
     if (!p || typeof p !== 'object' || typeof p.id !== 'string' || typeof p.type !== 'string' || typeof p.host !== 'string') {
       fixed++;
       continue;
     }
+    if (!keepProxy(p) && !(S.active.enabled && S.active.id === p.id)) {
+      purged++;
+      continue;
+    }
     for (const k of ['country', 'countryName', 'city', 'isp']) if (k in p && typeof p[k] !== 'string') delete p[k], fixed++;
     S.proxies.set(p.id, p);
   }
+  if (purged) log('warn', 'log.purged', { n: purged });
+  fixed += purged;
   // Ülkesi bilinmeyen proxy'lere çevrimdışı veritabanından ülke ata (eski kayıtlar için).
   await step(async () => {
     for (const p of S.proxies.values()) if (!p.country && (await geoFill(p))) fixed++;
@@ -155,6 +183,20 @@ async function geoFill(p) {
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// MV3 servis çalışanı 30 sn olay ya da API çağrısı görmezse sonlandırılır (süren ağ isteği sayılmaz): uzun işler
+// boyunca 20 saniyede bir API çağrılır. Dönen işlev bırakır.
+let awakeCount = 0;
+let awakeTimer = null;
+function keepAwake() {
+  if (!awakeCount++) awakeTimer = setInterval(() => chrome.runtime.getPlatformInfo(), 20000);
+  let held = true;
+  return () => {
+    if (!held) return;
+    held = false;
+    if (!--awakeCount) clearInterval(awakeTimer);
+  };
+}
 const rnd = () => Math.random().toString(36).slice(2, 10);
 const fmt = (p) => `${p.host}:${p.port}`;
 
@@ -442,7 +484,8 @@ function lostControl(c) {
 }
 
 // Bağlıyken ayarın denetimi başka bir eklentiye ya da kurum ilkesine geçerse trafik artık bu proxy'den geçmez:
-// bağlantı başarısız gösterilir; denetim geri gelince işaret kalkar. (Firefox bu ayarı kullanmaz.)
+// bağlantı başarısız gösterilir. Denetim geri gelince işaret kendiliğinden kalkmaz: rota yeniden kurulup doğrulanır
+// (watchActive). (Firefox bu ayarı kullanmaz.)
 const inControl = () => IS_FIREFOX || !lostControl(S.control);
 if (!IS_FIREFOX)
   chrome.proxy.settings.onChange?.addListener(async (d) => {
@@ -450,11 +493,11 @@ if (!IS_FIREFOX)
     if (d?.levelOfControl && d.levelOfControl !== S.control) (S.control = d.levelOfControl), scheduleFlush();
     // Bağlanma sürerken sonucu connect() kendisi değerlendirir.
     if (S.connecting || !(S.active.enabled && S.proxies.has(S.active.id))) return;
-    const lost = !inControl();
-    if (lost === (S.active.failed === 'control')) return;
-    S.active = { ...S.active, failed: lost ? 'control' : null };
+    if (inControl()) return void (S.active.failed === 'control' && watchActive());
+    if (S.active.failed === 'control') return;
+    S.active = { ...S.active, failed: 'control' };
     saveActive();
-    if (lost) log('err', 'log.controlLost');
+    log('err', 'log.controlLost');
     flush();
   });
 
@@ -542,7 +585,7 @@ const jobPac = () => !!(S.job && !S.job.noPac);
 function startJob(label, fn) {
   if (S.job) throw new Error('e.jobRunning');
   S.job = { label, phase: 'start', total: 0, done: 0, alive: 0, dead: 0, cancelled: false, started: Date.now(), ctrls: new Set(), noPac: true };
-  const ka = setInterval(() => chrome.runtime.getPlatformInfo(), 20000); // servis çalışanını uyanık tut
+  const awake = keepAwake();
   scheduleFlush();
   (async () => {
     try {
@@ -552,7 +595,7 @@ function startJob(label, fn) {
     } finally {
       const j = S.job;
       S.job = null;
-      clearInterval(ka);
+      awake();
       for (const p of S.proxies.values()) if (p.checking) { p.checking = false; touch(p); }
       await applyProxy({}, []); // site testi haritası ve doğrudan istenen alan adları da sıfırlanır
       await saveNow();
@@ -689,6 +732,7 @@ async function downloadSources(job, ids) {
 
 async function getRealIp(job) {
   for (const u of ['http://httpbin.org/ip', 'http://ip-api.com/json/?fields=query']) {
+    if (job?.cancelled) break;
     try {
       const { text } = await fetchText(markDirect(S.token, u), 8000, {}, job);
       const m = text.match(IPV4);
@@ -761,8 +805,7 @@ async function checkTwice(p, job) {
   return checkHttp(p, job);
 }
 
-// Test sunucusuna proxy'siz ulaşılabiliyor mu? Ulaşılamıyorsa sorun proxy'lerde değil ağda ya da sunucudadır;
-// o sırada yapılan test her proxy'yi haksız yere ölü işaretlerdi.
+// Test sunucusuna proxy'siz ulaşılabiliyor mu?
 async function judgeReachable(job) {
   const judge = S.settings.judgeUrl;
   try {
@@ -771,6 +814,93 @@ async function judgeReachable(job) {
   } catch {
     return false;
   }
+}
+
+// Ağ ve test sunucusu çalışıyor mu? Önce doğrudan yoklanır; olumsuzsa ya da 1,5 sn içinde yanıt gelmezse tanık
+// proxy'lere (en çok üç) de sorulur: doğrudan yol kapalı olsa da proxy'ler çalışıyorsa "ulaşılamıyor" sayılmaz.
+function judgeAnswers(witnesses, job) {
+  return new Promise((done) => {
+    let left = 1;
+    let asked = false;
+    const end = (ok) => (ok ? done(true) : --left || done(false));
+    const askWitnesses = () => {
+      if (asked) return;
+      asked = true;
+      for (const w of witnesses.slice(0, 3)) left++, checkHttp(w, job).then((r) => end(r.ok));
+    };
+    const timer = setTimeout(askWitnesses, 1500);
+    judgeReachable(job).then((ok) => {
+      clearTimeout(timer);
+      if (!ok) askWitnesses();
+      end(ok);
+    });
+  });
+}
+
+// Başarısız bir sonuç ancak ağın ve test sunucusunun o sırada çalıştığı biliniyorsa yazılır; yoksa kesinti her
+// proxy'yi haksız yere ölü işaretlerdi. skip: tanık olamayacak (o an denenen) proxy'lerin kimlikleri.
+function reachability(job, skip) {
+  const seen = [];
+  let okAt = -Infinity;
+  let badAt = -Infinity;
+  let askAt = -Infinity;
+  let asking = null;
+  let hit = null;
+  // Tanıklar: bu işte yanıt verenler, yoksa listede bilinen en iyiler. Saniyede en çok bir kez sorulur. Olumsuz
+  // karardan önce 2 sn beklenir: o arada yanıt veren bir proxy de kanıttır (bkz. saw). Durdur beklemeyi keser.
+  const ask = async () => {
+    await sleep(Math.max(0, askAt + 1000 - Date.now()));
+    askAt = Date.now();
+    const stop = new AbortController();
+    job.ctrls.add(stop);
+    try {
+      return await new Promise((done) => {
+        hit = done;
+        stop.signal.addEventListener('abort', () => done(false));
+        const grace = sleep(2000);
+        judgeAnswers([...seen, ...pickBest(skip)], job).then((ok) => (ok ? done(true) : grace.then(() => done(false))));
+      });
+    } finally {
+      job.ctrls.delete(stop);
+    }
+  };
+  return {
+    saw(p) {
+      okAt = Date.now();
+      if (p && seen.unshift(p) > 3) seen.pop();
+      hit?.(true);
+    },
+    // since: kanıt bu andan sonra gelmiş olmalıdır. Olumsuz karar, yeni bir yanıt gelmedikçe 10 sn hatırlanır.
+    async up(since) {
+      if (okAt > since) return true;
+      if (badAt > okAt && Date.now() - badAt < 10000) return false;
+      asking ||= ask().then((ok) => {
+        asking = hit = null;
+        if (ok) okAt = Date.now();
+        else (badAt = Date.now()), (okAt = -Infinity);
+        return ok;
+      });
+      return asking;
+    },
+  };
+}
+
+// Kanıtsız kalan art arda bu kadar sonuçtan sonra test durur (kesinti sürerken liste boşuna taranmasın).
+const UNSURE_MAX = 400;
+
+// İşi kendiliğinden durdurur (süren isteklerini de keser); nedeni bir kez yazılır.
+function abortJob(job, key, params) {
+  if (job.cancelled) return;
+  job.cancelled = true;
+  for (const c of job.ctrls) c.abort();
+  if (key) log('err', key, params);
+}
+
+// Ayarın denetimi iş sürerken kaybedildiyse istekler denenen proxy'lerden geçmez: sonuç yazılmaz, iş durur.
+function lostMidJob(job) {
+  if (inControl()) return false;
+  abortJob(job, 'log.applyFail', { err: '@err.control' });
+  return true;
 }
 
 async function testProxies(job, ids) {
@@ -784,8 +914,13 @@ async function testProxies(job, ids) {
   // proxy'lerden geçmez: her sonuç yanlış olurdu.
   if (!ap.ok) return void (ap.error || log('err', 'log.applyFail', { err: '@err.control' }));
   S.realIp = (await getRealIp(job)) || S.realIp;
-  // Test sunucusuna doğrudan da ulaşılamıyorsa hiçbir proxy denenmez ve hiçbiri ölü işaretlenmez.
-  if (!(await judgeReachable(job))) return void (job.cancelled || log('err', 'log.judgeDown', { judge: siteHost(S.settings.judgeUrl) || S.settings.judgeUrl }));
+  if (job.cancelled) return;
+  const judge = siteHost(S.settings.judgeUrl) || S.settings.judgeUrl;
+  const net = reachability(job, new Set(ids));
+  // Doğrudan ulaşılamıyorsa test yine yapılır (yalnızca doğrudan yol kapalı olabilir); kanıt proxy'lerden beklenir.
+  const direct = await judgeReachable(job);
+  if (job.cancelled) return;
+  if (!direct) log('warn', 'log.judgeIndirect', { judge });
   if (!S.realIp) log('warn', 'log.noRealIp');
   else log('info', 'log.realIp', { ip: S.realIp, n: list.length });
 
@@ -793,46 +928,51 @@ async function testProxies(job, ids) {
   job.total = list.length;
   job.done = job.alive = job.dead = 0;
   for (const p of list) { p.checking = true; touch(p); }
-  // Sunucu test sürerken de düşebilir: her başarısız sonuçtan önce doğrudan yoklanır (yanıt kısa süre hatırlanır).
-  let judgeAt = 0;
-  let judgeUp = Promise.resolve(true);
-  const judgeStillUp = (maxAge) => {
-    if (Date.now() - judgeAt >= maxAge) (judgeAt = Date.now()), (judgeUp = judgeReachable(job));
-    return judgeUp;
-  };
+  // Sonraki aşamalar yalnızca bu turda yanıt verenlerle sürer (sonucu yazılmayanların eski durumu ölçü değildir).
+  const alive = [];
+  let unsure = 0;
+  let run = 0;
   await runPool(list, S.settings.concurrency, async (p) => {
+    // Kanıt, deneme başladıktan sonra gelmiş olmalıdır; çalışan bir proxy'yi ölü işaretlemek pahalı olduğundan
+    // onun için sonuçtan sonra gelen kanıt aranır.
+    const wasAlive = p.status === 'alive';
+    const t0 = Date.now();
     const r = await checkTwice(p, job);
-    if (job.cancelled) return;
-    if (!r.ok && !(await judgeStillUp(p.status === 'alive' ? 2000 : 10000))) {
-      // Sunucuya ulaşılamıyor: kalan hiçbir sonuç yazılmaz, test durur (istekler de iptal edilir).
-      if (!job.cancelled) {
-        job.cancelled = true;
-        for (const c of job.ctrls) c.abort();
-        log('err', 'log.judgeLost', { judge: siteHost(S.settings.judgeUrl) || S.settings.judgeUrl });
-      }
+    if (job.cancelled || lostMidJob(job)) return;
+    if (r.ok) net.saw(p);
+    else if (!(await net.up(wasAlive ? Date.now() : t0))) {
+      if (job.cancelled) return;
+      // Kanıt yok: sonuç yazılmaz, proxy olduğu gibi kalır.
+      p.checking = false;
+      touch(p);
+      job.done++;
+      unsure++;
+      if (++run >= UNSURE_MAX) abortJob(job, 'log.judgeLost', { judge });
       return;
     }
     if (job.cancelled) return;
+    run = 0;
     p.checking = false;
     applyResult(p, r);
     job.done++;
     if (r.ok) {
       job.alive++;
+      alive.push(p);
       log('ok', 'log.alive', { addr: fmt(p), type: p.type.toUpperCase(), anon: '@anon.' + r.anon, ms: r.latency });
     } else {
       job.dead++;
     }
     scheduleSave();
   }, job);
+  if (unsure && !job.cancelled) log('warn', 'log.judgeUnsure', { judge, n: unsure });
 
-  const alive = list.filter((p) => p.status === 'alive');
   if (S.settings.sslTest && !job.cancelled) {
-    if (alive.length) await sslPhase(job, alive);
+    if (alive.length) await sslPhase(job, alive, net);
   } else if (!S.settings.sslTest) {
     // Gerçek test kapalıysa SOCKS proxy'leri (her protokolü taşıdıkları için) HTTPS destekli say.
     for (const p of alive) if (p.type !== 'http' && p.ssl == null) (p.ssl = true), touch(p);
   }
-  if (S.settings.siteTest && !job.cancelled) await sitesPhase(job, alive);
+  if (S.settings.siteTest && !job.cancelled) await sitesPhase(job, alive, net);
   if (S.settings.geo && !job.cancelled) await geoPhase(job, alive);
   // Sonuçta "çalışan" yalnızca gerçekten kullanılabilenlerdir; HTTPS testini geçemeyenler (yalnız HTTP) sayılmaz.
   job.alive = alive.filter((p) => p.ssl !== false).length;
@@ -897,7 +1037,7 @@ async function loadCheck(p, job) {
 
 const IPV4_HOST = /^\d{1,3}(\.\d{1,3}){3}$/;
 
-async function sslPhase(job, list) {
+async function sslPhase(job, list, net) {
   job.phase = 'ssl';
   job.total = list.length;
   job.done = 0;
@@ -906,7 +1046,16 @@ async function sslPhase(job, list) {
     if (!IPV4_HOST.test(p.host)) return void job.done++; // alan adlı proxy: HTTPS durumu bilinmiyor
     p.checking = true;
     touch(p);
+    const t0 = Date.now();
     const r = await httpsCheck(p, job);
+    if (job.cancelled || lostMidJob(job)) return;
+    // Ağ hatası kanıtsızsa (kesinti olabilir) HTTPS durumu olduğu gibi kalır.
+    if (r.ok) net.saw();
+    else if (/^(connect|timeout|slow)$/.test(r.error) && !(await net.up(p.ssl === true ? Date.now() : t0))) {
+      p.checking = false;
+      job.done++;
+      return void touch(p);
+    }
     if (job.cancelled) return;
     p.ssl = r.ok;
     p.sslError = r.ok ? null : r.error;
@@ -968,7 +1117,7 @@ async function probeSites(urls, job) {
   return out;
 }
 
-async function sitesPhase(job, list) {
+async function sitesPhase(job, list, net) {
   let urls = siteUrls();
   if (!urls.length) return;
   const rank = { elite: 0, anonymous: 1, transparent: 2 };
@@ -995,33 +1144,40 @@ async function sitesPhase(job, list) {
   job.total = cands.length;
   job.done = 0;
   log('info', 'log.sitesStart', { n: cands.length, s: urls.length });
+  // Harita yürürlükte değilse (yazılamadı ya da ayarın denetimi kaybedildi) istekler denenen proxy'den geçmez: iş durur.
+  const route = async (p, us) => {
+    const ap = await applyProxy(Object.fromEntries(us.map((u) => [siteHostname(u), directiveFor(p)])));
+    if (!ap.ok) abortJob(job, ap.error ? null : 'log.applyFail', { err: '@err.control' });
+    return ap.ok;
+  };
   try {
+    const tested = [];
     for (const p of cands) {
-      if (job.cancelled) break;
-      const dir = directiveFor(p);
-      await applyProxy(Object.fromEntries(urls.map((u) => [siteHostname(u), dir])));
+      if (job.cancelled || !(await route(p, urls))) break;
       p.checking = true;
       touch(p);
       const sites = await probeSites(urls, job);
       p.checking = false;
-      if (job.cancelled) break;
-      Object.assign(p, { sites: { ...kept(p), ...sites }, sitesTs: Date.now() });
+      if (job.cancelled || lostMidJob(job)) break;
       job.done++;
       touch(p);
+      // Hiçbir site açılmadıysa ve ağın çalıştığı bilinmiyorsa (kesinti olabilir) eski sonuçlar yerinde kalır.
+      if (Object.values(sites).every((x) => !x.ok) && !(await net.up(Date.now()))) continue;
+      Object.assign(p, { sites: { ...kept(p), ...sites }, sitesTs: Date.now() });
+      tested.push(p);
       scheduleSave();
     }
     // İkinci tur: yalnızca açılmayan siteler, aradan zaman geçtikten sonra.
-    const again = cands.filter((p) => p.sites && urls.some((u) => p.sites[u] && !p.sites[u].ok));
+    const again = job.cancelled ? [] : tested.filter((p) => urls.some((u) => p.sites[u] && !p.sites[u].ok));
     job.total += again.length;
     for (const p of again) {
-      if (job.cancelled) break;
       const fail = urls.filter((u) => p.sites[u] && !p.sites[u].ok);
-      await applyProxy(Object.fromEntries(fail.map((u) => [siteHostname(u), directiveFor(p)])));
+      if (job.cancelled || !(await route(p, fail))) break;
       p.checking = true;
       touch(p);
       const rs = await Promise.all(fail.map((u) => siteProbe(u, SITE_RETRY_TIMEOUT, job)));
       p.checking = false;
-      if (job.cancelled) break;
+      if (job.cancelled || lostMidJob(job)) break;
       p.sites = { ...p.sites, ...Object.fromEntries(fail.flatMap((u, i) => (rs[i].ok ? [[u, rs[i]]] : []))) };
       job.done++;
       touch(p);
@@ -1152,6 +1308,7 @@ async function connect(id, { verify = true } = {}) {
   const p = S.proxies.get(id);
   if (!p) throw new Error('e.notFound');
   const seq = ++connectSeq;
+  const awake = keepAwake();
   S.connecting = id;
   flush();
   try {
@@ -1203,6 +1360,7 @@ async function connect(id, { verify = true } = {}) {
     }
     return r;
   } finally {
+    awake();
     if (seq === connectSeq) S.connecting = null;
     flush();
   }
@@ -1236,12 +1394,14 @@ async function watchActive() {
   const p = S.proxies.get(S.active.id);
   if (!p) return;
   watching = true;
+  const awake = keepAwake();
   // Kontrol sürerken kullanıcı proxy'yi kapatmış ya da başka bir proxy seçmiş olabilir. Her beklemeden sonra durum
   // aynı değilse hiçbir şey yazılmaz: kapatılan proxy yeniden açılmasın, yeni seçim ezilmesin, PAC'siz giden
-  // denemeler sağlam adayları "doğrudan" diye ölü işaretlemesin.
-  const seq = connectSeq;
+  // denemeler sağlam adayları "doğrudan" diye ölü işaretlemesin. cur: etkin olması beklenen proxy (aday denenirken değişir).
+  let seq = connectSeq;
+  let cur = p;
   const t0 = Date.now();
-  const same = () => seq === connectSeq && S.active.enabled && S.active.id === p.id;
+  const same = () => seq === connectSeq && S.active.enabled && S.active.id === cur.id;
   const setFailed = (failed) => {
     if ((S.active.failed || null) === failed) return;
     S.active = { ...S.active, failed };
@@ -1261,8 +1421,9 @@ async function watchActive() {
     if (!same()) return;
     // Kontrol sırasında PAC hata verdiyse sonuç proxy'ye ait değildir.
     if (!r.ok && pacErrAt >= t0) return void setFailed('pac');
-    // Test sunucusuna doğrudan da ulaşılamıyorsa sorun ağdadır: hiçbir şey işaretlenmez, geçiş yapılmaz.
-    if (!r.ok && !(await judgeReachable())) {
+    // Test sunucusuna ne doğrudan ne başka bir proxy üzerinden ulaşılıyorsa sorun ağdadır: hiçbir şey işaretlenmez,
+    // geçiş yapılmaz.
+    if (!r.ok && !(await judgeAnswers(pickBest(new Set([p.id]))))) {
       if (same() && !netDown) (netDown = true), log('warn', 'log.watchNetDown');
       return;
     }
@@ -1280,17 +1441,30 @@ async function watchActive() {
       const rc = await checkTwice(c);
       if (!same()) return;
       applyResult(c, rc);
-      if (rc.ok) {
-        log('info', 'log.autoSwitch', { from: fmt(p), to: fmt(c) });
-        await connect(c.id, { verify: false });
-        return;
-      }
+      if (!rc.ok) continue;
+      // Aday gerçek doğrulamayla bağlanır: düz HTTP yanıtı HTTPS'in de çalıştığını göstermez.
+      const v = await connect(c.id);
+      if (v.superseded) return;
+      if (v.ok) return void log('info', 'log.autoSwitch', { from: fmt(p), to: fmt(c) });
+      if (v.error === 'control' || v.error === 'apply') return; // sorun proxy'de değil
+      seq = connectSeq;
+      cur = c;
+      Object.assign(c, { ssl: false, sslError: v.error });
+      touch(c);
+    }
+    // Adayların hiçbiri doğrulanamadı: son denenen değil, kullanıcının proxy'si (hatasıyla) etkin kalır.
+    if (cur !== p && same() && S.proxies.has(p.id)) {
+      S.active = { ...S.active, id: p.id, since: Date.now(), failed: r.error };
+      await saveActive();
+      await applyProxy();
     }
     log('err', 'log.autoSwitchNone');
   } finally {
     watching = false;
+    awake();
     watchEnded = Date.now();
     scheduleSave();
+    scheduleFlush();
   }
 }
 
@@ -1440,18 +1614,20 @@ function healStamps() {
 // Uzak özeti yerel duruma birleştir.
 async function applyRemote(snap, from) {
   const local = { proxies: S.proxies, settings: S.settings, settingsTs: S.settingsTs, sources: S.sources, sourcesTs: S.sourcesTs, keyTs: S.keyTs, srcTs: S.srcTs, srcDel: S.srcDel };
-  const r = mergeSnapshot(local, snap);
-  // Damgalar, değerler değişmese de ilerleyebilir: her durumda geri alınır ve saklanır.
+  const r = mergeSnapshot(local, snap, { maxProxies: MAX_PROXIES });
+  // Damgalar, değerler değişmese de ilerleyebilir: her durumda geri alınır ve saklanır. Sonuç, ilk beklemeden önce
+  // durumun tamamına yazılır: araya giren bir kullanıcı kaydı (saveSettings) eski hâlin üzerine yazılmasın.
   Object.assign(S, { settingsTs: local.settingsTs, sourcesTs: local.sourcesTs, keyTs: local.keyTs, srcTs: local.srcTs, srcDel: local.srcDel });
+  if (r.settings) S.settings = local.settings;
+  if (r.sources) S.sources = local.sources;
   for (const id of r.healed) touch(S.proxies.get(id));
   if (r.healed.length) scheduleSave();
   for (const id of [...r.added, ...r.updated]) {
     const p = S.proxies.get(id);
-    if (!p.country) await geoFill(p);
-    touch(p);
+    if (p && !p.country) await geoFill(p);
+    if (p) touch(p);
   }
   if (r.settings) {
-    S.settings = local.settings;
     setLang(resolveLang(S.settings.lang));
     await chrome.storage.local.set({ settings: S.settings });
     await setupAlarms();
@@ -1459,10 +1635,7 @@ async function applyRemote(snap, from) {
   } else if (IS_FIREFOX && (r.added.length || r.updated.length)) {
     await applyProxy(); // gelen SOCKS5 kimlik bilgileri isteklere eklenebilsin (bkz. proxy.onRequest)
   }
-  if (r.sources) {
-    S.sources = local.sources;
-    await chrome.storage.local.set({ sources: S.sources });
-  }
+  if (r.sources) await chrome.storage.local.set({ sources: S.sources });
   // Uzaktan silinen ya da (şifre senkronu kapalı olduğu için) hiç gelmeyen bir kaynağın proxy'leri sahipsiz kalmasın.
   if (r.sources || r.added.length || r.updated.length) adoptOrphans();
   await saveSyncState();
@@ -1521,13 +1694,17 @@ chrome.storage.onChanged.addListener(async (changes, area) => {
   await ready;
   const meta = changes[SYNC_PREFIX + 'meta'].newValue;
   if (!meta || meta.device === S.deviceId || !S.settings.syncChrome) return;
-  try {
-    await chromePull();
+  // Süren senkron işiyle iç içe girmesin diye aynı sıraya alınır (iki birleştirme birbirinin sonucunu ezebilirdi).
+  chainSync(async () => {
+    if (!syncTargets().chrome) return;
+    try {
+      await chromePull();
+    } catch (e) {
+      S.sync.chrome.error = e.message;
+    }
     await saveSyncState();
     flush();
-  } catch (e) {
-    S.sync.chrome.error = e.message;
-  }
+  });
 });
 
 // --- Google Drive senkronu
@@ -1616,6 +1793,7 @@ async function doSync(kind) {
     ['drive', kind === 'push' ? drivePush : drivePull, 'Google Drive'],
   ];
   let retry = false;
+  const awake = keepAwake();
   try {
     for (const [key, fn, label] of steps) {
       if (!syncTargets()[key]) continue; // sırada beklerken kapatılmış da olabilir
@@ -1630,6 +1808,7 @@ async function doSync(kind) {
       }
     }
   } finally {
+    awake();
     await saveSyncState();
     flush();
   }
@@ -1776,6 +1955,7 @@ const handlers = {
     const list = parseManualList(text, type);
     const ids = [];
     let creds = false;
+    let full = false;
     for (const p of list) {
       const id = proxyId(p.type, p.host, p.port);
       const old = S.proxies.get(id);
@@ -1785,6 +1965,9 @@ const handlers = {
         old.mine = true;
         old.flagTs = Date.now();
         touch(old);
+      } else if (S.proxies.size >= MAX_PROXIES) {
+        if (!full) (full = true), log('warn', 'log.listFull', { max: MAX_PROXIES });
+        continue;
       } else {
         const np = { id, ...p, status: 'new', source: 'manual', mine: true, flagTs: Date.now(), added: Date.now(), ok: 0, fail: 0, streak: 0 };
         if (p.user) (np.credTs = Date.now()), (creds = true);
@@ -1798,7 +1981,7 @@ const handlers = {
     if (IS_FIREFOX && creds) await applyProxy();
     scheduleSave();
     scheduleSyncPush();
-    log('info', 'log.imported', { n: list.length });
+    log('info', 'log.imported', { n: ids.length });
     if (test && ids.length && !S.job) startJob('job.import', (job) => testProxies(job, ids));
     return ids.length;
   },
@@ -1814,13 +1997,18 @@ const handlers = {
     if (st.changed) S.settingsTs = now;
     setLang(resolveLang(S.settings.lang));
     await chrome.storage.local.set({ settings: S.settings });
-    // Tarayıcı senkronu kapatıldı: hesaptaki kopya da silinir (süren bir gönderim varsa o bittikten sonra).
-    if (prev.syncChrome && !S.settings.syncChrome) await chainSync(clearBrowserSync);
     await saveSyncState();
-    scheduleSyncPush();
     await setupAlarms();
+    // Yönlendirmeyi değiştiren ayar (atlama listesi, yalnızca bu siteler) senkron sırasını beklemeden uygulanır.
     await applyProxy();
     broadcastFull();
+    scheduleSyncPush();
+    // Tarayıcı senkronu kapatıldı: hesaptaki kopya da silinir (süren bir gönderim varsa o bittikten sonra).
+    if (prev.syncChrome && !S.settings.syncChrome) {
+      await chainSync(clearBrowserSync);
+      await saveSyncState();
+      flush();
+    }
   },
 
   saveSources: async ({ sources }) => {

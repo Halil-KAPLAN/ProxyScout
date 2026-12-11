@@ -5,9 +5,9 @@
 //
 //   import { mockBrowser, px } from './helpers/chrome-mock.mjs';
 //   test('…', async (t) => {
-//     const b = await mockBrowser(t, { local: { proxies: [px({ host: '10.0.0.1' })] } }); // çalışan başlar, init biter
-//     b.net.proxies['10.0.0.1:8080'] = {};                       // sahte ağda yanıt veren bir proxy
-//     const r = await b.cmd('connect', { id: 'http://10.0.0.1:8080' });
+//     const b = await mockBrowser(t, { local: { proxies: [px({ host: '31.0.0.1' })] } }); // çalışan başlar, init biter
+//     b.net.proxies['31.0.0.1:8080'] = {};                       // sahte ağda yanıt veren bir proxy
+//     const r = await b.cmd('connect', { id: 'http://31.0.0.1:8080' });
 //     await b.advance(60000);                                    // sanal süre
 //   });                                                          // test bitince b.close() kendiliğinden çağrılır
 //

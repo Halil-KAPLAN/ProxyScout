@@ -445,6 +445,55 @@ test('K10: açılmış özet 8 MB\'ı geçemez', async () => {
   await assert.rejects(unpackFromChromeSync({ pxs_meta: { parts: 1 }, pxs_0: bomb }), /e\.syncTooLarge/);
 });
 
+// ---------------------------------------------------------------- K44 / K49 / K53
+
+const row = (host, flags = 0, port = 8080) => ['h', host, port, 'a', 'e', 1, 100, 50, 'TR', '', 0, 1, 0, flags, 0, 's'];
+
+test('K44: senkronla gelen kaydın adresi doğrulanır; kullanıcının olmayan kayıt yalnızca internetten erişilen bir IPv4 adresi olabilir', () => {
+  const local = freshLocal();
+  const r = mergeSnapshot(local, {
+    v: 1, ts: NOW,
+    proxies: [
+      row('8.8.4.4'),
+      // İşaretsiz (listeden gelmiş gibi) özel ağ adresleri ve alan adları alınmaz.
+      row('10.0.0.5'), row('192.168.1.9'), row('127.0.0.1'), row('169.254.1.1'), row('0.0.0.0'), row('intranet.example'),
+      // Kullanıcının eklediği (2) ya da favorilediği (1) kayıt alan adı ve özel ağ adresi taşıyabilir.
+      row('10.0.0.6', 2), row('192.168.1.10', 1), row('Proxy.Corp.Example', 2), row('proxy.example.com', 3),
+      // Tarayıcının ayrıştıramadığı adres kullanıcının kaydı olsa da alınmaz.
+      row('08.8.8.8', 2), row('0x7f000001', 2), row('1.2.3', 1), row('proxy.example.5', 2), row('a..b', 2), row('-a.example', 2), row('a b', 2), row('exa_mple.com', 2), row('[::1]', 2), row('', 2), row('x'.repeat(254), 2),
+    ],
+  });
+  assert.deepEqual(r.added, ['http://8.8.4.4:8080', 'http://10.0.0.6:8080', 'http://192.168.1.10:8080', 'http://Proxy.Corp.Example:8080', 'http://proxy.example.com:8080']);
+  assert.deepEqual([...local.proxies.values()].map((p) => [p.mine, p.fav]), [[false, false], [true, false], [false, true], [true, false], [true, true]]);
+  // Gönderen taraf da aynı satırları üretir: kendi kaydı özel ağ adresiyle gider, alıcıda kabul edilir.
+  const sent = buildSnapshot(state([px({ host: '10.0.0.6', mine: true }), px({ host: 'proxy.example.com', fav: true })]), 100);
+  const other = freshLocal();
+  assert.deepEqual(mergeSnapshot(other, wire(sent)).added, ['http://10.0.0.6:80', 'http://proxy.example.com:80']);
+});
+
+test('K49: birleştirme listeyi sınırın üstüne çıkarmaz; sınırdayken var olan kayıtlar yine güncellenir', () => {
+  const local = freshLocal({ proxies: new Map([px({ host: '1.1.1.1', lastCheck: NOW - 600e3, latency: 500 }), px({ host: '1.1.1.2' })].map((p) => [p.id, p])) });
+  const rows = [['h', '1.1.1.1', 80, 'a', 'e', 1, 300, 111, 'DE', '', Math.round(NOW / 60000), 1, 0, 0, 0, 's'], row('2.2.2.1'), row('2.2.2.2'), row('2.2.2.3')];
+  const r = mergeSnapshot(local, { v: 1, ts: NOW, proxies: rows }, { maxProxies: 3 });
+  assert.deepEqual([r.added, r.updated, local.proxies.size], [['http://2.2.2.1:8080'], ['http://1.1.1.1:80'], 3]);
+  assert.equal(local.proxies.get('http://1.1.1.1:80').latency, 111);
+  // Sınır verilmezse hepsi alınır (kitaplığın kendi üst sınırı satır sayısıdır).
+  assert.equal(mergeSnapshot(freshLocal(), { v: 1, ts: NOW, proxies: rows }).added.length, 4);
+});
+
+test('K53: kaldırılan "Benim proxy\'lerim" işareti özete açıkça yazılır (eksik alan eski sürümde "değişmedi" sayılır)', () => {
+  assert.equal(cleanSource(custom('custom-a')).mine, false);
+  assert.equal(cleanSource(custom('custom-a', { mine: 0 })).mine, false);
+  assert.equal(cleanSource(custom('custom-a', { mine: true })).mine, true);
+  assert.equal('mine' in cleanSource({ id: 'monosans', enabled: true, mine: true }), false); // varsayılan kaynak işaret taşımaz
+  const snap = wire(buildSnapshot({ proxies: [], settings: {}, settingsTs: 0, sources: [custom('custom-a'), custom('custom-b', { mine: true })], sourcesTs: 5, device: 'A' }, 10));
+  assert.deepEqual(snap.sources.map((s) => [s.id, s.mine]), [['custom-a', false], ['custom-b', true]]);
+  // Alan cihaz: işareti kaldırılmış kaynak, daha yeni damgayla yereldeki işaretli hâlinin yerini alır.
+  const local = freshLocal({ sources: [...defaults(), custom('custom-a', { mine: true })], srcTs: { 'custom-a': 5 } });
+  const r = mergeSnapshot(local, { v: 1, ts: NOW, sourcesTs: 9, srcTs: { 'custom-a': 9 }, sources: [custom('custom-a')] });
+  assert.deepEqual([r.sources, local.sources.find((s) => s.id === 'custom-a').mine], [true, false]);
+});
+
 // ---------------------------------------------------------------- K21: ayar ve kaynak başına damga
 
 test('K21: ilk alımdan önce yalnızca dili değiştiren yeni cihaz diğer cihazın ayarlarını ve kaynaklarını silmez', () => {
@@ -522,7 +571,7 @@ test('K21: hiçbir şeyi değiştirmemiş yeni cihaz diğerini etkilemez; aynı 
   B.pull(snapA2, T + 8000);
   assert.deepEqual(byId(A.sources), byId(B.sources));
   // Yeni hâli uzaktan gelen kaynak bilinen alanlarıyla yerelin yerini alır; yerel indirme istatistikleri kalır.
-  assert.deepEqual(A.sources.find((s) => s.id === 'custom-extra'), { ...custom('custom-extra'), name: 'Yeni ad', lastFetch: 777, lastCount: 3 });
+  assert.deepEqual(A.sources.find((s) => s.id === 'custom-extra'), { ...custom('custom-extra'), name: 'Yeni ad', mine: false, lastFetch: 777, lastCount: 3 });
   assert.equal(B.sources.find((s) => s.id === 'custom-extra').lastFetch, 5);
   assert.equal(A.sources.find((s) => s.id === 'usproxy').enabled, true); // B bu kaynağı gerçekte değiştirmedi
 });
@@ -579,7 +628,9 @@ test('K21: yeni cihaz önce alıp sonra gönderdiğinde 1.2.7 sürümündeki cih
     const snap = B.push();
     O.pull(snap);
     assert.deepEqual(O.settings, { ...want[0], lang: 'tr' }, `creds=${creds}`);
-    assert.deepEqual(O.sources.filter((s) => s.custom), want[1].filter((s) => s.custom), `creds=${creds}`);
+    // "Benim" işareti özete her zaman açıkça yazılır (kaldırılan işaret eski sürüme de ulaşsın): yokluğu false'a eşittir.
+    const customs = (list) => list.filter((s) => s.custom).map((s) => ({ ...s, mine: !!s.mine }));
+    assert.deepEqual(customs(O.sources), customs(want[1]), `creds=${creds}`);
     assert.equal(O.sources.find((s) => s.id === 'fpl').enabled, false);
     if (creds) {
       assert.equal(O.sources.find((s) => s.id === 'spys').enabled, true);
