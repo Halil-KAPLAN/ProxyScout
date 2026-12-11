@@ -3,6 +3,14 @@
 # ve Firefox Add-ons'a yüklenip incelemeye gönderilir. Sürümü artırmak: `npm run bump` (docs/DEVELOPMENT.md → Release).
 # Actions → Release → Run workflow → "Yalnızca mağaza anahtarlarını sına" seçilirse hiçbir şey
 # yüklenmez; yalnızca gizli değerlerin doğru olup olmadığı denenir.
+#
+# Güvenlik kuralları (tests/manifest.test.mjs denetler):
+# - İş akışının belirteci varsayılan olarak yalnızca okur; yazma izni yalnızca gereken işe verilir.
+# - Mağaza gizli değerleri işin tamamına değil, yalnızca tools/publish.mjs'i çalıştıran adıma verilir;
+#   aynı işteki diğer adımlar ve eylemler (actions/*) onları göremez.
+# - Gizli değer kullanan her iş (yayın ve anahtar sınaması) yalnızca main dalında çalışır: elle çalıştırmada başka
+#   bir dal seçilirse o dalın kodu yayınlanmaz, mağaza anahtarlarını da göremez.
+# - Adım çıktıları ve diğer ifadeler betik metnine gömülmez, ortam değişkeniyle verilir (kabuk enjeksiyonuna karşı).
 name: Release
 
 on:
@@ -16,8 +24,7 @@ on:
         default: false
 
 permissions:
-  contents: write
-  issues: write
+  contents: read
 
 concurrency:
   group: release
@@ -34,37 +41,41 @@ jobs:
       - run: npm test
 
   check-credentials:
-    if: ${{ inputs.check_only }}
+    if: ${{ github.ref == 'refs/heads/main' && inputs.check_only }}
     runs-on: ubuntu-latest
-    env:
-      CWS_CLIENT_ID: ${{ secrets.CWS_CLIENT_ID }}
-      CWS_CLIENT_SECRET: ${{ secrets.CWS_CLIENT_SECRET }}
-      CWS_REFRESH_TOKEN: ${{ secrets.CWS_REFRESH_TOKEN }}
-      CWS_PUBLISHER_ID: ${{ secrets.CWS_PUBLISHER_ID }}
-      CWS_EXTENSION_ID: ${{ secrets.CWS_EXTENSION_ID }}
-      EDGE_PRODUCT_ID: ${{ secrets.EDGE_PRODUCT_ID }}
-      EDGE_CLIENT_ID: ${{ secrets.EDGE_CLIENT_ID }}
-      EDGE_API_KEY: ${{ secrets.EDGE_API_KEY }}
-      AMO_JWT_ISSUER: ${{ secrets.AMO_JWT_ISSUER }}
-      AMO_JWT_SECRET: ${{ secrets.AMO_JWT_SECRET }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
         with:
           node-version: 26
       - name: Chrome Web Store anahtarları
+        env:
+          CWS_CLIENT_ID: ${{ secrets.CWS_CLIENT_ID }}
+          CWS_CLIENT_SECRET: ${{ secrets.CWS_CLIENT_SECRET }}
+          CWS_REFRESH_TOKEN: ${{ secrets.CWS_REFRESH_TOKEN }}
+          CWS_PUBLISHER_ID: ${{ secrets.CWS_PUBLISHER_ID }}
+          CWS_EXTENSION_ID: ${{ secrets.CWS_EXTENSION_ID }}
         run: node tools/publish.mjs chrome --check
       - name: Edge Add-ons anahtarları
         if: ${{ !cancelled() }}
+        env:
+          EDGE_PRODUCT_ID: ${{ secrets.EDGE_PRODUCT_ID }}
+          EDGE_CLIENT_ID: ${{ secrets.EDGE_CLIENT_ID }}
+          EDGE_API_KEY: ${{ secrets.EDGE_API_KEY }}
         run: node tools/publish.mjs edge --check
       - name: Firefox Add-ons anahtarları
         if: ${{ !cancelled() }}
+        env:
+          AMO_JWT_ISSUER: ${{ secrets.AMO_JWT_ISSUER }}
+          AMO_JWT_SECRET: ${{ secrets.AMO_JWT_SECRET }}
         run: node tools/publish.mjs firefox --check
 
   release:
     needs: test
-    if: ${{ !inputs.check_only }}
+    if: ${{ github.ref == 'refs/heads/main' && !inputs.check_only }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: write # etiket ve GitHub Release oluşturmak için
     outputs:
       version: ${{ steps.ver.outputs.version }}
       new: ${{ steps.ver.outputs.new }}
@@ -103,20 +114,18 @@ jobs:
         if: steps.ver.outputs.new == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.ver.outputs.version }}
+          ZIP: ${{ steps.build.outputs.zip }}
+          FIREFOX_ZIP: ${{ steps.build.outputs.firefox_zip }}
+          OPERA_ZIP: ${{ steps.build.outputs.opera_zip }}
         run: |
-          gh release create "v${{ steps.ver.outputs.version }}" "${{ steps.build.outputs.zip }}" "${{ steps.build.outputs.firefox_zip }}" "${{ steps.build.outputs.opera_zip }}" \
-            --title "ProxyScout ${{ steps.ver.outputs.version }}" --generate-notes --target "${{ github.sha }}"
+          gh release create "v$VERSION" "$ZIP" "$FIREFOX_ZIP" "$OPERA_ZIP" \
+            --title "ProxyScout $VERSION" --generate-notes --target "$GITHUB_SHA"
 
   chrome:
     needs: release
-    if: needs.release.outputs.new == 'true'
+    if: github.ref == 'refs/heads/main' && needs.release.outputs.new == 'true'
     runs-on: ubuntu-latest
-    env:
-      CWS_CLIENT_ID: ${{ secrets.CWS_CLIENT_ID }}
-      CWS_CLIENT_SECRET: ${{ secrets.CWS_CLIENT_SECRET }}
-      CWS_REFRESH_TOKEN: ${{ secrets.CWS_REFRESH_TOKEN }}
-      CWS_PUBLISHER_ID: ${{ secrets.CWS_PUBLISHER_ID }}
-      CWS_EXTENSION_ID: ${{ secrets.CWS_EXTENSION_ID }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -127,17 +136,19 @@ jobs:
           name: package
           path: dist
       - name: Chrome Web Store'a yükle
-        run: node tools/publish.mjs chrome "${{ needs.release.outputs.zip }}"
+        env:
+          CWS_CLIENT_ID: ${{ secrets.CWS_CLIENT_ID }}
+          CWS_CLIENT_SECRET: ${{ secrets.CWS_CLIENT_SECRET }}
+          CWS_REFRESH_TOKEN: ${{ secrets.CWS_REFRESH_TOKEN }}
+          CWS_PUBLISHER_ID: ${{ secrets.CWS_PUBLISHER_ID }}
+          CWS_EXTENSION_ID: ${{ secrets.CWS_EXTENSION_ID }}
+          ZIP: ${{ needs.release.outputs.zip }}
+        run: node tools/publish.mjs chrome "$ZIP"
 
   edge:
     needs: release
-    if: needs.release.outputs.new == 'true'
+    if: github.ref == 'refs/heads/main' && needs.release.outputs.new == 'true'
     runs-on: ubuntu-latest
-    env:
-      EDGE_PRODUCT_ID: ${{ secrets.EDGE_PRODUCT_ID }}
-      EDGE_CLIENT_ID: ${{ secrets.EDGE_CLIENT_ID }}
-      EDGE_API_KEY: ${{ secrets.EDGE_API_KEY }}
-      VERSION: ${{ needs.release.outputs.version }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -148,16 +159,18 @@ jobs:
           name: package
           path: dist
       - name: Edge Add-ons'a yükle
-        run: node tools/publish.mjs edge "${{ needs.release.outputs.zip }}"
+        env:
+          EDGE_PRODUCT_ID: ${{ secrets.EDGE_PRODUCT_ID }}
+          EDGE_CLIENT_ID: ${{ secrets.EDGE_CLIENT_ID }}
+          EDGE_API_KEY: ${{ secrets.EDGE_API_KEY }}
+          VERSION: ${{ needs.release.outputs.version }}
+          ZIP: ${{ needs.release.outputs.zip }}
+        run: node tools/publish.mjs edge "$ZIP"
 
   firefox:
     needs: release
-    if: needs.release.outputs.new == 'true'
+    if: github.ref == 'refs/heads/main' && needs.release.outputs.new == 'true'
     runs-on: ubuntu-latest
-    env:
-      AMO_JWT_ISSUER: ${{ secrets.AMO_JWT_ISSUER }}
-      AMO_JWT_SECRET: ${{ secrets.AMO_JWT_SECRET }}
-      VERSION: ${{ needs.release.outputs.version }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -168,13 +181,20 @@ jobs:
           name: package
           path: dist
       - name: Firefox Add-ons'a yükle
-        run: node tools/publish.mjs firefox "${{ needs.release.outputs.firefox_zip }}"
+        env:
+          AMO_JWT_ISSUER: ${{ secrets.AMO_JWT_ISSUER }}
+          AMO_JWT_SECRET: ${{ secrets.AMO_JWT_SECRET }}
+          VERSION: ${{ needs.release.outputs.version }}
+          ZIP: ${{ needs.release.outputs.firefox_zip }}
+        run: node tools/publish.mjs firefox "$ZIP"
 
   # Opera add-ons'un yükleme API'si yok. Paket Release'e eklenir ve elle yükleme için bir hatırlatma (issue) açılır.
   opera:
     needs: release
-    if: needs.release.outputs.new == 'true'
+    if: github.ref == 'refs/heads/main' && needs.release.outputs.new == 'true'
     runs-on: ubuntu-latest
+    permissions:
+      issues: write # hatırlatma issue'sunu açmak için
     env:
       GH_TOKEN: ${{ github.token }}
       VERSION: ${{ needs.release.outputs.version }}
@@ -184,7 +204,7 @@ jobs:
       - name: Open an Opera reminder issue
         run: |
           NAME=$(basename "$ZIP")
-          URL="https://github.com/${{ github.repository }}/releases/download/v$VERSION/$NAME"
+          URL="https://github.com/$GITHUB_REPOSITORY/releases/download/v$VERSION/$NAME"
           cat > body.md <<BODY
           Opera add-ons has no upload API, so upload this version from the developer panel (2-3 minutes).
 
@@ -196,4 +216,4 @@ jobs:
           Opera's automatic moderation is on; if the package check passes it is published without a manual review. Close this issue when the upload is done.
           BODY
           sed -i 's/^          //' body.md
-          gh issue create --repo "${{ github.repository }}" --title "Opera add-ons: upload v$VERSION" --body-file body.md
+          gh issue create --repo "$GITHUB_REPOSITORY" --title "Opera add-ons: upload v$VERSION" --body-file body.md

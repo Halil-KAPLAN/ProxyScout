@@ -64,14 +64,23 @@ async function chrome(zip) {
   if (missing(CWS_VARS).length) return console.log(`Chrome Web Store atlandı (eksik: ${missing(CWS_VARS).join(', ')})`);
   const { auth, item, base } = await chromeAuth();
 
-  let up = await check(await fetch(`${base}/upload/v2/${item}:upload`, { method: 'POST', headers: { ...auth, 'Content-Type': 'application/zip' }, body: zip }), 'Yükleme');
+  const up = await check(await fetch(`${base}/upload/v2/${item}:upload`, { method: 'POST', headers: { ...auth, 'Content-Type': 'application/zip' }, body: zip }), 'Yükleme');
   console.log('Yükleme yanıtı:', JSON.stringify(up));
-  for (let i = 0; i < 30 && /PROGRESS/i.test(JSON.stringify(up.uploadState || '')); i++) {
+  // Yükleme durumu kendi değişkeninde tutulur: fetchStatus yanıtında uploadState yoktur, aynı bilgi
+  // lastAsyncUploadState alanındadır. Yanıt up'ın yerine yazılınca döngü ilk yoklamada bitiyor, paket hâlâ
+  // işlenirken ya da reddedilmişken de yayın isteği gönderiliyordu.
+  // Durumlar: SUCCEEDED, IN_PROGRESS, FAILED, NOT_FOUND (yükleme kaydı bulunamadı).
+  let state = String(up.uploadState || '');
+  let last = up;
+  for (let i = 0; i < 30 && /PROGRESS/i.test(state); i++) {
     await sleep(5000);
-    up = await check(await fetch(`${base}/v2/${item}:fetchStatus`, { headers: auth }), 'Durum');
-    console.log('Durum:', JSON.stringify(up));
+    last = await check(await fetch(`${base}/v2/${item}:fetchStatus`, { headers: auth }), 'Durum');
+    console.log('Durum:', JSON.stringify(last));
+    state = String(last.lastAsyncUploadState || '');
   }
-  if (/FAIL/i.test(JSON.stringify(up.uploadState || '')) || up.itemError?.length) throw new Error('Chrome yüklemesi başarısız: ' + JSON.stringify(up));
+  if (/PROGRESS/i.test(state)) throw new Error('Chrome yüklemesi zaman aşımına uğradı (paket hâlâ işleniyor): ' + JSON.stringify(last));
+  // Yalnızca tamamlandığı bilinen yükleme yayınlanır; bilinmeyen ya da boş durum da başarısız sayılır.
+  if (!/^SUCCE/i.test(state) || up.itemError?.length) throw new Error(`Chrome yüklemesi başarısız (durum: ${state || 'bilinmiyor'}): ` + JSON.stringify(last));
 
   const pub = await check(await fetch(`${base}/v2/${item}:publish`, { method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' }, body: '{}' }), 'Yayın');
   console.log('Chrome Web Store: incelemeye gönderildi →', JSON.stringify(pub));
