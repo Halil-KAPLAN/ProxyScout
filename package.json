@@ -6,7 +6,7 @@
   "license": "GPL-3.0-only",
   "type": "module",
   "scripts": {
-    "test": "node --test tests/logic.test.mjs tests/pac.test.mjs tests/parse.test.mjs tests/settings.test.mjs tests/i18n.test.mjs tests/sync.test.mjs tests/background.test.mjs tests/manifest.test.mjs tests/security.test.mjs tests/firefox.test.mjs tests/opera.test.mjs tests/android.test.mjs tests/sites.test.mjs",
+    "test": "node --test tests/logic.test.mjs tests/pac.test.mjs tests/parse.test.mjs tests/settings.test.mjs tests/i18n.test.mjs tests/sync.test.mjs tests/background.test.mjs tests/background-sync.test.mjs tests/manifest.test.mjs tests/security.test.mjs tests/firefox.test.mjs tests/opera.test.mjs tests/android.test.mjs tests/sites.test.mjs",
     "mutants": "node tests/mutants.mjs",
     "build": "node tools/build-zip.mjs",
     "bump": "node tools/bump-version.mjs",

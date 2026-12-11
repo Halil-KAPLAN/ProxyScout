@@ -1,7 +1,7 @@
 // Senkronizasyon testleri: node --test tests/sync.test.mjs
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { buildSnapshot, mergeSnapshot, packForChromeSync, unpackFromChromeSync, compress, decompress, SYNC_TOTAL_BYTES, SYNC_ITEM_BYTES, LOCAL_ONLY_SETTINGS, cleanSource, validSource, stampSettings, stampSources, initSyncMeta, clampTs, clampLocalStamps } from '../extension/lib/sync.js';
+import { buildSnapshot, mergeSnapshot, packForChromeSync, unpackFromChromeSync, compress, decompress, SYNC_TOTAL_BYTES, SYNC_ITEM_BYTES, LOCAL_ONLY_SETTINGS, cleanSource, validSource, stampSettings, stampSources, initSyncMeta, clampTs, clampLocalStamps, snapshotCandidates } from '../extension/lib/sync.js';
 import { createDriveClient, parseAuthRedirect, authUrl } from '../extension/lib/drive.js';
 import { DEFAULT_SETTINGS, LOCAL_ONLY_SETTINGS as LOCAL_ONLY, sanitizeSettings } from '../extension/lib/settings.js';
 import { DEFAULT_SOURCES } from '../extension/lib/sources.js';
@@ -850,6 +850,610 @@ test('K25: creds kapalıyken kullanıcı adı / şifre ve "Benim proxy\'lerim" k
   assert.deepEqual(r, NOTHING);
   assert.deepEqual([local.proxies.get('http://4.4.4.4:80').user, local.proxies.get('http://4.4.4.4:80').pass], ['bob', 'S3cr3t-pass']);
   assert.deepEqual(local.sources.filter((s) => s.custom).map((s) => s.id), ['custom-prov', 'custom-acik']);
+});
+
+// ---------------------------------------------------------------- özet satırı ve proxy birleştirmesi
+
+// Tam dakika: özet satırındaki test ve işaret anları dakika olarak gider.
+const MINUTE = Math.floor(NOW / 60000) * 60000 - 600e3;
+const flat = (d) => wire({ ...d, proxies: [...d.proxies.values()] });
+
+test('özet satırı: alanların sırası ve kodları sabittir; kayıt başka cihaza her alanıyla ulaşır', () => {
+  const m = MINUTE / 60000;
+  const list = [
+    px({ type: 'socks5', host: 'proxy.example.com', port: 1080, status: 'new', anon: undefined, ssl: null, sslMs: null, latency: null, lastCheck: 0, ok: 0, mine: true, flagTs: MINUTE, source: 'manual', user: 'bob', pass: 'pw', credTs: MINUTE + 1234 }),
+    px({ host: '8.8.4.4', port: 3128, sslMs: 310, latency: 120, country: 'TR', city: 'İstanbul', lastCheck: MINUTE + 60000, ok: 7, fail: 2, fav: true, flagTs: MINUTE, source: 'fpl' }),
+    px({ type: 'socks4', host: '9.9.9.9', port: 4145, anon: 'anonymous', ssl: false, sslMs: null, latency: 900, country: 'DE', lastCheck: MINUTE - 60000, ok: 1, fail: 5, source: 'spys' }),
+    px({ host: '1.0.0.1', port: 8080, status: 'dead', anon: 'transparent', ssl: null, sslMs: null, latency: 50, lastCheck: MINUTE, ok: 3, fail: 4, fav: true, mine: true, flagTs: MINUTE - 60000 }),
+  ];
+  // 1.2.7 sürümü de aynı satırı okur: öğelerin yeri ve kodları değişirse eski cihazlar yanlış alan okur.
+  const snap = wire(buildSnapshot(state(list), 100));
+  assert.deepEqual(snap.proxies, [
+    ['h', '8.8.4.4', 3128, 'a', 'e', 1, 310, 120, 'TR', 'İstanbul', m + 1, 7, 2, 1, m, 'fpl'],
+    ['h', '1.0.0.1', 8080, 'd', 't', -1, -1, 50, '', '', m, 3, 4, 3, m - 1, ''],
+    ['5', 'proxy.example.com', 1080, 'n', '', -1, -1, -1, '', '', 0, 0, 0, 2, m, 'manual', 'bob', 'pw', (MINUTE + 1234) / 60000],
+    ['4', '9.9.9.9', 4145, 'a', 'a', 0, -1, 900, 'DE', '', m - 1, 1, 5, 0, 0, 'spys'],
+  ]);
+  const B = freshLocal();
+  assert.deepEqual(mergeSnapshot(B, snap, { now: NOW }).added, ['http://8.8.4.4:3128', 'http://1.0.0.1:8080', 'socks5://proxy.example.com:1080', 'socks4://9.9.9.9:4145']);
+  // Yeni kayıt "eklendi" anını ve sıfırlanmış ardışık hata sayısını alır; kaynağı boşsa "sync" olur.
+  const fresh = { added: NOW, streak: 0 };
+  assert.deepEqual(flat(B).proxies, [
+    { id: 'http://8.8.4.4:3128', type: 'http', host: '8.8.4.4', port: 3128, status: 'alive', anon: 'elite', ssl: true, sslMs: 310, latency: 120, country: 'TR', city: 'İstanbul',
+      lastCheck: MINUTE + 60000, ok: 7, fail: 2, fav: true, mine: false, flagTs: MINUTE, source: 'fpl', ...fresh },
+    { id: 'http://1.0.0.1:8080', type: 'http', host: '1.0.0.1', port: 8080, status: 'dead', anon: 'transparent', ssl: null, sslMs: null, latency: 50,
+      lastCheck: MINUTE, ok: 3, fail: 4, fav: true, mine: true, flagTs: MINUTE - 60000, source: 'sync', ...fresh },
+    { id: 'socks5://proxy.example.com:1080', type: 'socks5', host: 'proxy.example.com', port: 1080, status: 'new', ssl: null, sslMs: null, latency: null,
+      lastCheck: 0, ok: 0, fail: 0, fav: false, mine: true, flagTs: MINUTE, source: 'manual', user: 'bob', pass: 'pw', credTs: MINUTE + 1234, ...fresh },
+    { id: 'socks4://9.9.9.9:4145', type: 'socks4', host: '9.9.9.9', port: 4145, status: 'alive', anon: 'anonymous', ssl: false, sslMs: null, latency: 900, country: 'DE',
+      lastCheck: MINUTE - 60000, ok: 1, fail: 5, fav: false, mine: false, flagTs: 0, source: 'spys', ...fresh },
+  ]);
+});
+
+test('özet sınırı aşılınca önce favoriler ve kendi proxy\'lerim, sonra HTTPS destekleyenler, en sonda yalnızca HTTP çalışanlar kalır; her grupta hızlı olan öndedir', () => {
+  const bare = { ssl: null, sslMs: null, latency: null };
+  const list = [
+    px({ host: '1.0.0.1', ...bare, ssl: false, latency: 5 }),
+    px({ host: '1.0.0.2', ...bare, latency: 50 }),
+    px({ host: '1.0.0.3', ...bare }),
+    px({ host: '1.0.0.4', status: 'dead' }),
+    px({ host: '2.0.0.1', sslMs: 900, latency: 10 }),
+    px({ host: '2.0.0.2', sslMs: 100, latency: 500 }),
+    px({ host: '2.0.0.3', sslMs: null, latency: 800 }),
+    px({ host: '3.0.0.1', ...bare, status: 'dead', fav: true }),
+    px({ host: '3.0.0.2', ...bare, status: 'new', mine: true }),
+    px({ host: '3.0.0.3', ...bare, ssl: false, latency: 30, fav: true }),
+    px({ host: '3.0.0.4', sslMs: 400, latency: 700, mine: true }),
+  ];
+  // Grup içinde ölçülmüş HTTPS süresi, yalnızca HTTP süresi olandan; o da hiç ölçülmemiş olandan önce gelir.
+  const order = ['3.0.0.4', '3.0.0.3', '3.0.0.1', '3.0.0.2', '2.0.0.2', '2.0.0.1', '2.0.0.3', '1.0.0.1', '1.0.0.2', '1.0.0.3'];
+  const given = list.map((p) => p.host);
+  assert.deepEqual(snapshotCandidates(list).map((p) => p.host), order);
+  assert.deepEqual(list.map((p) => p.host), given); // verilen liste yerinde sıralanmaz
+  for (const n of [0, 1, 4, 7, 10, 50]) assert.deepEqual(buildSnapshot(state(list), n).proxies.map((r) => r[1]), order.slice(0, n), `sınır ${n}`);
+});
+
+test('K10: bozuk satır birleştirmeyi durdurmaz: dizi olmayan satır, metin olmayan adres, tam sayı olmayan ya da aralık dışı port alınmaz', () => {
+  const rows = [
+    null, 7, 'h', true, {}, [], [[]], ['h'], ['h', '8.8.8.8'],
+    ...[7, null, true, {}, ['8.8.8.8']].map((host) => ['h', host, 80, 'a']),
+    ...['80', 80.5, null, 0, -1, 65536, [80]].map((port) => ['h', '8.8.8.8', port, 'a']),
+    ['h', '8.8.8.8', 1, 'a'], ['h', '8.8.8.8', 65535, 'a'],
+  ];
+  const local = freshLocal();
+  assert.deepEqual(mergeSnapshot(local, { v: 1, ts: NOW, proxies: rows }).added, ['http://8.8.8.8:1', 'http://8.8.8.8:65535']);
+});
+
+test('K10: özetin bir bölümü beklenen türde değilse (liste ya da nesne yerine sayı, metin, boş değer) o bölüm yok sayılır; birleştirme hata vermez', () => {
+  const local = freshLocal();
+  const before = flat(local);
+  for (const junk of [7, 'x', {}, null, true, [null], [[]]]) {
+    const snap = { v: 1, ts: NOW, settingsTs: NOW, sourcesTs: NOW, settings: junk, keyTs: junk, sources: junk, srcTs: junk, srcDel: junk, proxies: junk };
+    assert.deepEqual(mergeSnapshot(local, snap, { now: NOW }), NOTHING, JSON.stringify(junk));
+    assert.deepEqual(flat(local), before);
+  }
+});
+
+test('K10: satırın alanları tek tek doğrulanır: geçersiz değer yok sayılır, uzun metin kısaltılır', () => {
+  const long = 'k'.repeat(300);
+  const rows = [
+    ['h', '8.8.1.1', 80, 'a', 'e', 0, 0, 0, 'TR', 'Ankara', 0, -5, 'x', 0, 0, 7, 5, 'pw', 1],
+    ['h', '8.8.1.2', 80, 'a', 'e', 2, -3, -0.5, 'tr', '', 0, 1, 1, 0, 0, 's'.repeat(60), long, long],
+    ['h', '8.8.1.3', 80, 'a', 'e', '1', '5', '7', 'TUR', 5, 0, 1, 1, 0, 0, '', 'bob', 7],
+    ['h', '8.8.1.4', 80, 'a', 'e', true, null, null, ['TR'], ['x'], 0, 1, 1, 0, 0],
+    ['h', '8.8.1.5', 80, 'a', 'e', null, 1, 1, 'T', '', 0, 1, 1, 0, 0, 's', ['bob'], 'pw', 1],
+    ['h', '8.8.1.6', 80, 'a', 'e', 1, 1, 1, 'TR', '', 0, 1, 1, 0, 0, 's', '', 'pw', 1],
+  ];
+  const local = freshLocal();
+  assert.equal(mergeSnapshot(local, { v: 1, ts: NOW, proxies: rows }).added.length, 6);
+  const [p1, p2, p3, p4, p5, p6] = local.proxies.values();
+  const pick = (p) => [p.ssl, p.sslMs, p.latency, p.country, p.city, p.ok, p.fail, p.source, p.user, p.pass, p.credTs];
+  // 0 geçerli bir süre ve "HTTPS yok" yanıtıdır; negatif ya da sayı olmayan sayaç 0, metin olmayan kaynak "sync" olur.
+  assert.deepEqual(pick(p1), [false, 0, 0, 'TR', 'Ankara', 0, 0, 'sync', undefined, undefined, undefined]);
+  assert.deepEqual(pick(p2), [null, null, null, undefined, undefined, 1, 1, 's'.repeat(40), long.slice(0, 256), long.slice(0, 256), undefined]);
+  assert.deepEqual(pick(p3), [null, null, null, undefined, undefined, 1, 1, 'sync', 'bob', '', undefined]);
+  assert.deepEqual(pick(p4), [null, null, null, undefined, undefined, 1, 1, 'sync', undefined, undefined, undefined]);
+  assert.equal(p5.country, undefined);
+  // Kullanıcı adı metin değilse ya da boşsa kimlik bilgisi hiç yazılmaz; damgasız satır damga alanı taşımaz.
+  for (const p of [p1, p4, p5, p6]) assert.deepEqual(['user' in p, 'pass' in p, 'credTs' in p], [false, false, false], p.id);
+  assert.deepEqual(['credTs' in p2, 'credTs' in p3], [false, false]);
+});
+
+test('birleştirme: daha yeni test sonucu bütün alanlarıyla alınır; sonuçta olmayan ülke, şehir ve anonimlik yereldekini silmez', () => {
+  const id = 'http://8.8.4.4:3128';
+  const m = MINUTE / 60000;
+  const local = freshLocal({ proxies: new Map([[id, px({ host: '8.8.4.4', port: 3128, status: 'dead', anon: 'transparent', ssl: false, sslMs: null, latency: 900, lastCheck: MINUTE - 600e3, ok: 1, fail: 9, country: 'TR', city: 'Ankara', error: 'timeout', streak: 4, fav: true, flagTs: MINUTE })]]) });
+  const p = local.proxies.get(id);
+  const fields = () => [p.status, p.anon, p.ssl, p.sslMs, p.latency, p.lastCheck, p.ok, p.fail, p.country, p.city, p.error, p.streak];
+  const pull = (...rest) => mergeSnapshot(local, { v: 1, ts: NOW, proxies: [['h', '8.8.4.4', 3128, ...rest, 0, 0, 's']] }, { now: NOW }).updated;
+  // "Çalışıyor" sonucu yereldeki hata metnini ve ardışık hata sayısını da temizler.
+  assert.deepEqual(pull('a', 'e', 1, 250, 120, 'DE', 'Berlin', m, 5, 2), [id]);
+  assert.deepEqual(fields(), ['alive', 'elite', true, 250, 120, MINUTE, 5, 2, 'DE', 'Berlin', null, 0]);
+  assert.deepEqual([p.fav, p.flagTs], [true, MINUTE]); // işaret damgası daha eski: favori yerinde
+  // "Ölü" sonucu konum ve anonimlik taşımaz: bilinenler kalır, hata alanlarına dokunulmaz.
+  Object.assign(p, { error: 'eski', streak: 2 });
+  assert.deepEqual(pull('d', '', 0, -1, -1, '', '', m + 1, 5, 3), [id]);
+  assert.deepEqual(fields(), ['dead', 'elite', false, null, null, MINUTE + 60000, 5, 3, 'DE', 'Berlin', 'eski', 2]);
+  // Aynı andaki ya da daha eski sonuç alınmaz.
+  assert.deepEqual([pull('a', 'e', 1, 1, 1, 'US', 'x', m + 1, 9, 9), pull('a', 'e', 1, 1, 1, 'US', 'x', m, 9, 9)], [[], []]);
+  assert.deepEqual(fields(), ['dead', 'elite', false, null, null, MINUTE + 60000, 5, 3, 'DE', 'Berlin', 'eski', 2]);
+});
+
+test('birleştirme: favori ve "benim" işaretleri, işaret damgası yeni olandan birlikte alınır; yalnızca işaret değişse de güncelleme bildirilir', () => {
+  const id = 'http://8.8.4.4:3128';
+  const m = MINUTE / 60000;
+  const local = freshLocal({ proxies: new Map([[id, px({ host: '8.8.4.4', port: 3128, lastCheck: MINUTE, fav: true, mine: false, flagTs: MINUTE })]]) });
+  const p = local.proxies.get(id);
+  const pull = (flags, fts) => mergeSnapshot(local, { v: 1, ts: NOW, proxies: [['h', '8.8.4.4', 3128, 'a', 'e', 1, 300, 200, '', '', m, 1, 0, flags, fts, 's']] }, { now: NOW }).updated;
+  // Daha eski ya da aynı andaki işaret: yereldeki kalır.
+  assert.deepEqual([pull(2, m - 1), pull(2, m)], [[], []]);
+  assert.deepEqual([p.fav, p.mine, p.flagTs], [true, false, MINUTE]);
+  assert.deepEqual(pull(2, m + 1), [id]);
+  assert.deepEqual([p.fav, p.mine, p.flagTs], [false, true, MINUTE + 60000]);
+});
+
+test('K24: eşit damgada yereldeki şifre kalır; aynı kimlik bilgisi damgalı gelirse yalnızca damga alınır', () => {
+  const id = 'http://8.8.4.4:3128';
+  const at = MINUTE + 1234;
+  const mk = (o) => freshLocal({ proxies: new Map([[id, px({ host: '8.8.4.4', port: 3128, status: 'new', mine: true, lastCheck: 0, user: 'bob', ...o })]]) });
+  const pull = (local, pass) => mergeSnapshot(local, { v: 1, ts: NOW, proxies: [['h', '8.8.4.4', 3128, 'n', '', -1, -1, -1, '', '', 0, 0, 0, 2, 0, 'manual', 'bob', pass, at / 60000]] }, { now: NOW }).updated;
+  // Şifreyi aynı anda değiştiren iki cihaz kendi değerini korur: eşitlikte alınsaydı her eşitlemede yer değiştirirlerdi.
+  const A = mk({ pass: 'benimki', credTs: at });
+  assert.deepEqual(pull(A, 'onunki'), []);
+  assert.deepEqual([A.proxies.get(id).pass, A.proxies.get(id).credTs], ['benimki', at]);
+  // Yükseltmeden kalan damgasız şifre aynı değerle damgalı gelirse değişiklik bildirilmez.
+  const B = mk({ pass: 'pw' });
+  assert.deepEqual(pull(B, 'pw'), []);
+  assert.deepEqual([B.proxies.get(id).pass, B.proxies.get(id).credTs], ['pw', at]);
+});
+
+test('K24: kimlik bilgisinin değişme anı diğer cihaza milisaniyesiyle ulaşır', () => {
+  // Kesirli dakikanın çarpımı bazı tarihlerde (2035 gibi) tam milisaniyenin hemen altında kalır: aşağı
+  // yuvarlansaydı damga her aktarımda bir milisaniye geriye giderdi.
+  const base = Date.UTC(2035, 0, 1);
+  const list = Array.from({ length: 100 }, (_, i) => px({ host: `9.9.9.${i + 1}`, status: 'new', mine: true, lastCheck: 0, user: 'bob', pass: 'pw', credTs: base + i * 7 }));
+  const B = freshLocal();
+  mergeSnapshot(B, wire(buildSnapshot(state(list), 1000)), { now: base + 60000 });
+  assert.deepEqual(list.map((p) => B.proxies.get(p.id).credTs), list.map((p) => p.credTs));
+});
+
+test('başka sürümün (v ≠ 1) özeti ve boş özet hiç uygulanmaz', () => {
+  const body = { ts: NOW, settings: { timeout: 5000 }, settingsTs: NOW, sources: [custom('custom-a')], sourcesTs: NOW, srcDel: [['custom-b', NOW]], proxies: [row('8.8.4.4')] };
+  const mk = () => freshLocal({ proxies: new Map([['http://1.2.3.4:80', px({})]]) });
+  // Sürümü tanınmayan özetin hiçbir bölümü (proxy, ayar, kaynak, silme kaydı) alınmaz: alanları başka anlam taşıyabilir.
+  for (const snap of [null, undefined, 0, '', { ...body }, { ...body, v: 2 }, { ...body, v: 0 }, { ...body, v: '1' }, { ...body, v: null }]) {
+    const local = mk();
+    assert.deepEqual(mergeSnapshot(local, snap, { now: NOW }), NOTHING, JSON.stringify(snap?.v));
+    assert.deepEqual(flat(local), flat(mk()));
+  }
+  assert.deepEqual(mergeSnapshot(mk(), { ...body, v: 1 }, { now: NOW }), { ...NOTHING, added: ['http://8.8.4.4:8080'], settings: true, sources: true });
+});
+
+// ---------------------------------------------------------------- K10: sınır değerleri ve bozuk girişler
+
+test('K10: kaynak doğrulamasının sınır değerleri: 64 karakterlik kimlik, dört tür, on adres ve 2047 karakterlik adres geçerlidir', () => {
+  const ok = custom('custom-ok');
+  const all = ['http', 'socks4', 'socks5', 'auto'];
+  const url = (n) => 'https://ornek.com/' + 'a'.repeat(n - 18);
+  assert.equal(cleanSource({ ...ok, id: 'x'.repeat(64) }).id.length, 64);
+  assert.deepEqual([cleanSource({ ...ok, types: all }).types, cleanSource({ ...ok, autoTypes: all }).autoTypes], [all, all]);
+  assert.equal(cleanSource({ ...ok, feeds: Array(10).fill(ok.feeds[0]) }).feeds.length, 10);
+  assert.equal(cleanSource({ ...ok, feeds: [{ type: 'http', url: url(2047) }] }).feeds[0].url.length, 2047);
+  assert.equal(validSource({ ...ok, feeds: [{ type: 'http', url: url(2048) }] }), false);
+  // Adres metin olmalıdır: tek öğeli dizi, metne çevrilince geçerli bir adres gibi görünür.
+  for (const u of [['https://ornek.com/l.txt'], { href: 'https://ornek.com/l.txt' }]) assert.equal(validSource({ ...ok, feeds: [{ type: 'http', url: u }] }), false);
+});
+
+test('K10: bir özette aynı kimliği taşıyan iki kaynak varsa yalnızca ilki alınır', () => {
+  const local = freshLocal({ sources: [custom('custom-var', { name: 'yerel' }), ...defaults()], srcTs: { 'custom-var': 5 } });
+  const sources = [custom('custom-yeni', { name: 'ilk' }), custom('custom-yeni', { name: 'ikinci' }), custom('custom-var', { name: 'ilk' }), custom('custom-var', { name: 'ikinci' }), { id: 'fpl', enabled: false }, { id: 'fpl', enabled: true, types: ['http'] }];
+  assert.ok(mergeSnapshot(local, { v: 1, ts: NOW, sourcesTs: 9, sources }, { now: NOW }).sources);
+  assert.deepEqual(local.sources.filter((s) => s.custom).map((s) => [s.id, s.name]), [['custom-yeni', 'ilk'], ['custom-var', 'ilk']]);
+  assert.deepEqual(local.sources.find((s) => s.id === 'fpl'), { ...DEFAULT_SOURCES.find((s) => s.id === 'fpl'), enabled: false });
+  assert.equal(new Set(local.sources.map((s) => s.id)).size, local.sources.length); // listede yinelenen kimlik yok
+});
+
+test('K10: hazır kaynak biçiminde gelen kayıt kullanıcı kaynağını değiştiremez; tanınmayan hazır kaynak ve hazır kaynak kimliğini taşıyan kullanıcı kaynağı alınmaz', () => {
+  const local = freshLocal({ sources: [custom('custom-a', { types: ['http'] }), ...defaults().filter((s) => s.id !== 'monosans')] });
+  const before = wire(local.sources);
+  // "monosans" bu cihazın listesinde yok: kimliği yine de hazır kaynağa ayrılmıştır.
+  const sources = [{ id: 'custom-a', enabled: false, types: ['socks5'] }, { id: 'gelecek-kaynak', enabled: true }, custom('monosans'), custom('fpl')];
+  for (const stamps of [{ sourcesTs: 9 }, { sourcesTs: 9, srcTs: { 'custom-a': 9, 'gelecek-kaynak': 9, monosans: 9, fpl: 9 } }]) {
+    assert.deepEqual(mergeSnapshot(local, { v: 1, ts: NOW, sources, ...stamps }, { now: NOW }), NOTHING);
+    assert.deepEqual([local.sources, local.srcTs, local.sourcesTs], [before, {}, 0]);
+  }
+});
+
+test('K10: bozuk silme kayıtları yok sayılır; aynı kaynağın birden çok kaydından en yenisi geçerlidir', () => {
+  const bad = [null, 7, 'custom-a', {}, { 0: 'custom-a', 1: NOW }, [], ['custom-a'], ['custom-a', 'x'], ['custom-a', 0], ['custom-a', -5], ['custom-a', null], [5, NOW], [['custom-a'], NOW], ['__proto__', NOW], ['a b', NOW], ['-x', NOW]];
+  const local = freshLocal();
+  // Geçerli tek bir kayıt yok: damgasız gelen kaynak alınır, kayıt listesi boş kalır.
+  assert.ok(mergeSnapshot(local, { v: 1, ts: NOW, sources: [custom('custom-a')], srcTs: {}, srcDel: bad }, { now: NOW }).sources);
+  assert.deepEqual([local.sources.filter((s) => s.custom).map((s) => s.id), local.srcDel, local.srcTs], [['custom-a'], [], {}]);
+  for (const srcDel of [[['custom-b', 300], ['custom-b', 100]], [['custom-b', 100], ['custom-b', 300]]]) {
+    const d = freshLocal();
+    mergeSnapshot(d, { v: 1, ts: NOW, srcDel }, { now: NOW });
+    assert.deepEqual(d.srcDel, [['custom-b', 300]]);
+  }
+});
+
+test('K10: özetteki damga haritası nesne değilse (dizi, metin, sayı) yok sayılır: özet eski sürümünki gibi tek damgasıyla okunur', () => {
+  for (const junk of [[], [9], 'x', 7, true, null]) {
+    const local = freshLocal();
+    const r = mergeSnapshot(local, { v: 1, ts: NOW, settings: { timeout: 5000 }, settingsTs: 40, keyTs: junk, sources: [{ id: 'fpl', enabled: false }], sourcesTs: 50, srcTs: junk }, { now: NOW });
+    assert.deepEqual([r.settings, r.sources, local.settings.timeout, local.keyTs, local.srcTs], [true, true, 5000, { timeout: 40 }, { fpl: 50 }], JSON.stringify(junk));
+  }
+});
+
+test('K10: saati ileride olan eski sürüm cihazın tek damgası da sınırlanır', () => {
+  const FUTURE = NOW + YEAR;
+  const LIMIT = NOW + MIN5;
+  const local = freshLocal();
+  // Eski sürüm damga haritası göndermez: gönderdiği her ayar ve kaynak, özetin tek damgasını alır.
+  const snap = { v: 1, ts: FUTURE, device: 'eski-ileri', settings: { timeout: 5000 }, settingsTs: FUTURE, sources: [{ id: 'fpl', enabled: false }, custom('custom-b')], sourcesTs: FUTURE };
+  const r = mergeSnapshot(local, snap, { now: NOW });
+  assert.ok(r.settings && r.sources);
+  assert.deepEqual([local.keyTs, local.settingsTs], [{ timeout: LIMIT }, LIMIT]);
+  assert.deepEqual([local.srcTs, local.sourcesTs], [{ fpl: LIMIT, 'custom-b': LIMIT }, LIMIT]);
+});
+
+test('K10: türü uymayan ayar hiç alınmaz: metin olarak gelen sayı, sayı olarak gelen metin, metin olmayan giriş içeren liste', () => {
+  // Ayar formu "5000" metnini sayıya çevirir; senkronda aynı metin kabul edilmez. Bozuk girişli liste ayıklanmaz, atılır.
+  const picked = { lang: ['tr'], judgeUrl: 123, timeout: '5000', concurrency: '20', sslTest: 0, geo: 'false', siteTest: 1, sites: 'https://example.org/', autoTestAfterDownload: null, watchMinutes: null, recheckMinutes: [30], bypass: ['a.example', 7], routeOnly: 'true', onlySites: [['x.example']] };
+  // Senkronlanan her ayar için: sayıya metin, metne sayı, aç/kapa ayarına 0 ya da 1, listeye tek metin.
+  const wrong = (def) => (Array.isArray(def) ? 'a.example' : typeof def === 'number' ? String(def + 1) : typeof def === 'string' ? 7 : +!def);
+  const every = Object.fromEntries(Object.entries(synced(DEFAULT_SETTINGS)).map(([k, def]) => [k, wrong(def)]));
+  for (const settings of [picked, every]) {
+    const local = freshLocal();
+    assert.deepEqual(mergeSnapshot(local, { v: 1, ts: NOW, settingsTs: NOW, settings }, { now: NOW }), NOTHING);
+    assert.deepEqual([local.settings, local.keyTs, local.settingsTs], [sanitizeSettings(), {}, 0]);
+  }
+});
+
+test('K10: tam sınırdaki (5 dakika ilerideki) damga dokunulmaz, bir milisaniye sonrası şimdiye çekilir; her tür damga tek başına bildirilir', () => {
+  const LIMIT = NOW + MIN5;
+  const id = 'http://1.2.3.4:80';
+  const mk = (at) => freshLocal({ proxies: new Map([[id, px({ lastCheck: at, flagTs: at, credTs: at })]]), settingsTs: at, sourcesTs: at, keyTs: { timeout: at }, srcTs: { fpl: at }, srcDel: [['custom-x', at]], status: [{ seenTs: at, lastPush: at, lastPull: at, lastCheck: at }] });
+  // Gelen damgalar da tam bu sınıra çekilir: sınırdaki değer "ileride" sayılsaydı her birleştirmede yeniden düzeltilirdi.
+  const edge = mk(LIMIT);
+  assert.deepEqual(clampLocalStamps(edge, NOW), { ids: [], meta: false });
+  assert.deepEqual(flat(edge), flat(mk(LIMIT)));
+  const over = mk(LIMIT + 1);
+  assert.deepEqual(clampLocalStamps(over, NOW), { ids: [id], meta: true });
+  assert.deepEqual(flat(over), flat({ ...mk(NOW), status: [{ seenTs: 0, lastPush: NOW, lastPull: NOW, lastCheck: NOW }] }));
+  // Çağıran, "meta" doğruysa senkron durumunu kaydeder: tek bir ileri damga da bildirilmelidir.
+  const F = NOW + YEAR;
+  for (const part of [{ keyTs: { timeout: F } }, { srcTs: { fpl: F } }, { srcDel: [['custom-x', F]] }, { settingsTs: F }, { sourcesTs: F }, { status: [{ lastPush: F }] }, { status: [{ seenTs: F }] }]) {
+    assert.deepEqual(clampLocalStamps(freshLocal(part), NOW), { ids: [], meta: true }, JSON.stringify(part));
+  }
+  assert.deepEqual(clampLocalStamps(freshLocal({ proxies: new Map([[id, px({ lastCheck: F })]]) }), NOW), { ids: [id], meta: false });
+});
+
+test('K10: bir özetten en çok 1000 kaynak işlenir', () => {
+  const sources = Array.from({ length: 1005 }, (_, i) => custom(`custom-${i}`));
+  const local = freshLocal();
+  assert.ok(mergeSnapshot(local, { v: 1, ts: NOW, sourcesTs: 5, sources }, { now: NOW }).sources);
+  assert.deepEqual(local.sources.filter((s) => s.custom).map((s) => s.id), sources.slice(0, 1000).map((s) => s.id));
+});
+
+test('K10: açılmış özet tam 8 MB olabilir; bir bayt fazlası reddedilir', async () => {
+  const MB8 = 8 * 1024 * 1024;
+  // Ölçülen, JSON metnidir: iki tırnak da sayılır.
+  assert.equal((await decompress(await compress('x'.repeat(MB8 - 2)))).length, MB8 - 2);
+  await assert.rejects(decompress(await compress('x'.repeat(MB8 - 1))), /^Error: e\.syncTooLarge$/);
+});
+
+// ---------------------------------------------------------------- K21: ayar ve kaynak birleştirmesinin kuralları
+
+test('K21: ilk alımdan önce gönderen yeni cihazın hiç değiştirmediği ayar ve kaynaklar diğer cihazınkileri ezmez', () => {
+  const A = device('A');
+  A.saveSettings(CUSTOM_SETTINGS, T + 1000);
+  A.saveSources(withCustoms(A.sources), T + 2000);
+  const wantSettings = synced(A.settings);
+  const wantSources = byId(A.sources);
+  // B, A'nın özetini hiç almadan gönderdi: değiştirmediği her ayar ve kaynak varsayılan ve damgasızdır; özetin
+  // eski sürümler için taşıdığı tek damga ise A'nın bütün damgalarından yenidir.
+  const B = device('B');
+  B.saveSettings({ lang: 'tr' }, T + 5000);
+  B.saveSources(toggle(B.sources, 'spys', true), T + 5100);
+  const snapB = B.push();
+  assert.deepEqual([snapB.keyTs, snapB.srcTs, snapB.settingsTs, snapB.sourcesTs], [{ lang: T + 5000 }, { spys: T + 5100 }, T + 5000, T + 5100]);
+  const r = A.pull(snapB, T + 6000);
+  assert.ok(r.settings && r.sources);
+  assert.deepEqual(synced(A.settings), { ...wantSettings, lang: 'tr' });
+  assert.deepEqual(byId(A.sources), { ...wantSources, spys: { id: 'spys', enabled: true } });
+});
+
+test('K21: yerelde damga haritaları, silme listesi ya da kaynak listesi yoksa birleştirme onları kurar', () => {
+  // 1.2.7'den kalan durum: yalnızca tek damgalar var. Çağıran, birleştirmeden sonra haritaları local'den geri alır.
+  const local = { proxies: new Map(), settings: sanitizeSettings(), settingsTs: 0, sourcesTs: 0 };
+  const snap = { v: 1, ts: NOW, settings: { timeout: 5000 }, keyTs: { timeout: 40 }, sources: [custom('custom-a')], srcTs: { 'custom-a': 50 }, srcDel: [['custom-b', 60]] };
+  assert.deepEqual(mergeSnapshot(local, wire(snap), { now: NOW }), { ...NOTHING, settings: true, sources: true });
+  assert.deepEqual([local.keyTs, local.srcTs, local.srcDel, local.settingsTs, local.sourcesTs], [{ timeout: 40 }, { 'custom-a': 50 }, [['custom-b', 60]], 40, 60]);
+  assert.deepEqual(local.sources, [cleanSource(custom('custom-a'))]);
+  // Kayıttan bozuk (nesne olmayan) gelen harita ve liste de yenisiyle değiştirilir.
+  for (const junk of [[], 'x', 7, null]) {
+    const d = freshLocal({ keyTs: junk, srcTs: junk, srcDel: junk });
+    mergeSnapshot(d, wire(snap), { now: NOW });
+    assert.deepEqual([d.keyTs, d.srcTs, d.srcDel], [{ timeout: 40 }, { 'custom-a': 50 }, [['custom-b', 60]]], JSON.stringify(junk));
+  }
+});
+
+test('K21: ayar ve liste damgası geriye gitmez; alınan en yeni değişikliğin anına ilerler', () => {
+  const pull = (local, snap) => mergeSnapshot(local, { v: 1, ts: NOW, ...snap }, { now: NOW });
+  // Yerel damga daha yeni (başka bir ayar / kaynak sonradan değişmiş): daha eski bir değişiklik alınsa da yerinde kalır.
+  const A = freshLocal({ settingsTs: 900, sourcesTs: 900 });
+  assert.deepEqual(pull(A, { settings: { timeout: 5000 }, keyTs: { timeout: 500 }, sources: [custom('custom-a')], srcTs: { 'custom-a': 500 } }), { ...NOTHING, settings: true, sources: true });
+  assert.deepEqual([A.keyTs, A.settingsTs, A.srcTs, A.sourcesTs], [{ timeout: 500 }, 900, { 'custom-a': 500 }, 900]);
+  // Yeni kaynak, değişen seçim ve silme kaydı: her biri tek başına liste damgasını ilerletir.
+  const B = freshLocal({ sourcesTs: 100 });
+  pull(B, { sources: [custom('custom-a')], srcTs: { 'custom-a': 500 } });
+  assert.equal(B.sourcesTs, 500);
+  pull(B, { sources: [{ id: 'fpl', enabled: false }], srcTs: { fpl: 600 } });
+  assert.equal(B.sourcesTs, 600);
+  pull(B, { srcDel: [['custom-yok', 700]] });
+  assert.equal(B.sourcesTs, 700);
+  // Damgasız (hiç değiştirilmemiş sayılan) yeni kaynak alınır ama damga haritasına girmez.
+  pull(B, { sources: [custom('custom-u')], srcTs: {} });
+  assert.deepEqual([B.sources[0].id, B.srcTs, B.sourcesTs], ['custom-u', { 'custom-a': 500, fpl: 600 }, 700]);
+});
+
+test('K21: silme kaydı kaynağın özetteki hâlinden eski değilse kaynak alınmaz; silindikten sonra düzenlenmiş hâli alınır', () => {
+  const snapOf = (srcAt, delAt) => ({ v: 1, ts: NOW, sources: [custom('custom-x')], srcTs: { 'custom-x': srcAt }, srcDel: delAt ? [['custom-x', delAt]] : [] });
+  const customs = (d) => d.sources.filter((s) => s.custom).map((s) => s.id);
+  // Gönderenin kendi kaydı: daha yeni ya da aynı andaysa kaynak onda silinmiştir (kayıt her durumda saklanır).
+  for (const [srcAt, delAt, want] of [[100, 200, []], [200, 200, []], [300, 200, ['custom-x']]]) {
+    const local = freshLocal();
+    assert.equal(mergeSnapshot(local, snapOf(srcAt, delAt), { now: NOW }).sources, want.length > 0, `${srcAt}/${delAt}`);
+    assert.deepEqual([customs(local), local.srcDel], [want, [['custom-x', 200]]], `${srcAt}/${delAt}`);
+  }
+  // Bu cihazın kaydı: aynı andaki hâl geri gelmez, sonradan düzenlenmiş hâl gelir.
+  for (const [srcAt, want] of [[499, []], [500, []], [501, ['custom-x']]]) {
+    const local = freshLocal({ srcDel: [['custom-x', 500]] });
+    mergeSnapshot(local, snapOf(srcAt), { now: NOW });
+    assert.deepEqual(customs(local), want, String(srcAt));
+  }
+});
+
+test('K21: silme kaydı hazır kaynağı silmez; düzenlemeyle aynı andaki silme kaynağı silmez; eski silme kaydı yenisinin yerini almaz', () => {
+  const local = freshLocal({ sources: [custom('custom-a'), ...toggle(defaults(), 'monosans', true)], srcTs: { 'custom-a': 100, monosans: 50 }, srcDel: [['custom-z', 200]] });
+  const r = mergeSnapshot(local, { v: 1, ts: NOW, srcDel: [['monosans', 900], ['fpl', 900], ['custom-a', 100], ['custom-z', 150]] }, { now: NOW });
+  assert.equal(r.sources, false);
+  assert.deepEqual(local.sources.map((s) => s.id), ['custom-a', ...DEFAULT_SOURCES.map((s) => s.id)]);
+  assert.deepEqual([local.sources.find((s) => s.id === 'monosans').enabled, local.srcTs['custom-a'], local.srcTs.monosans], [true, 100, 50]);
+  assert.deepEqual(local.srcDel.find((d) => d[0] === 'custom-z'), ['custom-z', 200]);
+  // Bir milisaniye sonraki silme geçerlidir.
+  assert.equal(mergeSnapshot(local, { v: 1, ts: NOW, srcDel: [['custom-a', 101]] }, { now: NOW }).sources, true);
+  assert.deepEqual(local.sources.map((s) => s.id), DEFAULT_SOURCES.map((s) => s.id));
+});
+
+test('K21: hazır kaynağın tür seçimi de damgası yeni olandan alınır; seçim kaldırılınca alan da kalkar', () => {
+  const def = DEFAULT_SOURCES.find((s) => s.id === 'monosans');
+  const local = freshLocal({ sources: defaults().map((s) => (s.id === 'monosans' ? { ...s, lastFetch: 7 } : s)) });
+  const mono = () => local.sources.find((s) => s.id === 'monosans');
+  const pull = (sel, at) => mergeSnapshot(local, { v: 1, ts: NOW, sources: [{ id: 'monosans', ...sel }], srcTs: { monosans: at } }, { now: NOW }).sources;
+  assert.ok(pull({ enabled: true, types: ['socks5'] }, 10));
+  assert.deepEqual(mono(), { ...def, enabled: true, types: ['socks5'], lastFetch: 7 }); // adı, adresleri ve istatistiği yerinde
+  assert.ok(pull({ enabled: true, types: ['http', 'socks4'] }, 20));
+  assert.deepEqual(mono().types, ['http', 'socks4']);
+  assert.equal(pull({ enabled: false, types: ['socks5'] }, 15), false); // daha eski seçim
+  assert.ok(pull({ enabled: true }, 30));
+  assert.deepEqual(mono(), { ...def, enabled: true, lastFetch: 7 });
+});
+
+test('K21: uzaktan yenilenen kullanıcı kaynağı gelen hâlini alır (kaldırılan tür seçimi burada da kalkar); bu cihazın indirme istatistikleri ve süren indirmenin sayaçları korunur', () => {
+  const stats = { lastFetch: 9, lastCount: 5, lastNew: 1, lastRemoved: 2, error: 'timeout', failed: 3, stat: { count: 1 } };
+  const local = freshLocal({ sources: [{ ...custom('custom-a', { types: ['http'], autoTypes: ['socks5'], mine: true }), ...stats }, ...defaults()], srcTs: { 'custom-a': 5 } });
+  const remote = { ...custom('custom-a', { name: 'Yeni ad' }), lastFetch: 1, lastCount: 1, lastNew: 7, lastRemoved: 7, error: 'x', failed: 9, stat: {} };
+  assert.ok(mergeSnapshot(local, { v: 1, ts: NOW, sources: [remote], srcTs: { 'custom-a': 9 } }, { now: NOW }).sources);
+  assert.deepEqual(local.sources[0], { ...cleanSource(remote), ...stats });
+  assert.deepEqual(['types' in local.sources[0], 'autoTypes' in local.sources[0], local.sources[0].mine], [false, false, false]);
+});
+
+test('özet: bozuk yerel kaynak girmez; damga haritaları yalnızca özetteki ayar ve kaynakları adlandırır; silme kayıtları temizlenir', (t) => {
+  t.mock.method(Date, 'now', () => NOW);
+  const broken = { id: 'custom-bozuk', custom: true, name: 'x', enabled: true, feeds: [{ type: 'http', url: 'ftp://ornek.com/l.txt' }] };
+  const st = {
+    proxies: [], device: 'devA', settings: sanitizeSettings({ timeout: 5000, driveClientId: 'kimlik' }), settingsTs: 10,
+    keyTs: { timeout: 50, driveClientId: 60, syncChrome: 70, evil: 80, lang: 0, concurrency: 'x' },
+    sources: [custom('custom-a'), broken, null, ...defaults()], sourcesTs: 10,
+    srcTs: { 'custom-a': 30, 'custom-bozuk': 99, 'custom-yok': 99, fpl: 0 },
+    srcDel: [['custom-old', 40], ['custom-old', 90], 'bozuk', ['__proto__', 95], ['custom-z', 'x']],
+  };
+  const snap = buildSnapshot(st, 10);
+  assert.deepEqual([snap.v, snap.device, snap.ts], [1, 'devA', NOW]);
+  // Özet ayarların kopyasından kurulur: cihazda kalan ayarlar özete girmez ama cihazın kendi ayarlarından da silinmez.
+  assert.deepEqual([snap.settings, st.settings], [synced(st.settings), sanitizeSettings({ timeout: 5000, driveClientId: 'kimlik' })]);
+  assert.deepEqual(snap.sources.map((s) => s.id), ['custom-a', ...DEFAULT_SOURCES.map((s) => s.id)]);
+  assert.deepEqual([snap.keyTs, snap.srcTs, snap.srcDel], [{ timeout: 50 }, { 'custom-a': 30 }, [['custom-old', 90]]]);
+  // Eski sürümlerin baktığı tek damga, özete giren en yeni değişikliğin anıdır: cihazda kalan ayarın ya da özete
+  // girmeyen kaynağın damgası onu ilerletmez (ilerletseydi eski cihaz bütün ayarlarını bu özetle değiştirirdi).
+  assert.deepEqual([snap.settingsTs, snap.sourcesTs], [50, 90]);
+  assert.equal(buildSnapshot({ ...st, srcTs: { 'custom-a': 95 } }, 10).sourcesTs, 95);
+  // Geçersiz tek damga 0 sayılır (özete NaN yazılmaz).
+  for (const bad of [undefined, null, NaN, '5', -1, Infinity]) {
+    const s = buildSnapshot({ ...st, settingsTs: bad, sourcesTs: bad, keyTs: {}, srcTs: {}, srcDel: [] }, 10);
+    assert.deepEqual([s.settingsTs, s.sourcesTs], [0, 0], String(bad));
+  }
+  // Damga haritası olmayan (ya da nesne olmayan) durumun özeti eski sürümün biçimindedir: alıcı tek damgaya bakar.
+  for (const [maps, dels] of [[undefined, undefined], [null, null], [[], {}], ['x', 'x'], [7, 7]]) {
+    const s = buildSnapshot({ ...st, keyTs: maps, srcTs: maps, srcDel: dels }, 10);
+    assert.deepEqual(Object.keys(s), ['v', 'ts', 'device', 'settings', 'settingsTs', 'sources', 'sourcesTs', 'proxies'], String(maps));
+    assert.deepEqual([s.settingsTs, s.sourcesTs], [10, 10]);
+  }
+});
+
+test('K21: stampSettings yalnızca verilen ayarlara bakar; önceki ya da yeni ayarlar yoksa hata vermez', () => {
+  const s0 = sanitizeSettings();
+  // Yeni nesnede olmayan ayar "değişti" sayılmaz.
+  assert.deepEqual(stampSettings(s0, { timeout: 9000, lang: s0.lang }, { geo: 5 }, 100), { keyTs: { geo: 5, timeout: 100 }, changed: true });
+  for (const none of [{}, null, undefined]) assert.deepEqual(stampSettings(s0, none, { geo: 5 }, 100), { keyTs: { geo: 5 }, changed: false });
+  // Önceki ayarlar yoksa verilen her ayar yenidir (cihaza özgü olanlar yine damgalanmaz).
+  assert.deepEqual(stampSettings(undefined, s0, undefined, 100), { keyTs: Object.fromEntries(Object.keys(synced(s0)).map((k) => [k, 100])), changed: true });
+});
+
+test('K21: stampSources: listeden çıkan hazır kaynak için silme kaydı tutulmaz; tek değişiklik bir silme olsa da bildirilir; silme kaydının anı geriye gitmez', () => {
+  const prev = [custom('custom-a'), custom('custom-b'), ...defaults()];
+  const srcTs = { 'custom-a': 1, 'custom-b': 2, fpl: 3, monosans: 4 };
+  // Hazır kaynak her cihazın kendi listesindedir: yokluğu silme değildir, seçiminin damgası da kalır.
+  const r1 = stampSources(prev, defaults().filter((s) => s.id !== 'monosans'), srcTs, [['custom-b', 500]], 100);
+  assert.deepEqual(r1, { srcTs: { fpl: 3, monosans: 4 }, srcDel: [['custom-b', 500], ['custom-a', 100]], changed: true });
+  assert.deepEqual(stampSources(prev, prev.slice(1), srcTs, [], 100), { srcTs: { 'custom-b': 2, fpl: 3, monosans: 4 }, srcDel: [['custom-a', 100]], changed: true });
+  // Önceki ya da yeni liste yoksa hata vermez.
+  assert.deepEqual(stampSources(undefined, [custom('custom-a')], undefined, undefined, 100), { srcTs: { 'custom-a': 100 }, srcDel: [], changed: true });
+  assert.deepEqual(stampSources([custom('custom-a'), ...defaults()], null, { 'custom-a': 1 }, [], 100), { srcTs: {}, srcDel: [['custom-a', 100]], changed: true });
+});
+
+test('K21: initSyncMeta eksik ya da bozuk kayıtta boş haritalar verir; kayıtta olmayan ayar, tanınmayan hazır kaynak ve hazır kaynak kimliğini taşıyan kullanıcı kaynağı damgalanmaz', () => {
+  for (const args of [[], [{}], [{ settings: null, sources: null }], [{ settings: 'x', sources: 'x', settingsTs: 'x', sourcesTs: {} }], [{ settings: [], sources: {} }]]) {
+    assert.deepEqual(initSyncMeta(...args), { keyTs: {}, srcTs: {} }, JSON.stringify(args));
+  }
+  // Kayıtta yalnızca bir kısmı olan ayarların gerisi varsayılan sayılır.
+  assert.deepEqual(initSyncMeta({ settings: { timeout: 5000, lang: 'auto', evil: 1 }, settingsTs: 500 }).keyTs, { timeout: 500 });
+  const sources = [custom('custom-a'), custom('monosans'), { id: 'bilinmeyen', enabled: true }, { id: 'fpl', enabled: false }];
+  assert.deepEqual(initSyncMeta({ sources, sourcesTs: 700 }).srcTs, { 'custom-a': 700, fpl: 700 });
+  // Haritalardan yalnızca biri eksikse öbürü aynen döner.
+  const keyTs = { lang: 9 };
+  assert.ok(initSyncMeta({ sources, sourcesTs: 700, keyTs }).keyTs === keyTs);
+});
+
+test('saat verilmezse şimdiki an kullanılır: düzeltmede geçmişteki damga yerinde kalır, yeni değişiklik şimdiyle damgalanır', (t) => {
+  t.mock.method(Date, 'now', () => NOW);
+  // Arka plan, damga düzeltmesini saat vermeden çağırır.
+  const local = freshLocal({ settingsTs: NOW - 1000, sourcesTs: NOW + YEAR });
+  assert.deepEqual(clampLocalStamps(local), { ids: [], meta: true });
+  assert.deepEqual([local.settingsTs, local.sourcesTs], [NOW - 1000, NOW]);
+  assert.deepEqual([clampTs(NOW - 1000), clampTs(NOW + YEAR)], [NOW - 1000, NOW + MIN5]);
+  assert.equal(stampSettings({ timeout: 1 }, { timeout: 2 }, {}).keyTs.timeout, NOW);
+  const r = stampSources([custom('custom-a')], [custom('custom-b')], {}, []);
+  assert.deepEqual([r.srcTs, r.srcDel], [{ 'custom-b': NOW }, [['custom-a', NOW]]]);
+});
+
+// ---------------------------------------------------------------- K49: liste ve silme kaydı sınırları
+
+test('K49: liste doluyken gelen yeni satır atlanır; ardından gelen bilinen kaydın test sonucu yine alınır', () => {
+  const local = freshLocal({ proxies: new Map([px({ host: '1.1.1.1' }), px({ host: '1.1.1.2', lastCheck: NOW - 600e3, latency: 500 })].map((p) => [p.id, p])) });
+  const newer = ['h', '1.1.1.2', 80, 'a', 'e', 1, 300, 111, 'DE', '', Math.round(NOW / 60000), 1, 0, 0, 0, 's'];
+  const r = mergeSnapshot(local, { v: 1, ts: NOW, proxies: [row('2.2.2.1'), newer, row('2.2.2.2')] }, { maxProxies: 2 });
+  assert.deepEqual([r.added, r.updated, local.proxies.size, local.proxies.get('http://1.1.1.2:80').latency], [[], ['http://1.1.1.2:80'], 2, 111]);
+});
+
+test('K49: bir özetin silme kayıtlarından ilk 200\'ü okunur; birleştirmeden sonra en yeni 200 kayıt saklanır', () => {
+  const old = Array.from({ length: 150 }, (_, i) => [`custom-eski${i}`, 150 - i]);
+  const fresh = Array.from({ length: 200 }, (_, i) => [`custom-yeni${i}`, 2000 - i]);
+  // Gönderen en çok 200 kayıt yollar: 201. kayıt okunmaz, adını taşıdığı kaynak da silinmez.
+  const A = freshLocal({ sources: [custom('custom-a'), ...defaults()], srcTs: { 'custom-a': 5 }, srcDel: wire(old) });
+  assert.equal(mergeSnapshot(A, { v: 1, ts: NOW, srcDel: [...fresh, ['custom-a', 5000]] }, { now: NOW }).sources, false);
+  assert.ok(A.sources.some((s) => s.id === 'custom-a'));
+  assert.deepEqual(A.srcDel, fresh); // 350 kayıttan en yeni 200'ü, yeniden eskiye
+  const B = freshLocal({ srcDel: wire(old) });
+  mergeSnapshot(B, { v: 1, ts: NOW, srcDel: fresh.slice(0, 120) }, { now: NOW });
+  assert.deepEqual(B.srcDel, [...fresh.slice(0, 120), ...old.slice(0, 80)]);
+});
+
+// ---------------------------------------------------------------- storage.sync paketi
+
+// Tarayıcının sınırları (QUOTA_BYTES_PER_ITEM, QUOTA_BYTES); bir öğenin boyutu anahtarı + JSON değeridir.
+const ITEM_QUOTA = 8192;
+const TOTAL_QUOTA = 102400;
+const stored = (items) => Object.entries(items).map(([k, v]) => k.length + JSON.stringify(v).length);
+const sum = (list) => list.reduce((a, b) => a + b, 0);
+// Sıkıştırılmış veri için bütçe: toplam sınırdan, anahtarlar ve meta kaydı için 500 bayt pay düşülür.
+const BUDGET = SYNC_TOTAL_BYTES - 500;
+
+test('storage.sync paketi: meta kaydı ya da bir parça eksikse özet yok sayılır; eski yazımdan kalan fazladan parçalar okunmaz', async () => {
+  const snap = { v: 1, ts: NOW, device: 'devA', proxies: [row('8.8.4.4')] };
+  const data = await compress(snap);
+  const items = { pxs_meta: { parts: 3 }, pxs_0: data.slice(0, 20), pxs_1: data.slice(20, 40), pxs_2: data.slice(40) };
+  assert.deepEqual(await unpackFromChromeSync(items), snap);
+  // Henüz hiç yazılmamış: meta yok ya da parça sayısı yok.
+  for (const all of [{}, { pxs_0: data }, { pxs_meta: null, pxs_0: data }, { pxs_meta: {}, pxs_0: data }, { pxs_meta: { parts: 0 }, pxs_0: data }]) {
+    assert.equal(await unpackFromChromeSync(all), null, JSON.stringify(all.pxs_meta));
+  }
+  // Yazım yarıda kalmış: bir parça yok ya da metin değil.
+  for (const k of ['pxs_0', 'pxs_1', 'pxs_2']) {
+    const { [k]: gone, ...rest } = items;
+    assert.deepEqual([await unpackFromChromeSync(rest), await unpackFromChromeSync({ ...items, [k]: 7 })], [null, null], k);
+  }
+  // Yeni paket yazıldıktan sonra, eskisinin fazladan parçaları silinene kadar yerinde durur.
+  assert.deepEqual(await unpackFromChromeSync({ ...items, pxs_3: 'eski', pxs_4: data }), snap);
+});
+
+test('storage.sync paketi: meta kaydı ve dönüş değeri yazılan özeti anlatır; proxy sınırı verilmezse 2000\'dir', async () => {
+  const list = Array.from({ length: 40 }, (_, i) => px({ host: `7.7.7.${i + 1}`, sslMs: 100 + i, status: i < 30 ? 'alive' : 'dead' }));
+  const packed = await packForChromeSync(state(list));
+  const { pxs_meta: meta, ...parts } = packed.items;
+  const back = await unpackFromChromeSync(packed.items);
+  // Sayı, sınır değil yazılan satır sayısıdır; bytes sıkıştırılmış verinin (parçaların toplamının) uzunluğudur.
+  assert.deepEqual([back.proxies.length, back.device, Object.keys(parts)], [30, 'devA', ['pxs_0']]);
+  assert.deepEqual(meta, { ts: back.ts, device: 'devA', parts: 1, count: 30 });
+  assert.deepEqual([packed.count, packed.ts, packed.bytes], [30, back.ts, parts.pxs_0.length]);
+  // Sınır verilirse en iyi o kadar proxy yazılır (sığan liste kısaltılmaz).
+  const ten = await packForChromeSync(state(list), 10);
+  assert.deepEqual([ten.count, (await unpackFromChromeSync(ten.items)).proxies.map((r) => r[6])], [10, [100, 101, 102, 103, 104, 105, 106, 107, 108, 109]]);
+  const many = Array.from({ length: 2100 }, (_, i) => px({ host: `7.${(i >> 8) + 1}.7.${i & 255}`, sslMs: i }));
+  const big = await packForChromeSync(state(many));
+  assert.deepEqual([big.count, big.items.pxs_meta.count, big.bytes < BUDGET], [2000, 2000, true]);
+});
+
+test('storage.sync paketi sığmayınca proxy listesi her adımda dörtte bir kısaltılır: favoriler ve kendi proxy\'lerim kalır, en yavaşlar çıkar; öğe ve toplam sınırları aşılmaz', async (t) => {
+  t.mock.method(Date, 'now', () => NOW); // özet anı sabit: aynı liste her seferinde aynı boyuta sıkışır
+  const N = 9000;
+  // 7919 ile 9000 aralarında asaldır: HTTPS süreleri 0…8999'un karışık bir sıralamasıdır.
+  const list = Array.from({ length: N }, (_, i) => px({ host: `11.${i >> 16}.${(i >> 8) & 255}.${i & 255}`, port: 1000 + i, sslMs: (i * 7919) % N, latency: i, country: 'US', city: 'Ashburn' + (i % 97) }));
+  // Listenin sonunda: ölçümü olmayan favoriler ve kendi proxy'lerim (kimlik bilgileriyle).
+  const own = Array.from({ length: 30 }, (_, i) => px({ host: `12.0.0.${i + 1}`, status: i % 2 ? 'dead' : 'new', ssl: null, sslMs: null, latency: null, ...(i % 2 ? { fav: true } : { mine: true, user: 'bob', pass: 'pw' + i }) }));
+  const st = state([...list, ...own]);
+  const steps = [N + own.length];
+  while (steps.at(-1) > 50) steps.push(Math.floor(steps.at(-1) * 0.75));
+  const packed = await packForChromeSync(st, steps[0]);
+  const at = steps.indexOf(packed.count);
+  assert.ok(at > 0, `kalan proxy: ${packed.count}`);
+  // Sığan en büyük adım: bir önceki adım bütçeyi aşıyordu.
+  assert.ok(packed.bytes <= BUDGET && (await compress(buildSnapshot(st, steps[at - 1]))).length > BUDGET, `${packed.bytes} bayt`);
+  const { pxs_meta: meta, ...parts } = packed.items;
+  assert.deepEqual(meta, { ts: NOW, device: 'devA', parts: Object.keys(parts).length, count: packed.count });
+  assert.deepEqual([packed.bytes, packed.ts], [sum(Object.values(parts).map((p) => p.length)), NOW]);
+  // Son parça dışındakiler tam doludur; hiçbir öğe ve toplam, eklentinin ve tarayıcının sınırını aşmaz.
+  assert.ok(Object.values(parts).slice(0, -1).every((p) => p.length === SYNC_ITEM_BYTES));
+  assert.ok(stored(packed.items).every((n) => n <= ITEM_QUOTA) && sum(stored(packed.items)) <= SYNC_TOTAL_BYTES);
+  assert.ok(SYNC_TOTAL_BYTES <= TOTAL_QUOTA && 'pxs_99'.length + SYNC_ITEM_BYTES + 2 <= ITEM_QUOTA);
+  const back = await unpackFromChromeSync(packed.items);
+  assert.deepEqual(back.proxies.slice(0, own.length).map((r) => r[1]), own.map((p) => p.host));
+  assert.deepEqual(back.proxies.slice(own.length).map((r) => r[6]), Array.from({ length: packed.count - own.length }, (_, i) => i));
+});
+
+// Sıkıştırma yerine birebir kopya: paketin boyutu bayt bayt hesaplanabilsin (gzip çıktısının boyutu öngörülemez).
+class Copy extends TransformStream {
+  constructor() {
+    super(); // biçim adı ('gzip') TransformStream'e geçmemeli
+  }
+}
+
+test('storage.sync paketi: veri bütçeye tam sığıyorsa liste kısaltılmaz, bir bayt fazlasında kısaltılır; liste 50 proxy\'ye ya da altına inince kısaltma durur', async (t) => {
+  t.mock.method(Date, 'now', () => NOW);
+  const gzip = globalThis.CompressionStream;
+  globalThis.CompressionStream = Copy;
+  t.after(() => (globalThis.CompressionStream = gzip));
+  const N = 1000;
+  const list = Array.from({ length: N }, (_, i) => px({ host: `13.0.${i >> 8}.${i & 255}`, sslMs: i }));
+  const st = (pad) => state(list, { settings: { judgeUrl: 'http://judge.example/' + 'x'.repeat(pad) } });
+  // base64, her 3 baytı 4 karaktere çevirir: dolgu, özeti tam bütçe kadar karaktere kodlanacak boya getirir.
+  const pad = (BUDGET / 4) * 3 - Buffer.byteLength(JSON.stringify(buildSnapshot(st(0), N)));
+  const exact = await packForChromeSync(st(pad), N);
+  assert.deepEqual([exact.bytes, exact.count], [BUDGET, N]);
+  // Pay bunun içindir: tam bütçedeki paket, anahtarları ve meta kaydıyla birlikte toplam sınırı aşmaz.
+  assert.ok(sum(stored(exact.items)) <= SYNC_TOTAL_BYTES, `toplam ${sum(stored(exact.items))}`);
+  const over = await packForChromeSync(st(pad + 1), N);
+  assert.deepEqual([over.count, over.bytes < BUDGET], [750, true]);
+  // Ayarlar tek başına bütçeyi aşıyor: liste 50'ye ya da altına inince paket olduğu gibi döner; bytes
+  // sığmadığını gösterir (yazma hatasını çağıran bildirir).
+  const huge = st(120000);
+  for (const [max, want] of [[200, 47], [67, 50], [66, 49], [50, 50], [30, 30], [undefined, 46]]) {
+    const p = await packForChromeSync(huge, max);
+    assert.deepEqual([p.count, p.items.pxs_meta.count, p.bytes > BUDGET], [want, want, true], `sınır ${max}`);
+    assert.ok(stored(p.items).every((n) => n <= ITEM_QUOTA));
+  }
 });
 
 // ---------------------------------------------------------------- K23: Drive dosyası
