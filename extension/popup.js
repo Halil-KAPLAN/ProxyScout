@@ -81,10 +81,8 @@ function renderCard() {
   $('#rtcNote').hidden = !on || hideRtc || !!store.settings.webrtcProtect || typeof RTCPeerConnection === 'undefined';
 }
 
-// Kartın altındaki uyarılar, yalnızca bağlıyken. Gizli / özel pencereler: eklentiye orada izin verilmediyse proxy'den
-// geçmezler (bkz. lib/platform.js incognitoAllowed); izin tarayıcının eklenti sayfasından verildiği için sayfa yeniden
-// görünür olduğunda ya da odaklandığında yeniden sorulur. WebRTC: koruma kapalıysa siteler gerçek IP'yi görebilir;
-// satır Ayarlar'ı açar, × ile kalıcı olarak gizlenir.
+// Kartın altındaki uyarılar, yalnızca bağlıyken: gizli pencere izni yoksa (bkz. lib/platform.js; sayfa yeniden
+// görününce yeniden sorulur) ve WebRTC koruması kapalıysa (satır Ayarlar'ı açar, × ile kalıcı olarak gizlenir).
 let privateOk = true;
 function checkPrivate() {
   incognitoAllowed().then((ok) => {
@@ -209,10 +207,8 @@ function activate(id) {
   else connectWithFeedback(store, p, render);
 }
 
-// Basış ile bırakış arasında liste yeniden kurulursa basılan düğüm belgeden çıkar. Chrome o durumda click olayını
-// hiç göndermez (156'da ölçüldü); dokunmatikte ise tıklama o an parmağın altındaki yeni düğüme gelebilir. Bu yüzden
-// basılan öğenin kimliği pointerdown'da saklanır: düğümü değiştirilmişse, 700 ms içinde ve yerinden oynamadan gelen
-// bırakış (pointerup) o proxy'ye tıklama sayılır, ardından gelebilecek click yok sayılır.
+// Basış ile bırakış arasında liste yeniden kurulursa Chrome click olayını göndermez: basılan öğenin kimliği
+// pointerdown'da saklanır, 700 ms içinde ve yerinden oynamadan gelen bırakış o proxy'ye tıklama sayılır.
 let pressed = null;
 let clickMuteUntil = 0;
 $('#list').addEventListener('pointerdown', (e) => {

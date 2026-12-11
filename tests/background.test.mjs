@@ -1,31 +1,7 @@
-// Arka plan servisi (extension/background.js) testleri: node --test tests/background.test.mjs
-// Gerçek background.js sahte bir tarayıcıda çalıştırılır (tests/helpers/chrome-mock.mjs: chrome.* API'si, sahte ağ,
-// sanal saat). Her test, koruduğu denetim bulgusunun numarasıyla başlar ve kullanıcının göreceği sonucu doğrular:
-//  K2  kuruluma özel anahtar isteklerin adresinde cihazdan çıkıyordu
-//  K4  PAC hata verince / ayar yazılamayınca / ayar başkasının denetimindeyken "bağlandı" deniyor, trafik doğrudan çıkıyordu
-//  K5  proxy giriş isteği: liste yüklenmeden yanıtlanıyor, tanınmayan her proxy'nin isteği iptal ediliyordu
-//  K6/K7  uzak yanıtın gövdesi olduğu gibi sonuca ve kayda giriyor; bozuk tek kayıt init'i ve rozeti düşürüyordu
-//  K8  sınırsız liste gövdesi ve sınırsız liste
-//  K11/K12  senkron isteği sürerken geleni düşürülüyor; alarmlar ve açılış alması her uyanışta yineleniyordu
-//  K13/K14/K33  canlılık kontrolü: araya giren kullanıcı işlemini eziyor, ağ kesilince ya da tek hatada ölü
-//      işaretliyor, bozuk rotayı zayıf kontrolle yeşile çeviriyor, hata olayıyla 5 saniyede bir yineleniyordu
-//  K15  bağlı proxy siliniyor, trafik sessizce doğrudan çıkıyordu
-//  K16  ayarın denetimi bağlıyken kaybedilince fark edilmiyor, geri gelince rota doğrulanmadan yeşile dönüyordu
-//  K17/K18/K20/K40  Durdur ve iş akışı hataları
-//  K19  site testi haritası portlu sitelerde işlemiyor, kullanıcının açık sekmeleri denenen proxy'lerden geçiyordu
-//  K25  şifreler ve "Benim proxy'lerim" adresleri sorulmadan senkrona yazılıyor, senkron kapatılınca kopya kalıyordu
-//  K35  "Benim proxy'lerim" liste adresi (müşteri anahtarı) bağlı proxy'den geçiyordu
-//  K36  Firefox dinleyicisi hata verince istek tarayıcının kendi rotasına düşüyordu
-//  K43  1.2.7'nin adreslerde açıkta gitmiş işaret anahtarı yükseltmeden sonra da geçerli kalıyordu
-//  K44  listelerden gelmiş özel ağ adresli kayıtlar saklanıp yoklanıyordu
-//  K45  uzun süren canlılık kontrolünün / senkronun ortasında servis çalışanı boşta sayılıp sonlandırılıyordu
-//  K46  test sunucusuna doğrudan ulaşılamayınca ölen bağlı proxy hiç fark edilmiyordu
-//  K47  otomatik geçiş, HTTPS taşımayan adayı doğrulamadan bağlayıp bağlı gösteriyordu
-//  K49  elle içe aktarma ve senkron, liste sınırını aşabiliyordu
-//  K50  ayar kaydı senkron sırasını bekliyor, başka cihazdan gelen değişiklik süren senkronla iç içe işleniyordu
-//  K51  Durdur hazırlıkta işlemiyor; denetim ya da harita iş sürerken kaybedilince sonuçlar yanlış yazılıyordu
-//  K52  depolama açılışta bir kez okunamayınca eklenti o oturumda hiç çalışmıyordu
-// Buradaki bir test kırılıyorsa testi değil kodu düzeltin: her biri denetimde bulunan gerçek bir hatayı tutuyor.
+// Arka plan servisinin (extension/background.js) testleri, sahte tarayıcıda (tests/helpers/chrome-mock.mjs).
+
+// Her test koruduğu denetim bulgusunun numarasıyla başlar (bkz. docs/SECURITY.md) ve kullanıcının göreceği sonucu
+// doğrular. Bir test kırılıyorsa testi değil kodu düzeltin.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';

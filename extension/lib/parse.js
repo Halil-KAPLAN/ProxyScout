@@ -55,10 +55,7 @@ function decode(s) {
 }
 
 // Her türlü metinden (düz liste, HTML tablo, "socks5://ip:port", "ip:port:ülke") IPv4:port çiftlerini çıkarır.
-// Kullanıcı adı (en çok 64) ve şifre (en çok 128 karakter) sınırlıdır ve yalnızca bir sözcüğün başında (satır başı,
-// boşluk, "//", tırnak, ">" ardından) aranır: sınırsızken ifade, uzun tek bir satırda her konumdan satır sonuna kadar
-// tarıyordu (karesel süre; yarım MB'lik tek satırlı bir yanıt arka planı dakikalarca kilitliyordu).
-// İfade değişirse süre doğrusal kalmalı; tests/parse.test.mjs'de ölçülür.
+// Kullanıcı adı / şifre sınırlıdır ve yalnızca sözcük başında aranır: süre doğrusal kalmalı (tests/parse.test.mjs).
 const LIST_RE = /(?:\b(https?|socks4a?|socks5h?|socks):\/\/)?(?:(?<![^\s@\/<>"'])([^\s:@\/<>"']{1,64}):([^\s@\/<>"']{0,128})@)?\b((?:\d{1,3}\.){3}\d{1,3})(?:\s*:\s*|\s*<\/td>\s*<td[^>]*>\s*|[ \t]+)(\d{2,5})\b/gi;
 
 export function parseProxyList(text, sourceType = 'http') {

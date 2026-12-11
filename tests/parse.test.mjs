@@ -1,7 +1,4 @@
-// Liste ayrıştırıcısının (lib/parse.js) güvenlik denetimi testleri (bulgular K8, K9, K32 ve bağlantılı düzeltmeler):
-// indirilen metin güvenilmezdir. Ayrıştırma her girdide doğrusal sürede bitmeli ve hata vermemeli; herkese açık bir
-// liste tarayıcıyı kullanıcının kendi bilgisayarına ya da ağına yöneltememeli; elle girilen adres tek anlamlı olmalı.
-// Buradaki bir test kırılıyorsa testi değil kodu düzeltin.
+// Liste ayrıştırıcısının (lib/parse.js) testleri: K8, K9, K32 (bkz. docs/SECURITY.md). Kırılan testi değil kodu düzeltin.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { TYPES, normalizeType, proxyId, parseProxyList, parseManualList, formatProxy, isPublicIPv4, validProxyHost } from '../extension/lib/parse.js';

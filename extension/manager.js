@@ -84,9 +84,8 @@ $('#btnMobileSettings').innerHTML = icon('gear');
 $('#appVersion').textContent = t('set.version', { v: chrome.runtime.getManifest().version });
 $('#rateLink').href = storeReviewUrl();
 
-// Değerlendirme notu: hiçbir pencere ya da bildirim açmaz. Eklenti en az 3 gündür kullanılıyor ve 10 kez başarıyla
-// bağlanılmışsa kenar çubuğunun altında tek satır, sönük bir bağlantı görünür. Tıklanınca ya da × ile bir daha çıkmaz.
-// (Ayarlar'daki "Mağazada değerlendir" bağlantısı ise hep oradadır.)
+// Değerlendirme notu: pencere ya da bildirim açmaz; en az 3 gün kullanım ve 10 başarılı bağlantıdan sonra kenar
+// çubuğunun altında tek satır görünür, tıklanınca ya da × ile bir daha çıkmaz.
 chrome.storage.local.get(['rateConnects', 'rateFirst', 'rateDone']).then((d) => {
   if (d.rateDone || (d.rateConnects || 0) < 10 || !d.rateFirst || Date.now() - d.rateFirst < 3 * 864e5) return;
   const el = $('#rateNote');
@@ -698,6 +697,7 @@ $('#mainToggle').addEventListener('change', async (e) => {
 $('#autoSwitch').addEventListener('change', (e) => run('setAutoSwitch', { value: e.target.checked }));
 $('#autoSwitchM').addEventListener('change', (e) => run('setAutoSwitch', { value: e.target.checked }));
 // ---------------------------------------------------------------- gizlilik kontrolü ("IP'mi göster")
+
 // Çıkış IP'si, WebRTC ve DNS sızıntısı tek pencerede. WebRTC için bir STUN sunucusuna sorulur: dönen genel IP
 // proxy'ninkinden farklıysa site de aynı yolla gerçek IP'yi görebilir.
 
@@ -732,9 +732,8 @@ async function webrtcIps(timeout = 4000) {
   return [...ips];
 }
 
-// Tarayıcının WebRTC ayarı proxy'den geçmeyen UDP'yi kapatıyor mu? (WebRTC koruması ya da başka bir eklenti/ayar.)
-// Chrome bu ayarı eklentinin kendi sayfalarına uygulamaz: buradaki deneme gerçek IP'yi yine görür, web siteleri görmez.
-// Bu yüzden ayar etkinse sonuç ayardan okunur. "privacy" izni yoksa chrome.privacy de yoktur → null.
+// Tarayıcının WebRTC ayarı proxy'den geçmeyen UDP'yi kapatıyor mu? Chrome ayarı eklentinin kendi sayfalarına
+// uygulamaz, bu yüzden ayar etkinse sonuç ayardan okunur. "privacy" izni yoksa chrome.privacy de yoktur → null.
 async function webrtcBlocked() {
   const pol = chrome.privacy?.network?.webRTCIPHandlingPolicy;
   if (!pol) return null;
@@ -865,9 +864,8 @@ function renderHeader() {
 }
 let sideHtml = '';
 
-// Gizli / özel pencereler: eklentiye orada izin verilmediyse o pencereler proxy'den geçmez (bkz. lib/platform.js
-// incognitoAllowed). İzin tarayıcının eklenti sayfasından verilir; bu sayfa yeniden görünür olduğunda ya da
-// odaklandığında yeniden sorulur.
+// Gizli / özel pencereler: eklentiye orada izin verilmediyse proxy'den geçmezler (bkz. lib/platform.js). İzin
+// tarayıcının eklenti sayfasından verilir; bu sayfa yeniden görünür olduğunda ya da odaklandığında yeniden sorulur.
 let privateOk = true;
 function checkPrivate() {
   incognitoAllowed().then((ok) => {
@@ -1287,9 +1285,8 @@ function renderSync() {
   renderCredsNote();
 }
 
-// Kullanıcı adı / şifreler ve "Benim proxy'lerim" liste adresleri (çoğunda sağlayıcı anahtarı vardır) yalnızca
-// "bunları da senkronla" seçeneği açıkken, Firefox'ta ayrıca "kimlik doğrulama bilgisi" veri izni verildiyse senkrona
-// yazılır. Senkron açık, böyle bir veri var ama yazılmıyorsa not nedenini ve nasıl açılacağını söyler.
+// Şifreler ve "Benim proxy'lerim" liste adresleri yalnızca seçenek açıkken (Firefox'ta veri izni de verildiyse)
+// senkrona yazılır. Senkron açık, böyle bir veri var ama yazılmıyorsa not nedenini ve nasıl açılacağını söyler.
 const hasCreds = () => [...store.proxies.values()].some((p) => p.user) || store.sources.some((s) => s?.mine);
 async function renderCredsNote() {
   const el = $('#syncCredsNote');

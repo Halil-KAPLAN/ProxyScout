@@ -6,9 +6,8 @@ import { readFileSync } from 'node:fs';
 import { buildPac, findProxy, toProxyInfo, shExpMatch, checkMarker, markDirect, directiveFor, httpsCheckHost, activeCheckHost, MARKER_TTL } from '../extension/lib/pac.js';
 import { firefoxManifest, GECKO_ID } from '../tools/build-zip.mjs';
 
-// Chrome'un PAC'ini ve Firefox'un findProxy'sini aynı istekle çalıştırıp sonuçları karşılaştırır. PAC çıplak bir
-// ortamda (hazır shExpMatch yok) ve Chrome'un yaptığı gibi çağrılır: alan adı köşeli parantezsiz, https/wss'de adres
-// olarak yalnızca "şema://alan-adı/". Firefox ise proxy.onRequest'te tam adresi görür.
+// Chrome'un PAC'ini ve Firefox'un findProxy'sini aynı istekle çalıştırıp karşılaştırır. PAC, Chrome'un yaptığı gibi
+// çağrılır: alan adı köşeli parantezsiz, https/wss'de adres yalnızca "şema://alan-adı/"; Firefox tam adresi görür.
 function both(cfg) {
   const ctx = vm.createContext({});
   vm.runInContext(buildPac(cfg), ctx);

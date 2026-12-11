@@ -76,9 +76,8 @@ async function init() {
   if ('token' in d) await step(() => chrome.storage.local.remove('token'));
   const stored = d.settings && typeof d.settings === 'object' && !Array.isArray(d.settings) ? d.settings : {};
   const sy = d.sync || {};
-  // 1.2.7'den yükseltme: şifre senkronu ayarı yoktu, şifreler her zaman senkronlanıyordu. Bu kurulum daha önce
-  // senkrona yazdıysa açık kalır (diğer cihazlar şifresiz kalmasın), hiç yazmadıysa kapalı başlar. Karar bir kez
-  // verilir ve kaydedilir (yalnızca bu anahtar eklenir; kayıtlı olmayan ayarlar varsayılanları izlemeye devam eder).
+  // 1.2.7'den yükseltme: daha önce senkrona yazmış kurulumda şifre senkronu açık kalır (diğer cihazlar şifresiz
+  // kalmasın), yazmamışsa kapalı başlar. Karar bir kez verilir ve kaydedilir.
   if (!Object.hasOwn(stored, 'syncCreds')) {
     stored.syncCreds = !!(sy.chrome?.lastPush || sy.drive?.lastPush);
     await step(() => chrome.storage.local.set({ settings: stored }));
@@ -89,9 +88,7 @@ async function init() {
   S.sources = mergeSources(d.sources);
   S.active = { ...S.active, ...(d.active || {}) };
   S.realIp = d.realIp || null;
-  // Bozuk kayıtlar (kimliği, türü ya da adresi metin olmayan) atılır, metin olmayan konum alanları silinir: eski sürüm
-  // uzak yanıtı olduğu gibi yazabiliyordu ve böyle bir kayıt rozeti, liste çizimini ve testleri hataya düşürüyordu.
-  // Eski sürümün listelerden aldığı özel ağ adresli kayıtlar da atılır (bkz. keepProxy); bağlı olunan kayıt kalır:
+  // Bozuk kayıtlar ve listelerden gelmiş özel ağ adresli kayıtlar atılır (bkz. keepProxy). Bağlı olunan kayıt kalır:
   // silinseydi bağlantı sessizce kapanır, trafik doğrudan çıkardı.
   let fixed = 0;
   let purged = 0;
@@ -200,9 +197,8 @@ function keepAwake() {
 const rnd = () => Math.random().toString(36).slice(2, 10);
 const fmt = (p) => `${p.host}:${p.port}`;
 
-// Zaman aşımlı fetch; gövdeyi de aynı süre içinde, en çok max bayt okur (sınırsız bir yanıt belleği doldurmasın,
-// ayrıştırıcıyı kilitlemesin); sınırda kesildiyse truncated. job verilirse istek o işin "Durdur" komutuyla iptal
-// edilir; iş dışındaki istekler (bağlantı doğrulaması, IP sorgusu, canlılık kontrolü) bundan etkilenmez.
+// Zaman aşımlı fetch; gövde aynı süre içinde, en çok max bayt okunur (sınırda kesildiyse truncated).
+// job verilirse istek yalnızca o işin "Durdur" komutuyla iptal edilir.
 async function fetchText(url, ms, { max = 1 << 20, ...opts } = {}, job) {
   const ctrl = new AbortController();
   job?.ctrls.add(ctrl);
@@ -403,9 +399,8 @@ if (IS_FIREFOX) {
   );
 }
 
-// WebRTC, proxy'yi atlayıp UDP ile gerçek IP'yi sitelere gösterebilir. Koruma açıksa ve proxy bağlıyken
-// tarayıcıya proxy'den geçmeyen UDP'yi kullanmamasını söyleriz; proxy kapanınca ayar tarayıcıya geri bırakılır.
-// chrome.privacy yalnızca kullanıcı isteğe bağlı "privacy" iznini verdiyse vardır.
+// Koruma açıksa ve proxy bağlıyken tarayıcı proxy'den geçmeyen UDP'yi (WebRTC) kullanmaz; proxy kapanınca ayar
+// geri bırakılır. chrome.privacy yalnızca isteğe bağlı "privacy" izni verildiyse vardır.
 let webrtcOn = null;
 async function applyWebrtc(on) {
   const pol = chrome.privacy?.network?.webRTCIPHandlingPolicy;
@@ -435,8 +430,7 @@ const onlyList = () => {
 };
 
 // newHostMap (site testi haritası) ve newDirectHosts (doğrudan istenecek alan adları) verilirse hatırlanır.
-// Dönüş: { ok, control, error }. ok = false: ayar yazılamadı (error: tarayıcının hata metni) ya da PAC yürürlükte
-// olmalıyken ayarın denetimi bu eklentide değil (başka bir eklenti, kurum ilkesi). Firefox'ta her zaman ok.
+// Dönüş { ok, control, error }; ok = false: ayar yazılamadı ya da denetimi bu eklentide değil. Firefox'ta hep ok.
 async function applyProxy(newHostMap, newDirectHosts) {
   if (newHostMap) hostMap = newHostMap;
   if (newDirectHosts) directHosts = newDirectHosts;
@@ -476,16 +470,14 @@ async function applyProxy(newHostMap, newDirectHosts) {
   return { ok: !error && !(want && lostControl(S.control)), control: S.control, error };
 }
 
-// Ayarın denetimi bu eklentide değil: başka bir eklenti ya da kurum ilkesi önde. Yalnızca tarayıcının açıkça bildirdiği
-// bu iki durum "denetim yok" sayılır; değeri hiç ya da başka biçimde bildiren bir tarayıcıda (ör. mobil) bağlantı
-// boş yere reddedilmesin.
+// Yalnızca tarayıcının açıkça bildirdiği bu iki durum "denetim yok" sayılır: değeri hiç ya da başka biçimde
+// bildiren tarayıcıda (ör. mobil) bağlantı boş yere reddedilmesin.
 function lostControl(c) {
   return c === 'controlled_by_other_extensions' || c === 'not_controllable';
 }
 
-// Bağlıyken ayarın denetimi başka bir eklentiye ya da kurum ilkesine geçerse trafik artık bu proxy'den geçmez:
-// bağlantı başarısız gösterilir. Denetim geri gelince işaret kendiliğinden kalkmaz: rota yeniden kurulup doğrulanır
-// (watchActive). (Firefox bu ayarı kullanmaz.)
+// Bağlıyken ayarın denetimi başka bir eklentiye ya da kurum ilkesine geçerse bağlantı başarısız gösterilir.
+// Denetim geri gelince işaret kendiliğinden kalkmaz: rota yeniden doğrulanır (watchActive).
 const inControl = () => IS_FIREFOX || !lostControl(S.control);
 if (!IS_FIREFOX)
   chrome.proxy.settings.onChange?.addListener(async (d) => {
@@ -545,10 +537,8 @@ function updateBadge() {
   } catch {}
 }
 
-// Kullanıcı adı/şifreli (özel) proxy'ler için kimlik bilgisi sağla. Yalnızca ProxyScout'un bildiği proxy'ler
-// yanıtlanır: giriş isteyen ücretsiz bir proxy testi geçemesin (giriş penceresi de açılmasın) diye iptal edilir;
-// tanınmayan bir proxy'de (sistem / kurum proxy'si, başka bir eklentininki) {} dönülür ki tarayıcının kendi giriş
-// penceresi ve diğer eklentiler çalışmaya devam etsin.
+// Yalnızca ProxyScout'un bildiği proxy'ler yanıtlanır; bilgisi olmayan bilinen proxy iptal edilir (giriş penceresi
+// açılmasın). Tanınmayan proxy'de {} dönülür: tarayıcının kendi giriş penceresi ve diğer eklentiler çalışsın.
 const authTries = new Map();
 function proxyAuth(details) {
   if (!details.isProxy) return {};
@@ -568,18 +558,16 @@ function proxyAuth(details) {
   if (n > 1) return { cancel: true };
   return { authCredentials: { username: p.user, password: p.pass || '' } };
 }
-// Chrome: webRequestAuthProvider + asyncBlocking; Firefox: webRequestBlocking + blocking (söz döndürülür).
-// Yanıt init bitince verilir: servis çalışanı bu olayla uyandıysa liste henüz yüklenmemiştir ve kullanıcının kendi
-// proxy'si tanınmazdı.
+// Chrome: asyncBlocking; Firefox: blocking (söz döndürülür). Yanıt init bitince verilir: çalışan bu olayla
+// uyandıysa liste henüz yüklenmemiştir.
 const authAnswer = (d) => ready.then(() => proxyAuth(d)).catch(() => ({}));
 if (IS_FIREFOX) chrome.webRequest.onAuthRequired.addListener(authAnswer, { urls: ['<all_urls>'] }, ['blocking']);
 else chrome.webRequest.onAuthRequired.addListener((d, callback) => void authAnswer(d).then(callback), { urls: ['<all_urls>'] }, ['asyncBlocking']);
 
 // ---------------------------------------------------------------- işler
 
-// label: iş adı dil anahtarı (ör. "job.download").
-// noPac: iş henüz teste başlamadı (yalnızca liste indiriyor), tarayıcının proxy ayarına dokunmaz: proxy kapalıyken
-// sistemin ya da başka bir eklentinin proxy'si bu sürede DIRECT ile ezilmesin diye. Test başlarken kalkar (testProxies).
+// label: iş adı dil anahtarı. noPac: iş henüz teste başlamadı, tarayıcının proxy ayarına dokunmaz (sistemin ya da
+// başka bir eklentinin proxy'si DIRECT ile ezilmesin); test başlarken kalkar (testProxies).
 const jobPac = () => !!(S.job && !S.job.noPac);
 
 function startJob(label, fn) {
@@ -651,9 +639,8 @@ async function downloadSources(job, ids) {
       // Sınırda kesilen liste son tam satırına kadar okunur (yarım kalan adres başka bir proxy gibi eklenmesin).
       const text = truncated ? body.slice(0, body.lastIndexOf('\n') + 1) : body;
       if (truncated) (s.stat.cut = true), log('warn', 'log.dlTruncated', { name, mb: LIST_MAX >> 20 });
-      // "Benim proxy'lerim" kaynağı (ör. ücretli sağlayıcının liste adresi): satırlar İçe aktar'daki gibi okunur
-      // (alan adı, kullanıcı:şifre@, ip:port:kullanıcı:şifre), sınır uygulanmaz, hepsi Benim proxy'lerim'e girer.
-      // Yalnızca IP ya da noktalı alan adı kabul edilir: "Limit 1000 reached" gibi bir hata metni proxy sayılmasın.
+      // "Benim proxy'lerim" kaynağı İçe aktar'daki gibi okunur, sınır uygulanmaz. Yalnızca IP ya da noktalı alan adı
+      // kabul edilir: "Limit 1000 reached" gibi bir hata metni proxy sayılmasın.
       let found = s.mine ? parseManualList(text, f.type === 'auto' ? 'http' : f.type).filter((p) => p.host.includes('.')) : [];
       if (!found.length) found = parseProxyList(text, f.type);
       if (f.type === 'auto') found = found.filter((p) => types.includes(p.type));
@@ -710,9 +697,8 @@ async function downloadSources(job, ids) {
     if (!s.stat) continue;
     const st = s.stat;
     delete s.stat;
-    // Benim proxy'lerim kaynağı: listeden çıkan proxy'ler de kaldırılır (sağlayıcı IP'leri değiştirmiş olabilir).
-    // Yalnızca liste eksiksiz ve boş olmayan biçimde indirildiyse; favoriler ve bağlı olunan proxy korunur.
-    // Liste birden yarısından fazla küçüldüyse (sağlayıcı geçici olarak eksik/yanlış yanıt vermiş olabilir) silinmez.
+    // Benim proxy'lerim: liste eksiksiz ve boş olmadan indiyse listeden çıkanlar kaldırılır; favoriler ve bağlı
+    // proxy kalır. Liste yarısından fazla küçüldüyse (sağlayıcı eksik yanıt vermiş olabilir) silinmez.
     let removed = 0;
     if (s.mine && !job.cancelled && !st.failed && !st.cut && st.count > 0 && st.seen instanceof Set) {
       const owned = [...S.proxies.values()].filter((p) => p.source === s.id && p.mine);
@@ -979,13 +965,8 @@ async function testProxies(job, ids) {
   log('info', 'log.result', { alive: job.alive, dead: job.dead });
 }
 
-// HTTPS testi. Yalnızca HTTP üzerinden küçük bir yanıt döndürebilen proxy'ler gerçek sitelerde
-// çoğu zaman çalışmaz. HTTP testini geçen her proxy (SOCKS dahil) üzerinden Cloudflare'e iki AYRI
-// HTTPS bağlantısı açılır (her biri yeni alan adı → yeni tünel); ikisi de doğru çıkış IP'siyle
-// dönmelidir. Bir an çalışıp bir an düşen kararsız proxy'ler böylece elenir. Alan adı proxy
-// bilgisini taşıdığı için (bkz. lib/pac.js) tüm proxy'ler PAC değiştirilmeden aynı anda test edilir.
-// Son adımda gerçek bir sayfa yükü taşınır (aşağıda): küçük yanıtları geçirip sayfaları açamayan
-// yavaş proxy'ler de elenir.
+// HTTPS testi: HTTP testini geçen her proxy üzerinden Cloudflare'e iki ayrı HTTPS bağlantısı açılır; ikisi de doğru
+// çıkış IP'siyle dönmelidir. Alan adı proxy bilgisini taşır (bkz. lib/pac.js); ardından sayfa yükü testi gelir.
 async function httpsCheck(p, job) {
   let ms = 0;
   for (let n = 0; n < 2; n++) {
@@ -1004,11 +985,8 @@ async function httpsCheck(p, job) {
   return load.ok ? { ok: true, ms, kbps: load.kbps } : load;
 }
 
-// Sayfa yükü testi. Ölçüm (2026-10, Firefox ve Chrome): yalnızca küçük HTTPS yanıtlarını geçen proxy'lerin
-// çoğu Wikipedia'yı açtı ama GitHub gibi ağır sayfaları 20 sn'de yükleyemedi. Bu yüzden aynı test adresinden
-// önbellekli büyük bir dosyanın ilk LOAD_BYTES baytı, HTTPS zaman aşımı içinde inmelidir.
-// Dosya Cloudflare Access'in uygulama başlatıcısıdır ve her alt alan adında aynıdır; adı (sürümle değişir)
-// test adresinin ana sayfasından okunur. Bulunamazsa bu adım atlanır.
+// Sayfa yükü testi: test adresindeki önbellekli büyük dosyanın ilk LOAD_BYTES baytı HTTPS zaman aşımı içinde
+// inmelidir. Dosyanın adı sürümle değişir, ana sayfadan okunur; bulunamazsa adım atlanır.
 const LOAD_BYTES = 256 * 1024;
 let loadAsset = null;
 
@@ -1069,15 +1047,8 @@ async function sslPhase(job, list, net) {
   }, job);
 }
 
-// Site testi. Bir sitenin bir proxy üzerinden açılıp açılmadığı ve ilk yanıtın ne kadar sürdüğü ölçülür.
-// Chrome'un PAC'ı HTTPS isteklerinde yalnızca alan adını gördüğü için proxy bilgisi adrese gömülemez:
-// sitelerin alan adları (hostMap; PAC'in gördüğü biçimde, portsuz) sırayla her proxy'ye yönlendirilir; bir proxy'nin
-// tüm siteleri aynı anda denenir. Chrome'da bu sürede kullanıcının yeni açtığı aynı adresler de test edilen proxy'den
-// geçer (yalnızca listedeki adresler, test bitince eski haline döner); Firefox'ta harita yalnızca eklentinin kendi
-// isteklerine uygulanır (bkz. proxy.onRequest). Süreyi sınırlamak için en iyi SITE_MAX
-// çalışan proxy denenir. Ücretsiz proxy'ler dakikalar içinde açılıp kapanır ve ilk bağlantıda sık takılır
-// (2026-10-30 ölçümü: açılmayan sitelerin yarısı aynı proxy'yle sonradan açıldı; Cloudflare'in 403'ü de
-// kalıcı değil): açılmayan site hemen bir kez, tüm proxy'ler bitince bir kez daha denenir.
+// Site testi: sitelerin alan adları (hostMap, portsuz) sırayla her proxy'ye yönlendirilir. Chromium'da harita tüm
+// tarayıcıya, Firefox'ta yalnızca eklentinin isteklerine uygulanır. Açılmayan site hemen ve en sonda yeniden denenir.
 const SITE_MAX = 30;
 const SITE_TIMEOUT = 10000;
 const SITE_RETRY_TIMEOUT = 15000;
@@ -1261,9 +1232,8 @@ function pickBest(exclude = new Set()) {
   );
 }
 
-// Etkin rota üzerinden (işaretçisiz) gerçek HTTPS istekleriyle bağlantıyı doğrula: çıkış IP'si okunur ve
-// sıradan bir site de açılmalıdır. Bazı proxy'ler yalnızca birkaç adrese izin verir (IP servisleri açılır,
-// diğer siteler açılmaz); ölçümde bunlar yalnız IP kontrolüyle "bağlandı" görünüyordu.
+// Bağlantıyı etkin rota üzerinden gerçek HTTPS istekleriyle doğrular: çıkış IP'si okunur ve sıradan bir site de
+// açılmalıdır (bazı proxy'ler yalnızca birkaç adrese izin verir).
 async function verifyRoute() {
   const one = (u) =>
     fetchText(`${u}?_=${rnd()}`, 12000).then((r) => {
@@ -1395,9 +1365,8 @@ async function watchActive() {
   if (!p) return;
   watching = true;
   const awake = keepAwake();
-  // Kontrol sürerken kullanıcı proxy'yi kapatmış ya da başka bir proxy seçmiş olabilir. Her beklemeden sonra durum
-  // aynı değilse hiçbir şey yazılmaz: kapatılan proxy yeniden açılmasın, yeni seçim ezilmesin, PAC'siz giden
-  // denemeler sağlam adayları "doğrudan" diye ölü işaretlemesin. cur: etkin olması beklenen proxy (aday denenirken değişir).
+  // Kontrol sürerken kullanıcı proxy'yi kapatmış ya da değiştirmiş olabilir: her beklemeden sonra durum aynı
+  // değilse hiçbir şey yazılmaz. cur: etkin olması beklenen proxy (aday denenirken değişir).
   let seq = connectSeq;
   let cur = p;
   const t0 = Date.now();
@@ -1468,9 +1437,8 @@ async function watchActive() {
   }
 }
 
-// Proxy hatası: 5 sn sonra bağlı proxy'yi kontrol et. Kontrolün kendi başarısız isteği de bu olayı üretir; kontrol
-// sürerken ve bitişinden sonraki 60 sn içinde gelen olaylar yok sayılır, yoksa zamanlayıcı her seferinde yeniden
-// kurulur: servis çalışanı hiç uyumaz, ölü proxy 5 saniyede bir yoklanır.
+// Proxy hatası: 5 sn sonra bağlı proxy'yi kontrol et. Kontrolün kendi başarısız isteği de bu olayı üretir: kontrol
+// sürerken ve bitişinden sonraki 60 sn içinde gelenler yok sayılır (yoksa ölü proxy 5 saniyede bir yoklanır).
 let errDebounce = null;
 chrome.proxy[IS_FIREFOX ? 'onError' : 'onProxyError'].addListener(async (details) => {
   await ready;
@@ -1491,9 +1459,8 @@ chrome.proxy[IS_FIREFOX ? 'onError' : 'onProxyError'].addListener(async (details
   }, 5000);
 });
 
-// Alarm yalnızca yoksa ya da aralığı değiştiyse kurulur: var olan alarmı yeniden kurmak geri sayımını baştan başlatır
-// ve MV3 servis çalışanı sık sık yeniden başladığı için uzun aralıklı alarmlar hiç çalmazdı.
-// Bir aralıktan uzağa kurulu alarm da yenilenir: sistem saati geri alınınca eski alarm ileride kalır, hiç çalmaz.
+// Alarm yalnızca yoksa, aralığı değiştiyse ya da bir aralıktan uzağa kurulu kaldıysa (saat geri alınmış) kurulur:
+// var olanı yeniden kurmak geri sayımı baştan başlatır, sık yeniden başlayan çalışanda alarm hiç çalmazdı.
 async function ensureAlarm(name, periodInMinutes, delayInMinutes) {
   const a = await chrome.alarms.get(name);
   const stuck = a?.scheduledTime > Date.now() + (periodInMinutes + 1) * 60000;
@@ -1509,10 +1476,8 @@ async function setupAlarms() {
   await ensureAlarm('mineRefresh', 60, 1);
 }
 
-// Açık "Benim proxy'lerim" kaynaklarını (ya da verilenleri) indir; yeni gelenleri (ayar açıksa) test et.
-// user: kullanıcı kaynağı yeni ekledi/açtı (indirme normal iş gibi, yeni gelenler ayara göre test edilir).
-// Saatlik arka plan yenilemesi ise proxy ayarına dokunmaz; yeni gelenleri yalnızca proxy zaten açıksa test eder.
-// Başka bir iş sürüyorsa kaynak sıraya alınır ve o iş bitince indirilir.
+// Açık "Benim proxy'lerim" kaynaklarını (ya da verilenleri) indirir. user: kullanıcı ekledi/açtı (normal iş); saatlik
+// yenileme proxy ayarına dokunmaz, yenileri yalnızca proxy açıksa test eder. Süren iş varsa kaynak sıraya alınır.
 const mineQueue = new Set();
 function refreshMineSources(ids = S.sources.filter((s) => s.mine && s.enabled).map((s) => s.id), { user = false } = {}) {
   if (!ids.length) return;
@@ -1537,14 +1502,9 @@ chrome.alarms.onAlarm.addListener(async (a) => {
 });
 
 // ---------------------------------------------------------------- senkronizasyon
-//
-// Değerli kısım (çalışan proxy'ler, favoriler, kullanıcının proxy'leri, kaynak seçimleri, ayarlar)
-// küçük bir özet olarak (lib/sync.js) iki yere yazılabilir:
-//  * chrome.storage.sync — Chrome'un Google hesabı senkronu; kurulum gerektirmez (100 KB sınırı).
-//  * Google Drive appDataFolder — Chrome, Edge, Brave… arasında; kullanıcı OAuth istemcisi girer.
-// Her değişiklik yazılmaz: gönderim bir test bittiğinde ya da elle yapılan değişikliklerden
-// 1 dakika sonra, en fazla 2 dakikada bir, tek seferde yapılır. Göndermeden önce uzaktaki daha
-// yeni veri alınıp birleştirilir. Alma: açılışta, başka cihaz Chrome senkronuna yazınca ve 15 dk'da bir.
+
+// Özet (lib/sync.js) chrome.storage.sync'e ve/veya Google Drive appDataFolder'a yazılır: değişiklikten 1 dk sonra,
+// en çok 2 dk'da bir; önce uzaktaki daha yeni veri alınıp birleştirilir (bkz. docs/DEVELOPMENT.md).
 
 const PUSH_DELAY = 60 * 1000;
 const PUSH_MIN_GAP = 2 * 60 * 1000;
@@ -1578,9 +1538,8 @@ function scheduleSyncPush() {
   chrome.alarms.create('syncPush', { when: Math.max(Date.now() + PUSH_DELAY, last + PUSH_MIN_GAP) });
 }
 
-// creds = false: kendi eklenen proxy'lerin kullanıcı adı/şifresi ve "Benim proxy'lerim" liste adresleri özete yazılmaz
-// (bkz. lib/sync.js buildSnapshot). Yalnızca kullanıcı bunu ayarlardan açtıysa ve, Firefox'ta, "kimlik doğrulama
-// bilgisi" veri iznini verdiyse yazılır.
+// creds = false: kullanıcı adı/şifreler ve "Benim proxy'lerim" liste adresleri özete yazılmaz. Yalnızca kullanıcı
+// ayarlardan açtıysa ve (Firefox'ta) "kimlik doğrulama bilgisi" veri iznini verdiyse yazılır.
 const localSyncState = async () => ({
   proxies: [...S.proxies.values()],
   settings: S.settings,
@@ -2012,9 +1971,8 @@ const handlers = {
   },
 
   saveSources: async ({ sources }) => {
-    // Sayfadan gelen liste olduğu gibi alınmaz. Kullanıcı kaynakları doğrulanır (geçersizi atılır); hazır kaynaklar
-    // yerleşik listeden kurulur, sayfadan yalnızca seçimleri (açık/kapalı, türler) alınır. İndirme istatistikleri ve
-    // süren indirmenin geçici sayaçları (stat; sayfadaki kopyası bozuktur) yereldeki kayıttan korunur.
+    // Sayfadan gelen liste olduğu gibi alınmaz: kullanıcı kaynakları doğrulanır, hazır kaynaklar yerleşik listeden
+    // kurulur (sayfadan yalnızca seçimleri alınır); indirme istatistikleri yereldeki kayıttan korunur.
     const prev = S.sources;
     const now = Date.now();
     const cur = new Map(prev.map((x) => [x.id, x]));

@@ -1,31 +1,7 @@
-// PAC betiği ve yönlendirme kararı.
-//
-// Eklentiler ham TCP soketi açamaz; proxy'leri test etmenin tek yolu tarayıcının kendi ağ katmanını
-// kullanmaktır. Bunun için tek bir PAC betiği kurulur; hangi isteğin nereye gideceği taşıdığı işaretten anlaşılır:
-//  * URL'de "__pxc=…": istek, işarette yazan proxy'ye gider. (Chrome HTTP isteklerinde PAC'e tam URL'yi verir,
-//    böylece yüzlerce proxy aynı anda, PAC'i hiç değiştirmeden test edilebilir.)
-//  * "pxs….cloudflareaccess.com" alan adı: HTTPS'de PAC yalnızca alan adını gördüğü için proxy bilgisi alan
-//    adına yazılır (HTTPS testi).
-//  * URL'de "__pxd=…": istek daima DIRECT gider (gerçek IP, ülke sorgusu). İşaret alan adına bağlıdır.
-//  * "pxa….cloudflareaccess.com" alan adı: istek daima aktif proxy'ye gider (bağlantı doğrulaması; "yalnızca bu
-//    siteler" açıkken bile proxy'nin çıkış IP'si okunabilsin diye).
-//  * Site testi: hostMap'teki alan adları o an denenen proxy'ye gider. direct'teki alan adları daima DIRECT gider.
-//  * Geri kalan tüm trafik aktif proxy'ye (ya da DIRECT'e) gider; "yalnızca bu siteler" (only) listesi varsa
-//    yalnızca listedeki alan adları proxy'ye, diğerleri doğrudan gider.
-//
-// İşaretleri web sayfaları üretemesin diye her biri kuruluma özel anahtarla (token) imzalanır. Anahtar cihazdan
-// çıkmaz: işaret yalnızca son geçerlilik anını ve SHA-256(anahtar + içerik) özetinin başını taşır. (Eskiden
-// anahtarın kendisi URL'ye yazılıyordu; test sunucusu ya da denenen proxy onu bir kez görünce istediği isteği
-// doğrudan ya da kendi üzerinden geçirtebiliyordu.) Eksik, bozuk, süresi geçmiş ya da sahte işaret yok sayılır
-// ve istek sıradan bir istek gibi yönlendirilir; kara deliğe gönderilseydi sayfalar eklentiyi fark edebilirdi.
-//
-// Karar tek yerde, aşağıdaki "px" önekli işlevlerde verilir: buildPac bunların kaynak metnini PAC'e aynen gömer,
-// findProxy (Firefox'un proxy.onRequest'i) aynılarını doğrudan çağırır; iki kopya olmadığı için ayrışamazlar.
-// Bu yüzden px işlevleri düz ES5 olmalı ve kendi kendine yetmelidir: modül kapsamından hiçbir şey kullanılmaz,
-// PAC'in hazır işlevleri (shExpMatch, dnsResolve…) çağrılmaz, kullanıcı metninden düzenli ifade üretilmez
-// (Chrome'un shExpMatch'i bunu yapar: "(" içeren tek bir giriş tüm PAC'i hataya düşürür, her şey doğrudan çıkar).
-// Gövdelerinde, yorum dahil, ASCII dışı karakter de olmamalı (Chromium ASCII olmayan PAC'i reddeder).
-// Bu kurallar ve yukarıdaki davranış tests/pac.test.mjs'de denetlenir.
+// PAC betiği ve yönlendirme kararı (işaretler ve karar sırası: docs/DEVELOPMENT.md, "How the tests work").
+
+// Karar yalnızca aşağıdaki px işlevlerinde verilir: kaynak metinleri PAC'e gömülür, Firefox aynılarını çağırır.
+// Bu yüzden düz ES5, kendine yeten ve (yorum dahil) ASCII olmalıdırlar; PAC'in hazır işlevleri ve kullanıcı metninden RegExp yok.
 
 // ---------------------------------------------------------------- PAC'e gömülen işlevler (ES5)
 
@@ -138,9 +114,8 @@ function pxVia(kind, host, port) {
   return pxHostOk(host) && +port > 0 && +port < 65536 ? kind + ' ' + host + ':' + port : 'PROXY 0.0.0.0:9';
 }
 
-// Listede eşleşme. wide: düz bir alan adı (joker içermeyen) alt alan adlarını da kapsar ("ornek.com" → "www.ornek.com").
-// <local> yalnızca noktasız adlardır; IP adresleri (IPv6'da nokta yoktur) yerel sayılmaz, yoksa bir sayfa
-// "http://[2001:db8::1]/" gibi bir adresle proxy'yi atlayıp gerçek IP'yi öğrenebilirdi.
+// Listede eşleşme. wide: jokersiz alan adı alt alan adlarını da kapsar. <local> yalnızca noktasız adlardır; IP
+// adresi (IPv6'da nokta yoktur) yerel sayılmaz, yoksa sayfa "http://[2001:db8::1]/" ile proxy'yi atlayabilirdi.
 function pxInList(host, list, wide) {
   var ip = -2, i, b, c, n, net, mask;
   for (i = 0; i < list.length; i++) {
@@ -169,9 +144,8 @@ function pxInList(host, list, wide) {
   return false;
 }
 
-// Yönlendirme kararı. Dönüş değeri PAC yönergesidir: "DIRECT", "PROXY h:p", "SOCKS h:p" ya da "SOCKS5 h:p".
-// cfg temizlenmiş olmalıdır (cleanConfig): listeler küçük harfli ASCII, hostMap anahtarları küçük harfli.
-// host köşeli parantezsiz beklenir (Chrome böyle verir); yine de parantez atılır, küçük harfe çevrilir.
+// Yönlendirme kararı; dönüş bir PAC yönergesidir ("DIRECT", "PROXY h:p", "SOCKS h:p", "SOCKS5 h:p").
+// cfg temizlenmiş olmalıdır (cleanConfig); host köşeli parantezli ya da büyük harfli gelse de düzeltilir.
 function pxDecide(cfg, url, host, now) {
   var key = cfg.token, act = cfg.active, i, m, ip;
   url = '' + url;
@@ -245,10 +219,8 @@ export function markDirect(token, url, now = Date.now()) {
   return url + (url.includes('?') ? '&' : '?') + directMarker(token, new URL(url).hostname, now);
 }
 
-// HTTPS testi için alan adı. *.cloudflareaccess.com her alt alan adı için geçerli sertifikayla
-// /cdn-cgi/trace yanıtı (görünen IP dahil) döndürür. PAC HTTPS'de yalnızca alan adını gördüğünden
-// proxy bilgisi alan adının içine yazılır; böylece tüm proxy'ler aynı anda, PAC'ı değiştirmeden
-// HTTPS üzerinden test edilir. Yalnızca IPv4 adresli proxy'ler için.
+// HTTPS testi alan adı: PAC HTTPS'de yalnızca alan adını gördüğünden proxy bilgisi ada yazılır (yalnızca IPv4).
+// *.cloudflareaccess.com her alt alan adında geçerli sertifikayla /cdn-cgi/trace (görünen IP) döndürür.
 export const HTTPS_CHECK_DOMAIN = 'cloudflareaccess.com';
 const HOST_TYPE = { http: 'h', socks4: '4', socks5: '5' };
 // Alan adına girecek rastgele ek: PAC'in beklediği biçime indirilir, yoksa ad tanınmaz ve test isteği sessizce
@@ -278,9 +250,8 @@ const NON_ASCII = /[^\x00-\x7f]/;
 // bir punycode olur. İşaret koduyla yazılır: kaynakta görünmeyen bir karakter kalmasın.
 const DOTTED_I = new RegExp('i' + String.fromCharCode(0x307), 'g');
 
-// Alan adını PAC'in gördüğü biçime (punycode) çevirir: "münchen.de" → "xn--mnchen-3ya.de". Çeviriyi tarayıcının
-// URL ayrıştırıcısı yapar; her etiket ayrı çevrilir ki ASCII etiketlerdeki jokerler ("*.münchen.de") korunsun.
-// Çevrilemeyen ya da ASCII dışı etiketinde joker/ayraç bulunan ad için null.
+// Alan adını PAC'in gördüğü biçime (punycode) çevirir; her etiket ayrı çevrilir ki jokerler ("*.münchen.de")
+// korunsun. Çevrilemeyen ya da ASCII dışı etiketinde joker/ayraç bulunan ad için null.
 function toAscii(name) {
   const out = [];
   for (const label of name.split('.')) {
@@ -302,9 +273,8 @@ function toAscii(name) {
   return out.join('.');
 }
 
-// Liste girişini PAC'in eşleştirebileceği biçime indirir; geçersizse ''. Sonuç küçük harfli ASCII'dir ve şunlardan
-// biridir: <local>, IPv4 CIDR (a.b.c.d/n), IPv6 adresi (parantezsiz, kısaltılmış), alan adı ya da jokerli kalıp.
-// Aynı girişe ikinci kez uygulamak sonucu değiştirmez.
+// Liste girişini PAC'in eşleştirebileceği küçük harfli ASCII biçime indirir (<local>, IPv4 CIDR, IPv6, alan adı,
+// jokerli kalıp); geçersizse ''. Aynı girişe ikinci kez uygulamak sonucu değiştirmez.
 function cleanEntry(x, wide) {
   // Uzunluk sınırı düzenli ifadelerden önce: çok uzun bir giriş ayrıştırmayı kilitleyemesin.
   const full = String(x || '').trim();
@@ -354,11 +324,8 @@ export const cleanBypassEntry = (x) => cleanEntry(x, false);
 
 // ---------------------------------------------------------------- karar
 
-// Karara giren her şey burada temizlenir: listeler ayarlardan olduğu gibi (eski sürümün ya da başka bir cihazın
-// kaydettiği biçimde) gelebilir. Boş kalan "only" listesi yok sayılır (tüm trafik proxy'den).
-// Tarayıcının ayrıştıramadığı bir yönerge ("PROXY 300.1.2.3:80") Chromium'da sessizce DIRECT sayılır. Eski sürümden
-// kalmış bozuk bir kayda bağlanıldığında trafik doğrudan çıkacağına hiçbir yere gitmesin diye böyle bir yönerge
-// kara deliğe çevrilir.
+// Karara giren her şey burada temizlenir (eski sürümün ya da başka cihazın kaydı olabilir); boş "only" yok sayılır.
+// Tarayıcının ayrıştıramadığı yönerge Chromium'da sessizce DIRECT sayılır: kara deliğe çevrilir.
 const BLACKHOLE = 'PROXY 0.0.0.0:9';
 function cleanDirective(d) {
   if (d === 'DIRECT') return d;
@@ -383,9 +350,8 @@ function cleanConfig(cfg) {
   };
 }
 
-// Firefox'un proxy.onRequest'i için: PAC'in vereceği kararın aynısı (aynı işlevle).
-// cfg: { token, active, bypass, hostMap, only, direct }. Her istekte çağrıldığı için temizlenmiş hâli nesne başına
-// bir kez hesaplanır: yapılandırma değişecekse aynı nesne değiştirilmez, yenisi verilir.
+// Firefox'un proxy.onRequest'i için PAC'in vereceği kararın aynısı. Temizlenmiş cfg nesne başına bir kez
+// hesaplanır: yapılandırma değişecekse aynı nesne değiştirilmez, yenisi verilir.
 const CLEANED = new WeakMap();
 export function findProxy(cfg, url, host, now = Date.now()) {
   const own = cfg && typeof cfg === 'object';

@@ -1,12 +1,4 @@
-// Yönlendirme kararının (lib/pac.js) güvenlik denetimi testleri. Her test, koruduğu bulgunun numarasıyla başlar:
-//  K1: "<local>" IP adreslerini de (IPv6, IPv4-eşlemeli) doğrudan çıkarıyordu; bir sayfa "http://[2001:db8::1]/"
-//      gibi bir adresle proxy'yi atlayıp gerçek IP'yi öğrenebiliyordu.
-//  K2: kuruluma özel anahtar (token) işaretlerin içinde cihazdan çıkıyordu; onu bir kez gören (test sunucusu,
-//      denenen proxy) istediği isteği doğrudan ya da kendi üzerinden geçirtecek işareti üretebiliyordu.
-//  K4: karar iki ayrı yerde (PAC metni ve findProxy) yazılıydı ve ayrışmıştı; PAC tarayıcının shExpMatch'ini
-//      kullanıyordu: büyük/küçük harf ayırır ve "(" içeren tek bir girişte hata verip her şeyi doğrudan çıkarır.
-//  K44: tarayıcının ayrıştıramadığı proxy adresi ("08.8.8.8", "a.0x1") yönergeyi düşürüyor, istek doğrudan çıkıyordu.
-// Buradaki bir test kırılıyorsa testi değil kodu düzeltin: her biri denetimde bulunan gerçek bir açığı tutuyor.
+// Yönlendirme kararının (lib/pac.js) testleri: K1, K2, K4, K44 (bkz. docs/SECURITY.md). Kırılan testi değil kodu düzeltin.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';

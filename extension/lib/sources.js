@@ -1,9 +1,7 @@
-// Varsayılan proxy listesi kaynakları. Her site tek bir kaynaktır; sitenin sunduğu
-// türler (HTTP / SOCKS4 / SOCKS5) "feeds" altında listelenir ve arayüzde onay kutusuyla seçilir.
-// feed türü "auto" ise satırdaki önek/sütun türü belirler ve sonuç seçili türlere göre süzülür.
-// İlk kurulumda yalnızca en kaliteli birkaç kaynak açıktır (toplam ~500 proxy; çalışma oranı en yüksek olanlar,
-// ölçüm 2026-10: free-proxy-list.net %41, roosterkid %11). Diğerleri Kaynaklar ekranından açılabilir.
-// Var olan kurulumlarda kullanıcının seçimi korunur (background.js mergeSources).
+// Varsayılan proxy listesi kaynakları: her site tek kaynaktır, sunduğu türler "feeds" altındadır ("auto": satır belirler).
+
+// İlk kurulumda yalnızca çalışma oranı en yüksek birkaç kaynak açıktır; var olan kurulumlarda kullanıcının seçimi
+// korunur (background.js mergeSources).
 
 const PS = 'https://api.proxyscrape.com/v4/free-proxy-list/get?request=display_proxies&proxy_format=ipport&format=text&protocol=';
 const GH = 'https://raw.githubusercontent.com/';

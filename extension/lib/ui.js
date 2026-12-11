@@ -15,9 +15,8 @@ export function createStore(onChange) {
   let port = null;
   let lastSeen = 0;
   let retry = 0;
-  // Tek yeniden bağlanma yolu: her çağrı bekleyen yeniden bağlanmayı iptal eder ve önceki bağlantıyı kapatır.
-  // (Servis çalışanı yeniden başlayınca 500 ms'lik bekleme içine düşen bir yoklama ikinci bir canlı bağlantı
-  // açıyor, ondan sonra her güncelleme iki kez uygulanıyordu.)
+  // Tek yeniden bağlanma yolu: her çağrı bekleyen yeniden bağlanmayı iptal eder ve önceki bağlantıyı kapatır
+  // (iki canlı bağlantı her güncellemeyi iki kez uygulatır).
   const connect = () => {
     clearTimeout(retry);
     const old = port;
@@ -67,8 +66,7 @@ export function createStore(onChange) {
 }
 
 // "Çalışan" = gerçekten kullanılabilir: HTTP testini ve (yapıldıysa) HTTPS testini geçen proxy.
-// HTTP testini geçip HTTPS testini geçemeyenler "Yalnız HTTP"dir. Gerçek site ölçümünde (2026-10, Firefox ve
-// Chrome) bunların hiçbiri Wikipedia/GitHub'ı açamadı; bu yüzden çalışan sayılmazlar.
+// HTTP testini geçip HTTPS testini geçemeyenler "Yalnız HTTP"dir, çalışan sayılmaz (gerçek siteleri açamazlar).
 export const isUsable = (p) => p.status === 'alive' && p.ssl !== false;
 export const isHttpOnly = (p) => p.status === 'alive' && p.ssl === false;
 
@@ -91,10 +89,8 @@ export const statusText = (s) => t('status.' + s);
 export const phaseText = (p) => t('phase.' + p);
 export const logText = (l) => (l.key ? t(l.key, l.params) : l.msg || '');
 
-// Bölge adları seçili dilde (Intl). Bayrak: bölge göstergesi harfleri; Windows'ta
-// "Twemoji Country Flags" fontu (common.css) bunları bayrak olarak çizer.
-// Ülke kodu dışarıdan gelir (konum servisi, senkron): metin değilse yok sayılır. Bir proxy'deki dizi ya da sayı
-// burada hata fırlatıp tüm listeyi boş bırakıyordu.
+// Bölge adları seçili dilde (Intl); bayrak, bölge göstergesi harfleridir (Windows'ta common.css'teki font çizer).
+// Ülke kodu dışarıdan gelir (konum servisi, senkron): metin değilse yok sayılır, hata fırlatılmaz.
 const regionCache = {};
 export function countryName(p) {
   const cc = p?.country;

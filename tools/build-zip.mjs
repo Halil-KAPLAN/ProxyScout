@@ -1,15 +1,4 @@
-// Mağazalara yüklenecek paketleri üretir:
-//   dist/proxyscout-<sürüm>.zip          — Chrome Web Store ve Edge Add-ons (Manifest V3)
-//   dist/proxyscout-firefox-<sürüm>.zip  — Firefox Add-ons (Manifest V2, aynı kaynak dosyalar)
-//   dist/proxyscout-opera-<sürüm>.zip    — Opera add-ons (Chrome paketi; yalnızca short_name düz metin)
-//   dist/firefox/                        — Firefox paketinin açılmış hâli (about:debugging ve testler için)
-// Kullanım: node tools/build-zip.mjs
-// - manifest.json'daki "key" alanı çıkarılır (Chrome Web Store ve Edge bu alanı kabul etmez;
-//   mağaza kendi eklenti kimliğini verir).
-// - Firefox paketi MV2'dir: kalıcı arka plan sayfası sayesinde proxy.onRequest dinleyicisi hiç uyumaz,
-//   bağlıyken trafik doğrudan çıkıp gerçek IP'yi sızdırmaz (MV3'ün askıya alınan arka planında bu garanti yok).
-// - Bağımlılıksızdır (ZIP biçimi elle yazılır); dosya tarihleri sabit olduğu için aynı kaynaktan
-//   her zaman aynı paket çıkar.
+// Mağaza paketlerini üretir (Chrome/Edge MV3, Firefox MV2, Opera): node tools/build-zip.mjs (bkz. docs/DEVELOPMENT.md).
 import { readFileSync, writeFileSync, readdirSync, statSync, mkdirSync, rmSync } from 'node:fs';
 import { join, relative, sep, dirname, resolve } from 'node:path';
 import { deflateRawSync } from 'node:zlib';
@@ -174,9 +163,8 @@ export function build() {
   const chromeFiles = src.filter((f) => f.name !== 'lib/firefox-shim.js').map((f) => (f.name === 'manifest.json' ? { name: f.name, data: json(manifest) } : f));
   const chromeZip = writeZip(`proxyscout-${manifest.version}.zip`, chromeFiles, 'Chrome/Edge');
 
-  // Opera'nın yükleme doğrulayıcısı (1) short_name'deki __MSG_…__ yer tutucusunu çözmeden uzunluğunu ölçüp reddeder,
-  // (2) izin listesinde olmayan .bin uzantısını kabul etmez. Opera paketinde kısa ad düz metindir ve ülke veritabanı
-  // base64 olarak data/ipv4-country.json'dadır (lib/geoip.js ikisini de okur). Geri kalan her şey Chrome paketiyle aynıdır.
+  // Opera'nın doğrulayıcısı short_name'deki __MSG_…__ yer tutucusunu ve .bin uzantısını reddeder: kısa ad düz metindir,
+  // ülke veritabanı base64 olarak data/ipv4-country.json'dadır (lib/geoip.js ikisini de okur).
   const operaFiles = chromeFiles
     .map((f) => {
       if (f.name === 'manifest.json') return { name: f.name, data: json(operaManifest(manifest)) };

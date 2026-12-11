@@ -89,9 +89,8 @@ main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
 
 /* Tablo */
 .table { flex: 1; min-height: 0; display: flex; flex-direction: column; position: relative; }
-/* Sütunlar içeriklerinin en genişi kadar (iki dilde ölçüldü; örn. adres "255.255.255.255:65535🔒").
-   Ülke, kaynak ve siteler aralık içinde esner; siteler en fazla açık sitelerin rozetleri kadar genişler (--sites-w,
-   JS ölçer). Artan yer Bağlan sütununa gider; en küçük toplamdan dar ekranda tablo yana kayar. */
+/* Sütunlar içeriklerinin en genişi kadardır; ülke, kaynak ve siteler aralık içinde esner (--sites-w: JS ölçer).
+   Artan yer Bağlan sütununa gider; en küçük toplamdan dar ekranda tablo yana kayar. */
 .thead, .row {
   --sites-min: min(150px, var(--sites-w, 220px));
   display: grid; align-items: center; column-gap: 10px; padding: 0 0 0 14px;

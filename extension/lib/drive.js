@@ -1,13 +1,8 @@
-// Google Drive "appDataFolder" istemcisi: özet, kullanıcının Drive'ında görünmeyen, yalnızca bu
-// uygulamanın erişebildiği gizli klasörde tek bir JSON dosyası olarak tutulur.
-// Kimlik doğrulama chrome.identity.launchWebAuthFlow ile (Chrome, Edge, Brave… hepsinde çalışır);
-// yalnızca "drive.appdata" izni istenir, kullanıcının diğer dosyalarına erişilmez.
+// Google Drive "appDataFolder" istemcisi: özet, yalnızca bu uygulamanın eriştiği gizli klasörde tek bir dosyadır.
 
 export const DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive.appdata';
 
-// Eklentiye gömülü OAuth istemci kimliği (Tampermonkey'deki gibi: kullanıcı yalnızca "Google ile
-// bağlan"a basıp hesabını seçer). Geliştirici bir kez Google Cloud'da oluşturur — README →
-// "Geliştirici: Google girişini bir kez yapılandırma". Gizli değildir; eklenti kodunda durabilir.
+// Eklentiye gömülü OAuth istemci kimliği (gizli değildir); geliştirici bir kez oluşturur (docs/DEVELOPMENT.md).
 // Kullanıcı Ayarlar → Gelişmiş bölümünden kendi istemcisini de girebilir.
 export const BUILTIN_CLIENT_ID = '122027948343-nbruiiir5ifq2n081dvs6n417dlu6u64.apps.googleusercontent.com';
 const SCOPES = `${DRIVE_SCOPE} openid email`;

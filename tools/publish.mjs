@@ -1,18 +1,6 @@
-// Paketi mağazaya yükler ve incelemeye gönderir.
-// Kullanım: node tools/publish.mjs <chrome|edge|firefox> <paket.zip>
-//           node tools/publish.mjs <chrome|edge|firefox> --check   (yalnızca anahtarları sınar, hiçbir şey yüklemez)
-//
-// Chrome Web Store (API v2) ortam değişkenleri:
-//   CWS_CLIENT_ID, CWS_CLIENT_SECRET, CWS_REFRESH_TOKEN  — chromewebstore kapsamlı OAuth istemcisi
-//   CWS_PUBLISHER_ID, CWS_EXTENSION_ID                   — Geliştirici Panosu'ndan
-// Microsoft Edge Add-ons (API v1.1) ortam değişkenleri:
-//   EDGE_PRODUCT_ID, EDGE_CLIENT_ID, EDGE_API_KEY        — Partner Center → Publish API
-// Firefox Add-ons (AMO API v5) ortam değişkenleri:
-//   AMO_JWT_ISSUER, AMO_JWT_SECRET                       — addons.mozilla.org → Developer Hub → Manage API Keys
-//   (Firefox paketi: dist/proxyscout-firefox-<sürüm>.zip; eklenti kimliği manifestteki gecko.id)
-//
-// Gerekli değişkenler yoksa mağaza atlanır (çıkış kodu 0), böylece mağaza hesapları açılmadan da
-// GitHub iş akışı çalışır. İlk sürüm her iki mağazada da panelden elle yüklenmelidir.
+// Paketi mağazaya yükler ve incelemeye gönderir: node tools/publish.mjs <chrome|edge|firefox> <paket.zip | --check>
+
+// Ortam değişkenleri docs/DEVELOPMENT.md, "One-time store setup" bölümündedir; değişkenleri eksik mağaza atlanır.
 import { readFileSync } from 'node:fs';
 import { createHmac, randomUUID } from 'node:crypto';
 
@@ -67,9 +55,7 @@ async function chrome(zip) {
   const up = await check(await fetch(`${base}/upload/v2/${item}:upload`, { method: 'POST', headers: { ...auth, 'Content-Type': 'application/zip' }, body: zip }), 'Yükleme');
   console.log('Yükleme yanıtı:', JSON.stringify(up));
   // Yükleme durumu kendi değişkeninde tutulur: fetchStatus yanıtında uploadState yoktur, aynı bilgi
-  // lastAsyncUploadState alanındadır. Yanıt up'ın yerine yazılınca döngü ilk yoklamada bitiyor, paket hâlâ
-  // işlenirken ya da reddedilmişken de yayın isteği gönderiliyordu.
-  // Durumlar: SUCCEEDED, IN_PROGRESS, FAILED, NOT_FOUND (yükleme kaydı bulunamadı).
+  // lastAsyncUploadState alanındadır. Durumlar: SUCCEEDED, IN_PROGRESS, FAILED, NOT_FOUND.
   let state = String(up.uploadState || '');
   let last = up;
   for (let i = 0; i < 30 && /PROGRESS/i.test(state); i++) {

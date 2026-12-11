@@ -1,70 +1,6 @@
-// Sahte tarayıcı (test yardımcısı): extension/background.js'in GERÇEK kodunu Node'da, sahte bir chrome.* API'si ve
-// sahte bir ağ ile, sanal bir saat üzerinde çalıştırır. Gerçek ağ ve gerçek bekleme yoktur: zamanlayıcılar, API
-// yanıtları, ağ gecikmeleri ve alarmlar tek bir sanal saate bağlıdır; aynı test her çalıştırmada aynı sırayla ilerler
-// (rastgele sayılar da tohumludur). Kullanan: tests/background.test.mjs.
-//
-//   import { mockBrowser, px } from './helpers/chrome-mock.mjs';
-//   test('…', async (t) => {
-//     const b = await mockBrowser(t, { local: { proxies: [px({ host: '31.0.0.1' })] } }); // çalışan başlar, init biter
-//     b.net.proxies['31.0.0.1:8080'] = {};                       // sahte ağda yanıt veren bir proxy
-//     const r = await b.cmd('connect', { id: 'http://31.0.0.1:8080' });
-//     await b.advance(60000);                                    // sanal süre
-//   });                                                          // test bitince b.close() kendiliğinden çağrılır
-//
-// mockBrowser(t, seçenekler) → b. Seçenekler:
-//   local / sync / session  depoların ilk içeriği (chrome.storage.*)
-//   firefox                 Firefox paketi gibi: browser.*, browserAction, proxy.onRequest / onError (PAC yok)
-//   browserSync: false      chrome.storage.sync yok (Opera)
-//   onChange: false         chrome.proxy.settings.onChange yok
-//   boot: false             çalışanı başlatma (test onu bir olayla uyandırır)
-//   idleKill                MV3 gibi: 30 sn olay ve API çağrısı olmazsa çalışan sonlandırılır, olay gelince yeniden başlar
-//   tabs, incognito, uiLang, dataCollection (Firefox veri izni listesi), ipcMs, seed, settle, background
-//
-// Çalışan (servis çalışanı / arka plan sayfası):
-//   b.boot() · b.kill() · b.restart()   depolar, alarmlar ve proxy ayarı aynen kalır; background.js her başlatmada
-//                                       (içe aktardığı lib dosyalarıyla birlikte) taze bir modül örneği olarak yüklenir
-//   b.alive · b.gen · b.boots · b.kills
-// Komut ve olaylar (uyuyan çalışanı uyandırır):
-//   b.cmd(ad, alanlar)      runtime.sendMessage; yanıt gelene dek saati ilerletir, data'yı döndürür (hata ise fırlatır)
-//   b.call(ad, alanlar)     aynısı, ham yanıt: { ok, data | error }
-//   b.send(ileti)           yalnızca gönderir (saat ilerlemez) → yanıt sözü
-//   b.state() · b.logs()    durum; kayıt satırları ("anahtar {parametreler}")
-//   b.fireAlarm(ad)         chrome.alarms.onAlarm (zamanını beklemeden)
-//   b.emit(olay, …)         installed, startup, connect, message, alarm, proxyError, proxyChange, authRequired,
-//                           storageChanged, command
-//   b.auth({ host, port })  webRequest.onAuthRequired → yanıt sözü;  b.authAnswer(…) yanıtlanana dek saati ilerletir
-//   b.otherExtension(fn)    proxy ayarını başka bir eklenti alır (fn: adres → yönerge; null: bırakır); b.policy(fn) kurum ilkesi
-//   b.openPort()            runtime.connect('ui') → { messages, postMessage, disconnect }
-//   b.ffRequest(adres, sekme)  Firefox proxy.onRequest dinleyicisinin yanıtı (sekme -1: eklentinin kendi isteği; adres yerine
-//                              istek nesnesinin kendisi de verilebilir: başka bir eklentinin / servis çalışanının sekmesiz isteği)
-//   b.pageFetch(adres, { tabId, originUrl })  eklenti dışı bir istek (aynı sahte ağ ve yönlendirmeden geçer); tabId -1 ve
-//                              originUrl ile: başka bir eklentinin ya da bir servis çalışanının sekmesiz isteği
-// Saat:
-//   b.advance(ms) · b.until(koşul, enÇokMs) · b.now
-// Yazılanları okumak:
-//   b.local / b.sync / b.session   depoların o anki içeriği (canlı nesneler; test doğrudan da değiştirebilir)
-//   b.syncSnapshot()               eklentinin chrome.storage.sync'e yazdığı özet (açılmış hâli)
-//   b.requests                     her ağ isteği: { t, url, method, headers, body, via, directive, done, status, gen, tabId }
-//   b.proxy.value · b.pac() · b.route(adres) · b.proxyLog    yazılan proxy ayarı, PAC yapılandırması, bir adresin rotası
-//   b.alarms · b.alarmLog · b.apiLog · b.storageLog · b.badge · b.createdTabs · b.authFlows
-//   b.errors                       arka plan kodunun bir olay dinleyicisinde / zamanlayıcıda fırlattığı hatalar (close() bunlarla başarısız olur)
-// Sahte ağ (b.net):
-//   up, realIp, latency
-//   proxies['host:port'] = { exit, anon: 'elite' | 'anonymous' | 'transparent', dead, hang, https: false, delay, failNext, type }
-//   on(eşleşme, yanıt)             eşleşme: alan adı (alt alan adlarıyla), adres öneki, RegExp ya da işlev; yanıt: metin, Response,
-//                                  { status, headers, body | json | chunks, hang, delay, error, redirect: hedef } ya da bunları döndüren
-//                                  işlev (req) → …; null dönerse sıradaki eşleşmeye / hazır sunuculara bakılır. Son eklenen önce.
-//   Hazır sunucular: httpbin.org (test sunucusu), ip-api.com, api.ipify.org, icanhazip.com, ifconfig.me,
-//   *.cloudflareaccess.com (/cdn-cgi/trace), www.wikipedia.org; diğer her adres 200 "ok" döner.
-// API hataları ve gecikmeleri: b.apiFail['alarms.create'] = 'mesaj' (önek eşleşmesi; silince düzelir), b.apiDelay['storage.local.get'] = 200.
-//
-// Başka bir arka plan dosyasını denemek için (ör. bir düzeltmesi geri alınmış kopya): PROXYSCOUT_BG ortam değişkeni
-// ya da "background" seçeneği dosya yolunu verir; kopyanın "./lib/…" içe aktarmaları gerçek extension/ klasöründen çözülür.
-//
-// Modelin sınırları: chrome.* yalnızca background.js'in kullandığı kadar taklit edilir. PAC, Chrome'un yaptığı gibi çıplak
-// bir ortamda çalıştırılır (https/wss'de yalnızca "şema://alan-adı/" görür). PAC yapılandırması (b.pac()) buildPac'in
-// ürettiği metinden okunur. Sıkıştırma akışları (CompressionStream) eşzamanlı sürümleriyle değiştirilir: gerçekleri iş
-// parçacığı havuzunda çalışır ve sanal saatle sıralanamaz.
+// Sahte tarayıcı: gerçek background.js'i sahte chrome.* API'si, sahte ağ ve sanal saatle Node'da çalıştırır.
+
+// Seçenekler, b nesnesinin üyeleri ve modelin sınırları: docs/DEVELOPMENT.md, "The mock browser".
 import vm from 'node:vm';
 import zlib from 'node:zlib';
 import path from 'node:path';
@@ -79,9 +15,8 @@ export const EXT_ID = 'abcdefghijklmnopabcdefghijklmnop';
 // Firefox, arka plan sayfasının isteklerinde originUrl / documentUrl olarak bu adresi bildirir.
 const OWN_BG = `moz-extension://${EXT_ID}/_generated_background_page.html`;
 
-// Her başlatma taze bir modül ağacı ister (lib/platform.js tarayıcıyı yüklenirken bir kez tanır; geoip, i18n… durum
-// tutar). Node modülleri adrese göre önbelleğe aldığından background.js "?psmock=N" ile içe aktarılır ve bu kanca aynı
-// eki onun içe aktardığı her dosyaya taşır.
+// Her başlatma taze bir modül ağacı ister (lib dosyaları durum tutar): background.js "?psmock=N" ile içe aktarılır
+// ve bu kanca aynı eki onun içe aktardığı her dosyaya taşır.
 const TAG = /[?&]psmock=(\d+)/;
 registerHooks({
   resolve(specifier, context, nextResolve) {

@@ -1,12 +1,4 @@
-// Manifest ve yayın hattı kuralları. Her test, koruduğu denetim bulgusunun numarasıyla başlar:
-//  K6:  yönetici sayfasına sızan bir HTML parçası (IP sorgusunun yanıtı; K10'da senkronla gelen kaynak alanı)
-//       çerçeve yükleyebiliyor, form gönderebiliyor, uzak resim ve stil dosyası çekebiliyordu. Asıl düzeltme
-//       değerlerin kaçışlanmasıdır; eklenti sayfalarının içerik politikası (CSP) ikinci savunma hattıdır.
-//  K37: yayın iş akışında belirteç her işe yazma izniyle, mağaza gizli değerleri işin tüm adımlarına veriliyordu;
-//       elle çalıştırmada her dal yayınlanabiliyor, adım çıktıları betik metnine gömülüyordu.
-//  K38: Chrome Web Store'a yüklenen paketin işlenmesi beklenmeden ve sonucu denetlenmeden yayın isteği gönderiliyordu.
-// İzin listesi testi bir bulguya değil, izinlerin fark edilmeden artmasına karşıdır.
-// Bir kuralı bilerek değiştiriyorsanız testi de gerekçesiyle birlikte güncelleyin.
+// Manifest ve yayın hattı kuralları: K6, K37, K38 ve izin listesi (bkz. docs/SECURITY.md). Kırılan testi değil kodu düzeltin.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
@@ -35,9 +27,8 @@ test('K6: sayfa politikası (MV3): betik yalnızca paketten; eval, satır içi b
     'frame-src': ["'none'"],
     'img-src': ["'self'", 'data:'],
     'font-src': ["'self'"],
-    // Stil dosyaları yalnızca paketten; satır içi yalnızca style="" özniteliği (sayfalar satır konumu ve çubuk
-    // genişliği için kullanır). Sızan bir <style> öğesi böylece uygulanmaz (sayfayı baştan giydirip sahte bir
-    // arayüz gösteremez).
+    // Stil dosyaları yalnızca paketten; satır içi yalnızca style="" özniteliği (satır konumu ve çubuk genişliği için).
+    // Sızan bir <style> öğesi uygulanmaz.
     'style-src': ["'self'"],
     'style-src-attr': ["'unsafe-inline'"],
   };
@@ -217,10 +208,9 @@ test('K37: iş akışları: yayın işleri yalnızca main dalında çalışır',
 });
 
 // ---------------------------------------------------------------- Chrome Web Store yükleme yoklaması
-// tools/publish.mjs çalıştırılmaz ve içe aktarılmaz (mağazaya yükleme yapan araçtır, içe aktarılınca da çalışır):
-// chrome() ile kullandığı check() ve chromeAuth() işlevlerinin kaynak metni dosyadan alınıp ayrı bir bağlamda,
-// sahte fetch ile denenir. O bağlamda ağ, dosya ve ortam değişkeni yoktur; beklemeler (sleep) atlanır.
-// statuses: fetchStatus'un sırayla döndürdüğü lastAsyncUploadState değerleri (sonuncusu yinelenir).
+
+// tools/publish.mjs içe aktarılmaz (içe aktarılınca çalışır): chrome(), check() ve chromeAuth() kaynak metni ayrı bir
+// bağlamda sahte fetch ile denenir. statuses: fetchStatus'un sırayla döndürdüğü durumlar (sonuncusu yinelenir).
 async function publishChrome(uploadState, statuses = []) {
   const source = read('../tools/publish.mjs');
   const fn = (name) => {

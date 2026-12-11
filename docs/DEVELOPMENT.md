@@ -56,6 +56,92 @@ test failed as it should, `SURVIVED` that the test no longer guards the rule, `S
 it changes has moved and the entry must be updated. `node tests/mutants.mjs K14` runs the entries
 whose name contains `K14`. A fix gets an entry there together with its test (see SECURITY.md).
 
+### The mock browser
+
+`tests/helpers/chrome-mock.mjs` runs the **real** `extension/background.js` in Node, with a fake
+`chrome.*` API and a fake network on a virtual clock. There is no real network and no real waiting:
+timers, API answers, network delays and alarms hang on one virtual clock, so a test runs in the same
+order every time (random numbers are seeded). `tests/background.test.mjs` uses it.
+
+```js
+import { mockBrowser, px } from './helpers/chrome-mock.mjs';
+test('…', async (t) => {
+  const b = await mockBrowser(t, { local: { proxies: [px({ host: '31.0.0.1' })] } }); // the worker starts, init ends
+  b.net.proxies['31.0.0.1:8080'] = {}; // a proxy that answers in the fake network
+  const r = await b.cmd('connect', { id: 'http://31.0.0.1:8080' });
+  await b.advance(60000); // virtual time
+}); // b.close() runs when the test ends
+```
+
+Options of `mockBrowser(t, options)`:
+
+| Option | Meaning |
+| --- | --- |
+| `local`, `sync`, `session` | first content of the stores (`chrome.storage.*`) |
+| `firefox` | like the Firefox package: `browser.*`, `browserAction`, `proxy.onRequest` / `onError`, no PAC |
+| `browserSync: false` | no `chrome.storage.sync` (Opera) |
+| `onChange: false` | no `chrome.proxy.settings.onChange` |
+| `boot: false` | the worker is not started (the test wakes it with an event) |
+| `idleKill` | like Manifest V3: the worker is killed after 30 s without an event or API call and started again by the next event |
+| `tabs`, `incognito`, `uiLang`, `dataCollection`, `ipcMs`, `seed`, `settle`, `background` | open tabs, private-window permission, interface language, Firefox data permissions, message delay, random seed, settling time, another background file |
+
+The returned `b`:
+
+- **Worker:** `b.boot()`, `b.kill()`, `b.restart()` (stores, alarms and the proxy setting stay;
+  `background.js` and the lib files it imports are loaded as a fresh module instance at every start),
+  `b.alive`, `b.gen`, `b.boots`, `b.kills`.
+- **Commands and events** (they wake a sleeping worker):
+  - `b.cmd(name, fields)`: `runtime.sendMessage`; moves the clock until the answer arrives and returns
+    its `data` (throws on an error answer). `b.call(name, fields)` returns the raw `{ ok, data | error }`.
+    `b.send(message)` only sends (the clock does not move) and returns a promise of the answer.
+  - `b.state()`, `b.logs()`: the state; the log lines as `"key {params}"`.
+  - `b.fireAlarm(name)`: `chrome.alarms.onAlarm` without waiting for its time.
+  - `b.emit(event, …)`: `installed`, `startup`, `connect`, `message`, `alarm`, `proxyError`,
+    `proxyChange`, `authRequired`, `storageChanged`, `command`.
+  - `b.auth({ host, port })`: `webRequest.onAuthRequired`, returns a promise of the answer;
+    `b.authAnswer(…)` moves the clock until it is answered.
+  - `b.otherExtension(fn)`: another extension takes the proxy setting (`fn`: URL → directive; `null`
+    gives it back). `b.policy(fn)`: a company policy does.
+  - `b.openPort()`: `runtime.connect('ui')` → `{ messages, postMessage, disconnect }`.
+  - `b.ffRequest(url, tabId)`: the answer of the Firefox `proxy.onRequest` listener (tab -1: the
+    extension's own request; a request object instead of the URL: a request without a tab from another
+    extension or a service worker).
+  - `b.pageFetch(url, { tabId, originUrl })`: a request that is not the extension's, through the same
+    fake network and routing.
+- **Clock:** `b.advance(ms)`, `b.until(condition, maxMs)`, `b.now`.
+- **Reading what was written:**
+  - `b.local`, `b.sync`, `b.session`: the stores as they are now (live objects; a test may change them).
+  - `b.syncSnapshot()`: the snapshot the extension wrote to `chrome.storage.sync`, unpacked.
+  - `b.requests`: every network request,
+    `{ t, url, method, headers, body, via, directive, done, status, gen, tabId }`.
+  - `b.proxy.value`, `b.pac()`, `b.route(url)`, `b.proxyLog`: the proxy setting that was written, the
+    PAC configuration, the route of a URL.
+  - `b.alarms`, `b.alarmLog`, `b.apiLog`, `b.storageLog`, `b.badge`, `b.createdTabs`, `b.authFlows`.
+  - `b.errors`: errors the background code threw in an event listener or a timer (`close()` fails the
+    test with them).
+- **Fake network (`b.net`):**
+  - `up`, `realIp`, `latency`.
+  - `proxies['host:port'] = { exit, anon: 'elite' | 'anonymous' | 'transparent', dead, hang, https: false, delay, failNext, type }`.
+  - `on(match, answer)`: `match` is a host name (subdomains included), a URL prefix, a RegExp or a
+    function; `answer` is text, a `Response`,
+    `{ status, headers, body | json | chunks, hang, delay, error, redirect: target }` or a function
+    `(req) → …` that returns one of them (`null`: go on to the next match or the built-in servers).
+    The one added last is tried first.
+  - Built-in servers: httpbin.org (the test server), ip-api.com, api.ipify.org, icanhazip.com,
+    ifconfig.me, `*.cloudflareaccess.com` (`/cdn-cgi/trace`), www.wikipedia.org; every other address
+    answers 200 "ok".
+- **API failures and delays:** `b.apiFail['alarms.create'] = 'message'` (matches by prefix; delete it
+  to heal), `b.apiDelay['storage.local.get'] = 200`.
+- **Another background file** (for example a copy with a fix undone): the `PROXYSCOUT_BG` environment
+  variable or the `background` option gives its path; the `./lib/…` imports of the copy are resolved
+  from the real `extension/` folder.
+
+Limits of the model: `chrome.*` is imitated only as far as `background.js` uses it. The PAC script is
+run in a bare context, as Chrome does (for https and wss it sees only `scheme://host/`), and
+`b.pac()` reads the configuration from the text `buildPac` produced. Compression streams are replaced
+by their synchronous versions: the real ones run on a thread pool and cannot be ordered by the
+virtual clock.
+
 ## Building the store packages
 
 These instructions are also for add-on reviewers.
@@ -329,7 +415,7 @@ listed in the `test` script of `package.json`) with `git add` first, or the test
 Pushes without a version bump only run the tests. Pushes to other branches and pull requests run the
 tests and a trial build ([`.github/workflows/ci.yml`](../.github/workflows/ci.yml)). To check the store
 secrets without uploading anything: **Actions → Release → Run workflow → "Yalnızca mağaza anahtarlarını
-sına"**.
+sına"** (it runs `node tools/publish.mjs <chrome|edge|firefox> --check`).
 
 Every job that uses a secret (release, stores, Opera and the secrets check) runs only on `main`: **Run
 workflow** on another branch runs only the tests. The workflow token is read-only; only the

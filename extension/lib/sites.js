@@ -1,7 +1,4 @@
-// Site testi: test sırasında çalışan proxy'lerin bu sitelere gerçekten ulaşıp ulaşmadığı ve ne kadar sürede
-// yanıt aldığı ölçülür (arka plan: background.js sitesPhase). Kullanıcının seçtiği siteler ayarlarda URL listesi
-// olarak tutulur (settings.sites); böylece senkronla diğer tarayıcılara da taşınır. Hazır siteler aşağıdadır,
-// listede olmayan her URL kullanıcının eklediği sitedir.
+// Site testi: hazır siteler ve adres denetimi; kullanıcının seçtiği siteler ayarlarda URL listesidir (settings.sites).
 
 export const BUILTIN_SITES = [
   { url: 'https://www.youtube.com/', name: 'YouTube', short: 'YT', on: true },

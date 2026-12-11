@@ -1,7 +1,4 @@
-// Ayarlar: varsayılan değerler ve doğrulama (arka plan ve senkron ortak kullanır).
-// Ayarlar üç yerden gelir: bu cihazın kayıtlı verisi (eski sürümlerinki dahil), ayar formu ve senkronla başka bir
-// cihaz. Hepsi kullanılmadan önce buradan geçer: aralık dışı bir sayı ya da bozuk bir liste (zaman aşımı 0,
-// 1e-9 dakikalık yeniden test, adres olmayan bir site) testleri ve yönlendirmeyi sessizce bozmasın.
+// Ayarlar: varsayılan değerler ve doğrulama; kayıtlı veri, ayar formu ve senkrondan gelen her ayar buradan geçer.
 import { DEFAULT_SITES, normalizeSiteUrl } from './sites.js';
 import { cleanSiteEntry, cleanBypassEntry } from './pac.js';
 
@@ -28,10 +25,8 @@ export const DEFAULT_SETTINGS = {
   syncCreds: false,       // kendi proxy'lerin kullanıcı adı/şifresi ve "Benim proxy'lerim" liste adresleri yalnızca bu açıkken senkronize edilir
 };
 
-// Cihazda kalan ayarlar (senkronize edilmez).
-// webrtcProtect: izni ("privacy") her tarayıcıda ayrıca verilir; başka cihaza taşınırsa orada izinsiz açık görünürdü.
-// syncCreds: şifrelerin cihazdan çıkmasına her cihazda ayrıca karar verilir.
-// syncChrome: kendi tarayıcı senkronunu kapatan cihaz, Drive'daki özet üzerinden diğer cihazlarınkini de kapatmasın.
+// Cihazda kalan ayarlar (senkronize edilmez): izinler ve şifrelerin cihazdan çıkması her cihazda ayrıca karara
+// bağlanır; tarayıcı senkronunu kapatan cihaz da diğerlerininkini kapatmasın.
 export const LOCAL_ONLY_SETTINGS = ['driveClientId', 'webrtcProtect', 'syncCreds', 'syncChrome'];
 
 // ---------------------------------------------------------------- doğrulama

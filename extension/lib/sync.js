@@ -1,11 +1,4 @@
-// Senkronizasyon özeti (snapshot): cihazlar arasında taşınan küçük, sıkıştırılmış durum.
-// Binlerce ölü/yeni proxy taşınmaz (her cihaz yeniden indirebilir); yalnızca değerli kısım:
-// çalışan proxy'ler (test sonuçlarıyla), favoriler, kullanıcının eklediği proxy'ler,
-// kaynak seçimleri ve ayarlar. Birleştirme "son yazan kazanır" mantığıyla, alan bazında yapılır:
-// her ayarın ve her kaynağın kendi zaman damgası (keyTs, srcTs), silinen kullanıcı kaynaklarının da silme kaydı
-// (srcDel) vardır. Eskiden ayarların tümü tek, kaynak listesi tek damga taşıyordu: yeni kurulan bir cihaz ilk
-// alımdan önce tek bir ayarı değiştirince diğer cihazların bütün ayarlarını varsayılana çeviriyor, bir kaynağı
-// açıp kapatınca onların eklediği kaynakları siliyordu.
+// Senkronizasyon özeti (snapshot): cihazlar arasında taşınan küçük, sıkıştırılmış durum ve alan bazında birleştirme.
 import { DEFAULT_SETTINGS, LOCAL_ONLY_SETTINGS, cleanSetting } from './settings.js';
 import { DEFAULT_SOURCES } from './sources.js';
 import { validProxyHost, isPublicIPv4 } from './parse.js';
@@ -27,11 +20,8 @@ const MAX_SOURCES = 1000; // bir özetten işlenen kaynak
 const MAX_TOMBSTONES = 200; // saklanan silme kaydı (en yenileri)
 const MAX_BYTES = 8 * 1024 * 1024; // açılmış özetin boyutu
 
-// Saati ileride olan bir cihazın zaman damgaları olduğu gibi alınsaydı yerelde kalıcı olurdu: bir yıl ileri tarihli
-// tek bir özetten sonra o tarihe kadar hiçbir değişiklik (ne başka cihazdan ne bu cihazın kendi testinden) üstün
-// gelemezdi. Gelen her damga en çok bu kadar ileride sayılır; pay, cihazlar arasındaki küçük saat farkları ve
-// dakikaya yuvarlama içindir. Sınır her birleştirmede o anki saate göre uygulanır: önlenen, damganın yerelde kalıcı
-// olmasıdır; saati hâlâ ileride olan cihazın değeri, damgası gelecekte kaldığı sürece üstün gelmeyi sürdürür.
+// Gelen her damga en çok bu kadar ileride sayılır (pay: küçük saat farkları ve dakikaya yuvarlama); yoksa saati
+// ileride bir cihazın damgası yerelde kalıcı olur, o tarihe dek hiçbir değişiklik üstün gelemezdi.
 const FUTURE_MS = 5 * 60000;
 // Geçerli (sonlu, pozitif) damga, en çok max; değilse 0.
 const stamp = (v, max) => (Number.isFinite(v) && v > 0 ? Math.min(v, max) : 0);
@@ -61,10 +51,8 @@ function packProxy(p, creds = true) {
     p.country || '', p.city || '', min(p.lastCheck), p.ok || 0, p.fail || 0,
     (p.fav ? 1 : 0) | (p.mine ? 2 : 0), min(p.flagTs), p.source || '',
   ];
-  // Kimlik bilgisinin son değiştiği an da gider: değişen şifre diğer cihazlardaki eskisinin yerini alabilsin.
-  // Bu an da dakikadır ama yuvarlanmaz (kesirli): yuvarlansaydı aynı dakikadaki ikinci değişiklik (yanlış yazılıp
-  // hemen düzeltilen şifre) diğer cihaza hiç ulaşmaz, yukarı yuvarlanan eski damga da yeni şifrenin yerine eskisini
-  // geri getirebilirdi.
+  // Kimlik bilgisinin son değiştiği an da gider (değişen şifre eskisinin yerini alabilsin). Yuvarlanmaz: aynı
+  // dakikadaki ikinci değişiklik de ulaşsın, yukarı yuvarlanan eski damga yeni şifreyi ezmesin.
   if (creds && p.user) row.push(p.user, p.pass || '', stamp(p.credTs, Infinity) / 60000);
   return row;
 }
@@ -122,9 +110,8 @@ function parses(url) {
 // Liste adresi ayrıştırılabilmelidir: "http://" gibi bir adres Kaynaklar ekranını (sourceHome) hataya düşürürdü.
 const feedOk = (f) => !!f && TYPES.includes(f.type) && typeof f.url === 'string' && f.url.length < 2048 && /^https?:\/\//i.test(f.url) && parses(f.url);
 
-// Kaynağın senkrona giren hâli: yalnızca bilinen alanlar, her biri denetlenmiş olarak; geçersiz kaynak için null.
+// Kaynağın senkrona giren hâli: yalnızca bilinen, denetlenmiş alanlar; geçersiz kaynak için null.
 // Varsayılan kaynaklarda yalnızca seçim (açık/kapalı, türler) taşınır; adresleri her cihazın kendi listesindedir.
-// Kaynak olduğu gibi kopyalanırken başka cihazdan gelen her alan (ör. arayüzün HTML'e bastığı "failed") yerele giriyordu.
 export function cleanSource(s) {
   if (!s || typeof s !== 'object' || typeof s.id !== 'string' || !SOURCE_ID.test(s.id)) return null;
   if (s.types != null && !typeList(s.types)) return null;
@@ -162,11 +149,8 @@ function tombstones(list, max = Infinity) {
 }
 const tombList = (m) => [...m].sort((a, b) => b[1] - a[1]).slice(0, MAX_TOMBSTONES);
 
-// state: { proxies, settings, settingsTs, sources, sourcesTs, device } ve isteğe bağlı keyTs (ayar → an),
-// srcTs (kaynak kimliği → an), srcDel (silinen kullanıcı kaynakları: [kimlik, an]), creds (varsayılan true).
-// creds = false: kullanıcı adı/şifreler ve "Benim proxy'lerim" kaynakları (adresleri çoğu zaman sağlayıcı
-// anahtarını taşır) özete hiç yazılmaz.
-// keyTs / srcTs / srcDel yeni alanlardır; eski sürümler bunları yok sayar ve settingsTs / sourcesTs'ye bakar.
+// state: { proxies, settings, settingsTs, sources, sourcesTs, device } ve isteğe bağlı keyTs, srcTs, srcDel, creds.
+// creds = false: kullanıcı adı/şifreler ve "Benim proxy'lerim" kaynakları yazılmaz. Eski sürüm yalnızca *Ts'ye bakar.
 export function buildSnapshot({ proxies, settings, settingsTs, sources, sourcesTs, device, keyTs, srcTs, srcDel, creds = true }, maxProxies) {
   const list = snapshotCandidates(proxies).slice(0, maxProxies);
   const s = { ...settings };
@@ -188,9 +172,8 @@ export function buildSnapshot({ proxies, settings, settingsTs, sources, sourcesT
     settingsTs: top(settingsTs, ...Object.values(kts || {})),
     ...(kts && { keyTs: kts }),
     sources: src,
-    // Eski sürüm, damgası yeni olan listeyi kendi listesinin yerine koyar ve listede olmayan kullanıcı kaynaklarını
-    // siler. "Benim proxy'lerim" kaynakları bilerek çıkarılmış bir liste ona yeni diye sunulmaz (damga 0),
-    // yoksa o cihazdaki liste kaynakları silinirdi.
+    // Eski sürüm, damgası yeni olan listeyi kendisininkinin yerine koyar. "Benim proxy'lerim" kaynakları çıkarılmış
+    // liste ona yeni diye sunulmaz (damga 0), yoksa o cihazdaki liste kaynakları silinirdi.
     sourcesTs: src.length < all.length ? 0 : top(sourcesTs, ...Object.values(sts || {}), ...(dels || []).map((d) => d[1])),
     ...(sts && { srcTs: sts }),
     ...(dels && { srcDel: dels }),
@@ -227,14 +210,13 @@ export function clampLocalStamps(local, now = Date.now()) {
 
 const TEST_FIELDS = ['status', 'anon', 'ssl', 'sslMs', 'latency', 'lastCheck', 'ok', 'fail', 'country', 'city'];
 
-// Uzak özeti yerel duruma uygular.
-// local = { proxies: Map, settings, settingsTs, keyTs, sources, sourcesTs, srcTs, srcDel } (keyTs, srcTs ve srcDel yoksa boş sayılır).
-// Dönüş: { added, updated, healed, settings: bool, sources: bool }; settings / sources yalnızca ayarlar ya da kaynak
-// listesi gerçekten değiştiyse true olur; healed: yalnızca ileri kalmış damgası düzeltilen proxy'ler (kaydedilmeli).
-// Değişen yerel nesneler yerinde güncellenir ya da local üzerinde yenisiyle değiştirilir; damgalar (keyTs, srcTs,
-// srcDel, settingsTs, sourcesTs) değer değişmese de değişebilir, çağıran bunları her birleştirmeden sonra local'den
-// geri almalıdır.
-// opts.now: sınama için saat. Özetin kendi anı (snap.ts) da yerinde sınırlanır: çağıran onu "görüldü" işareti olarak saklar.
+/**
+ * Uzak özeti yerel duruma uygular; değişen nesneler ve damgalar local üzerinde güncellenir (çağıran geri almalıdır).
+ * @param {object} local { proxies: Map, settings, settingsTs, keyTs, sources, sourcesTs, srcTs, srcDel }
+ * @param {object} snap Uzak özet; kendi anı (ts) da yerinde sınırlanır (çağıran onu "görüldü" işareti olarak saklar).
+ * @param {{ now?: number, maxProxies?: number }} [opts] now: sınama için saat.
+ * @returns {{ added, updated, healed, settings: boolean, sources: boolean }} healed: yalnızca damgası düzeltilen proxy'ler.
+ */
 export function mergeSnapshot(local, snap, opts) {
   const res = { added: [], updated: [], healed: [], settings: false, sources: false };
   if (!snap || snap.v !== SNAPSHOT_VERSION) return res;
@@ -310,10 +292,8 @@ function mergeSettings(local, snap, max, res) {
 
 const DEFAULT_IDS = new Set(DEFAULT_SOURCES.map((s) => s.id));
 
-// Kaynaklar da tek tek birleştirilir. Varsayılan kaynaklarda seçim (açık/kapalı, türler) damgası yeni olandan
-// alınır. Kullanıcı kaynakları birleşimdir: uzaktaki özette olmayan yerel kaynak silinmez (gönderen onu hiç
-// görmemiş, eski sürüm ya da "Benim proxy'lerim" kaynaklarını göndermeyen bir cihaz olabilir); silme yalnızca
-// silme kaydıyla (srcDel) taşınır.
+// Kaynaklar tek tek birleştirilir: varsayılanlarda seçim damgası yeni olandan alınır. Kullanıcı kaynakları
+// birleşimdir: uzakta olmayan yerel kaynak silinmez; silme yalnızca silme kaydıyla (srcDel) taşınır.
 function mergeSources(local, snap, max, res) {
   // srcTs göndermeyen cihaz eski sürümdür: liste damgası, gönderdiği her kaynağın damgası sayılır.
   const perSrc = isObj(snap.srcTs) ? snap.srcTs : null;
@@ -402,9 +382,8 @@ export function stampSettings(prev, next, keyTs, now = Date.now()) {
   return { keyTs: out, changed };
 }
 
-// Kaydedilen kaynak listesini damgalar. Senkrona giren hâli (varsayılan kaynakta seçim, kullanıcı kaynağında
-// bilinen alanlar) değişen ya da yeni eklenen her kaynak now damgasını alır; listeden çıkan kullanıcı kaynağı için
-// silme kaydı tutulur ki başka bir cihazın özeti onu geri getirmesin. İndirme istatistikleri değişiklik sayılmaz.
+// Kaydedilen kaynak listesini damgalar: senkrona giren hâli değişen ya da yeni her kaynak now damgasını alır, listeden
+// çıkan kullanıcı kaynağı için silme kaydı tutulur. İndirme istatistikleri değişiklik sayılmaz.
 export function stampSources(prev, next, srcTs, srcDel, now = Date.now()) {
   const out = { ...srcTs };
   const dels = tombstones(srcDel);
@@ -426,9 +405,8 @@ export function stampSources(prev, next, srcTs, srcDel, now = Date.now()) {
   return { srcTs: out, srcDel: tombList(dels), changed };
 }
 
-// 1.2.7'den yükseltilen kurulum için (damga haritaları henüz kayıtlı değil): varsayılandan farklı her ayar ve kaynak
-// seçimi ile kullanıcının eklediği her kaynak, o sürümün tek damgasını alır; böylece ilk birleştirmede korunurlar.
-// O damga da yoksa 1: hiç değiştirilmemişten (0) yeni, gerçek her değişiklikten eski. Var olan harita aynen döner.
+// 1.2.7'den yükseltme (damga haritaları yok): varsayılandan farklı her ayar ve kaynak seçimi ile kullanıcı kaynakları
+// o sürümün tek damgasını alır (yoksa 1: değiştirilmemişten yeni, her gerçek değişiklikten eski).
 export function initSyncMeta({ settings, settingsTs, sources, sourcesTs, keyTs, srcTs } = {}) {
   if (!isObj(keyTs)) {
     keyTs = {};
