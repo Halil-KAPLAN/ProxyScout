@@ -1,0 +1,236 @@
+// Mutasyon denetimi: her düzeltme bir kopyada tek tek geri alınır, onu koruyan test kırılmalıdır (bkz. docs/SECURITY.md).
+import { readFileSync, writeFileSync, cpSync, rmSync, mkdtempSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { availableParallelism, tmpdir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const BG = 'extension/background.js';
+const PAC = 'extension/lib/pac.js';
+const PARSE = 'extension/lib/parse.js';
+const SYNC = 'extension/lib/sync.js';
+const SETTINGS = 'extension/lib/settings.js';
+const UI = 'extension/lib/ui.js';
+const MANIFEST = 'extension/manifest.json';
+const RELEASE = '.github/workflows/release.yml';
+const PUBLISH = 'tools/publish.mjs';
+const T_BG = 'tests/background.test.mjs';
+const T_PAC = 'tests/pac.test.mjs';
+const T_PARSE = 'tests/parse.test.mjs';
+const T_SYNC = 'tests/sync.test.mjs';
+const T_SET = 'tests/settings.test.mjs';
+const T_I18N = 'tests/i18n.test.mjs';
+const T_MAN = 'tests/manifest.test.mjs';
+
+const VALID = "return !!key && t > s && t <= s + 600 && pxMac(key, text, mac.length) === mac;";
+const VIA = "return pxHostOk(host) && +port > 0 && +port < 65536 ? kind + ' ' + host + ':' + port : 'PROXY 0.0.0.0:9';";
+const TAB = "tab: { ...cfg, hostMap: {}, direct: [], token: '' }";
+const KEEP = 'const keepProxy = (p) => !!(p.mine || p.fav) || isPublicIPv4(p.host);';
+const CREDS = 'creds: !!S.settings.syncCreds && (await credsSyncAllowed()),';
+const NEG = 'if (badAt > okAt && Date.now() - badAt < 10000) return false;';
+const UP = 'else if (!(await net.up(wasAlive ? Date.now() : t0))) {';
+const MANUAL = 'if (!/^\\d{1,5}$/.test(port) || !validPort(port) || !validProxyHost(host)) continue;';
+
+// [ad, dosya, aranan metin (dosyada tam bir kez geçmeli), yerine yazılan, test dosyası, kırılması beklenen testin adının başı]
+const MUTANTS = [
+  ['K1-local-ipv6', PAC, "if (host.indexOf('.') === -1 && host.indexOf(':') === -1) return true;", "if (host.indexOf('.') === -1) return true;", T_PAC, 'K1'],
+  ['K1-cidr-host', PAC, '      if (ip === -1) continue;\n', '', T_PAC, 'K1'],
+
+  ['K2-mac', PAC, VALID, 'return !!key && t > s && t <= s + 600;', T_PAC, 'K2'],
+  ['K2-expiry', PAC, VALID, 'return !!key && pxMac(key, text, mac.length) === mac;', T_PAC, 'K2'],
+  ['K2-future', PAC, VALID, 'return !!key && t > s && pxMac(key, text, mac.length) === mac;', T_PAC, 'K2'],
+  ['K2-empty-key', PAC, VALID, 'return t > s && t <= s + 600 && pxMac(key, text, mac.length) === mac;', T_PAC, 'K2'],
+  ['K2-last-pxc', PAC, "i = url.lastIndexOf('__pxc=');", "i = url.indexOf('__pxc=');", T_PAC, 'K2'],
+  ['K2-last-pxd', PAC, "i = url.lastIndexOf('__pxd=');", "i = url.indexOf('__pxd=');", T_PAC, 'K2'],
+  ['K2-ff-tab-key', BG, TAB, 'tab: { ...cfg, hostMap: {}, direct: [] }', T_BG, 'K2/K35'],
+
+  ['K4-mandatory', BG, 'mandatory: !!act }', 'mandatory: false }', T_BG, 'K4'],
+  ['K4-apply-control', BG, 'return { ok: !error && !(want && lostControl(S.control)), control: S.control, error };', 'return { ok: !error, control: S.control, error };', T_BG, 'K4'],
+  ['K4-connect-apply', BG, "    if (!ap.ok) {\n      const error = ap.error ? 'apply' : 'control';", "    if (false) {\n      const error = ap.error ? 'apply' : 'control';", T_BG, 'K4'],
+  ['K4-blackhole', PAC, 'pxHostOk(m[1]) ? d : BLACKHOLE;', "pxHostOk(m[1]) ? d : 'DIRECT';", T_PAC, 'K4'],
+  ['K4-wildcard-only', PAC, "  if (!/[a-z0-9]/.test(x) && x !== typed) return '';\n", '', T_PAC, 'K4'],
+  ['K4-own-property', PAC, 'if (Object.prototype.hasOwnProperty.call(cfg.hostMap, host)) return cfg.hostMap[host];', 'if (cfg.hostMap[host]) return cfg.hostMap[host];', T_PAC, 'K4'],
+
+  ['K5-unknown', BG, '  if (!p) return {};\n  if (!p.user) return { cancel: true };', '  if (!p || !p.user) return { cancel: true };', T_BG, 'K5'],
+  ['K5-once', BG, '  if (n > 1) return { cancel: true };\n', '', T_BG, 'K5'],
+  ['K5-ready', BG, 'const authAnswer = (d) => ready.then(() => proxyAuth(d)).catch(() => ({}));', 'const authAnswer = async (d) => proxyAuth(d);', T_BG, 'K5'],
+  ['K5-init-failed', BG, 'ready.then(() => proxyAuth(d)).catch(() => ({}))', 'ready.then(() => proxyAuth(d)).catch(() => ({ cancel: true }))', T_BG, 'K5'],
+
+  ['K6-check-ip', BG, 'return { ip, ms, realIp, countryCode, country: str(g.country), city: str(g.city), only: only.length };', 'return { ip, ms, realIp, ...g, only: only.length };', T_BG, 'K6'],
+  ['K6-esc', UI, "replace(/[&<>\"']/g,", 'replace(/[&"\']/g,', T_I18N, 'esc()'],
+  ['K6-page-policy', MANIFEST, "\"extension_pages\": \"script-src 'self';", "\"extension_pages\": \"script-src 'self' 'unsafe-eval';", T_MAN, 'K6: sayfa politikası'],
+  ['K6-page-messages', MANIFEST, '  "host_permissions": [', '  "externally_connectable": { "matches": ["<all_urls>"] },\n  "host_permissions": [', T_MAN, 'İzin listeleri'],
+  ['K7-geo-type', BG, "if (typeof g.countryCode !== 'string' || !/^[A-Z]{2}$/.test(g.countryCode)) return;", "if (!/^[A-Z]{2}$/.test(g.countryCode || '')) return;", T_BG, 'K7'],
+  ['K7-init-records', BG, "if (!p || typeof p !== 'object' || typeof p.id !== 'string' || typeof p.type !== 'string' || typeof p.host !== 'string') {", "if (!p || typeof p !== 'object') {", T_BG, 'K7'],
+  ['K7-init-step', BG, "      log('err', 'log.jobError', { label: 'init', err: errParam(e) });\n    }\n  };", '      throw e;\n    }\n  };', T_BG, 'K7'],
+
+  ['K8-list-cap', BG, "        if (S.proxies.size >= MAX_PROXIES) {\n          if (!full) (full = true), log('warn', 'log.listFull', { max: MAX_PROXIES });\n          continue;\n        }\n", '', T_BG, 'K8'],
+  ['K8-cut-line', BG, "const text = truncated ? body.slice(0, body.lastIndexOf('\\n') + 1) : body;", 'const text = body;', T_BG, 'K8'],
+  ['K8-body-max', BG, 'max: LIST_MAX, redirect }', 'max: Infinity, redirect }', T_BG, 'K8'],
+  ['K9-decode', PARSE, '  try {\n    return decodeURIComponent(s);\n  } catch {\n    return s;\n  }', '  return decodeURIComponent(s);', T_PARSE, 'kullanıcı adı ve şifredeki bozuk'],
+
+  ['K10-save-settings', BG, 'S.settings = sanitizeSettings({ ...prev, ...settings });', 'S.settings = { ...prev, ...settings };', T_BG, 'K10'],
+  ['K10-heal-stamps', BG, 'const h = clampLocalStamps(local);', 'const h = { ids: [], meta: false };', T_BG, 'K10'],
+  ['K10-judge-http', SETTINGS, "v.length <= 500 && /^http:\\/\\//i.test(v) && parses(v)", 'v.length <= 500 && parses(v)', T_SET, 'test adresi'],
+  ['K10-local-only', SETTINGS, "['driveClientId', 'webrtcProtect', 'syncCreds', 'syncChrome']", "['driveClientId', 'webrtcProtect', 'syncCreds']", T_SYNC, 'cihazda kalan ayarlar'],
+
+  ['K12-ensure', BG, 'if (a?.periodInMinutes !== periodInMinutes || stuck) await chrome.alarms.create(', 'await chrome.alarms.create(', T_BG, 'K12'],
+  ['K12-stuck', BG, 'const stuck = a?.scheduledTime > Date.now() + (periodInMinutes + 1) * 60000;', 'const stuck = false;', T_BG, 'K12'],
+  ['K12-startup-pull', BG, 'ready.then(() => pullDue(14) && syncPullAll()).catch(() => {});', 'ready.then(() => syncPullAll()).catch(() => {});', T_BG, 'K12'],
+  ['K12-last-check', BG, '  S.sync.chrome.lastCheck = Date.now(); // deneme anı: başarısız yoklama da her uyanışta yinelenmesin\n', '', T_BG, 'K12'],
+
+  ['K13-same', BG, 'const same = () => seq === connectSeq && S.active.enabled && S.active.id === cur.id;', 'const same = () => true;', T_BG, 'K13'],
+  ['K14-retry', BG, "if (r.ok || p.status !== 'alive' || !/^(connect|timeout|http:5\\d\\d)$/.test(r.error) || job?.cancelled) return r;", 'if (true) return r;', T_BG, 'K14'],
+  ['K14-retry-5xx', BG, '!/^(connect|timeout|http:5\\d\\d)$/.test(r.error)', '!/^(connect|timeout)$/.test(r.error)', T_BG, 'K14'],
+  ['K14-unsure', BG, UP, 'else if (false) {', T_BG, 'K14'],
+  ['K14-evidence-after-failure', BG, UP, 'else if (!(await net.up(t0))) {', T_BG, 'K14'],
+  ['K14-evidence-window', BG, 'if (okAt > since) return true;', 'if (Date.now() - okAt < 5000) return true;', T_BG, 'K14'],
+  ['K14-verdict-lifted', BG, NEG, 'if (Date.now() - badAt < 10000) return false;', T_BG, 'K14'],
+  ['K14-verdict-kept', BG, NEG, '', T_BG, 'K14'],
+  ['K14-unsure-max', BG, "if (++run >= UNSURE_MAX) abortJob(job, 'log.judgeLost', { judge });", '', T_BG, 'K14'],
+  ['K14-unsure-https', BG, ' && !(await net.up(p.ssl === true ? Date.now() : t0))) {', ' && false) {', T_BG, 'K14'],
+  ['K14-unsure-sites', BG, 'if (Object.values(sites).every((x) => !x.ok) && !(await net.up(Date.now()))) continue;', '', T_BG, 'K14'],
+
+  ['K15-delete', BG, 'return removeIds(ids.filter((id) => id !== keep));', 'return removeIds(ids);', T_BG, 'K15'],
+  ['K15-purge', BG, "p.status === 'dead' && !(S.active.enabled && S.active.id === p.id)", "p.status === 'dead'", T_BG, 'K15'],
+  ['K16-verify-control', BG, "    if (!inControl()) r = { ok: false, error: 'control' };\n", '', T_BG, 'K16'],
+  ['K16-mark-lost', BG, "    S.active = { ...S.active, failed: 'control' };\n    saveActive();\n    log('err', 'log.controlLost');\n    flush();\n  });", '  });', T_BG, 'K16'],
+  ['K16-lost-kinds', BG, "return c === 'controlled_by_other_extensions' || c === 'not_controllable';", "return c !== 'controllable_by_this_extension' && c !== 'controlled_by_this_extension';", T_BG, 'K16'],
+  ['K16-regain', BG, "if (inControl()) return void (S.active.failed === 'control' && watchActive());", "if (inControl()) { if (S.active.failed === 'control') { S.active = { ...S.active, failed: null }; saveActive(); flush(); } return; }", T_BG, 'K16'],
+  ['K17-stop-https', BG, '  } else if (!S.settings.sslTest) {', '  } else {', T_BG, 'K17'],
+  ['K18-rank', BG, '(a, b) => (rank[a.anon] ?? 3) - (rank[b.anon] ?? 3) || (a.sslMs ?? 1e9) - (b.sslMs ?? 1e9) || a.latency - b.latency,', '(a, b) => rank[a.anon] - rank[b.anon] || (a.sslMs ?? 1e9) - (b.sslMs ?? 1e9) || a.latency - b.latency,', T_BG, 'K18'],
+  ['K19-map-host', BG, 'us.map((u) => [siteHostname(u), directiveFor(p)])', 'us.map((u) => [siteHost(u), directiveFor(p)])', T_BG, 'K19'],
+  ['K19-skip-open', BG, 'skip = urls.filter((u) => open.has(siteHostname(u)));', 'skip = [];', T_BG, 'K19'],
+  ['K19-ff-own-origin', BG, "const own = d.tabId === -1 && String(d.originUrl || d.documentUrl || '').startsWith(OWN);", 'const own = d.tabId === -1;', T_BG, 'K19'],
+  ['K19-ff-tab-map', BG, TAB, "tab: { ...cfg, direct: [], token: '' }", T_BG, 'K19'],
+  ['K20-no-pac', BG, 'ctrls: new Set(), noPac: true };', 'ctrls: new Set(), noPac: false };', T_BG, 'K20'],
+
+  ['K25-creds', BG, CREDS, 'creds: true,', T_BG, 'K25'],
+  ['K25-creds-firefox', BG, CREDS, 'creds: !!S.settings.syncCreds,', T_BG, 'K25'],
+  ['K25-clear-copy', BG, '    if (prev.syncChrome && !S.settings.syncChrome) {', '    if (false) {', T_BG, 'K25'],
+  ['K25-default', BG, 'stored.syncCreds = !!(sy.chrome?.lastPush || sy.drive?.lastPush);', 'stored.syncCreds = true;', T_BG, 'K25'],
+
+  ['K31-exit-ip', BG, '  if (!m) return (text.match(IPV4) || []).pop();\n  return isIp(m[1].trim()) ? m[1].trim() : undefined;', '  return (text.match(IPV4) || []).pop();', T_BG, 'K31'],
+  ['K31-error-kind', BG, 'const errs = e.errors || [e];', 'const errs = e.errors || [];', T_BG, 'K31'],
+
+  ['K32-public-only', PARSE, 'if (!isPublicIPv4(host) || !validPort(port)) continue;', 'if (!validPort(port)) continue;', T_PARSE, 'herkese açık liste: yerel'],
+  ['K32-leading-zero', PARSE, '/^(0|[1-9]\\d{0,2})\\.(0|[1-9]\\d{0,2})\\.(0|[1-9]\\d{0,2})\\.(0|[1-9]\\d{0,2})$/', '/^(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})$/', T_PARSE, 'herkese açık liste: yerel'],
+  ['K32-manual-port', PARSE, MANUAL, 'if (!validPort(port) || !validProxyHost(host)) continue;', T_PARSE, 'elle içe aktarma: port'],
+  ['K32-manual-host', PARSE, MANUAL, 'if (!/^\\d{1,5}$/.test(port) || !validPort(port)) continue;', T_PARSE, 'elle içe aktarma: adres'],
+
+  ['K33-same-check', BG, 'const r = bad ? await verifyRoute() : await checkTwice(p);', 'const r = await checkTwice(p);', T_BG, 'K33'],
+  ['K33-debounce', BG, 'errDebounce || watching || Date.now() - watchEnded < 60000) return;', 'errDebounce) return;', T_BG, 'K33'],
+  ['K33-witness-delay', BG, 'const timer = setTimeout(askWitnesses, 1500);', 'const timer = setTimeout(askWitnesses, 0);', T_BG, 'K33'],
+
+  ['K35-direct', BG, '  if (mineHosts.size && S.active.enabled) await applyProxy(undefined, [...mineHosts]);\n  else if (mineHosts.size) directHosts = [...mineHosts];', '', T_BG, 'K35'],
+  ['K35-remember', BG, '  else if (mineHosts.size) directHosts = [...mineHosts];', '', T_BG, 'K35'],
+  ['K35-window', BG, '    if (S.active.enabled) await applyProxy(undefined, []);\n    else directHosts = [];', '    void 0;', T_BG, 'K35'],
+  ['K35-redirect', BG, "const redirect = s.mine && S.active.enabled ? 'manual' : 'follow';", "const redirect = 'follow';", T_BG, 'K35'],
+  ['K35-ff-tab-direct', BG, TAB, "tab: { ...cfg, hostMap: {}, token: '' }", T_BG, 'K2/K35'],
+  ['K36-null', BG, '        return [info, null];', '        return info;', T_BG, 'K36'],
+  ['K36-blackhole', BG, "return S.active.enabled ? [toProxyInfo('PROXY 0.0.0.0:9'), null] : { type: 'direct' };", "return { type: 'direct' };", T_BG, 'K36'],
+  ['K37-token', RELEASE, 'permissions:\n  contents: read\n', 'permissions:\n  contents: write\n', T_MAN, 'K37: iş akışları: belirteç'],
+  ['K37-branch', RELEASE, "if: ${{ github.ref == 'refs/heads/main' && !inputs.check_only }}", 'if: ${{ !inputs.check_only }}', T_MAN, 'K37: iş akışları: yayın işleri'],
+  ['K38-state', PUBLISH, "state = String(last.lastAsyncUploadState || '');", "state = String(last.uploadState || '');", T_MAN, 'K38'],
+  ['K38-unknown', PUBLISH, 'if (!/^SUCCE/i.test(state) || up.itemError?.length)', 'if (/FAIL/i.test(state) || up.itemError?.length)', T_MAN, 'K38'],
+  ['K40-own-requests', BG, '  job?.ctrls.add(ctrl);\n  const timer = setTimeout(() => ctrl.abort(), ms);', '  (job || S.job)?.ctrls.add(ctrl);\n  const timer = setTimeout(() => ctrl.abort(), ms);', T_BG, 'K40'],
+
+  ['K43-key', BG, "S.token = typeof d.markKey === 'string' && /^[0-9a-f]{32}$/.test(d.markKey) ? d.markKey : randomHex(16);", 'S.token = d.markKey || d.token || randomHex(16);', T_BG, 'K43'],
+  ['K43-remove', BG, "if ('token' in d) await step(() => chrome.storage.local.remove('token'));", '', T_BG, 'K43'],
+  ['K44-purge', BG, KEEP, 'const keepProxy = () => true;', T_BG, 'K44'],
+  ['K44-purge-own', BG, KEEP, 'const keepProxy = (p) => isPublicIPv4(p.host);', T_BG, 'K44'],
+  ['K44-purge-active', BG, 'if (!keepProxy(p) && !(S.active.enabled && S.active.id === p.id)) {', 'if (!keepProxy(p)) {', T_BG, 'K44'],
+  ['K44-directive-host', PAC, ' && /^[A-Za-z0-9]/.test(m[1]) && pxHostOk(m[1]) ? d : BLACKHOLE;', ' && /^[A-Za-z0-9]/.test(m[1]) ? d : BLACKHOLE;', T_PAC, 'K44'],
+  ['K44-via-host', PAC, VIA, "return +port > 0 && +port < 65536 ? kind + ' ' + host + ':' + port : 'PROXY 0.0.0.0:9';", T_PAC, 'K44'],
+  ['K44-via-port', PAC, VIA, "return pxHostOk(host) ? kind + ' ' + host + ':' + port : 'PROXY 0.0.0.0:9';", T_PAC, 'K44'],
+  ['K44-hex-label', PAC, 'if (!/^(?:[0-9]+|0[xX][0-9a-fA-F]*)$/.test(a[a.length - 1])) return true;', 'if (!/^[0-9]+$/.test(a[a.length - 1])) return true;', T_PAC, 'K44'],
+  ['K44-manual-hex', PARSE, '(?:\\d+|0x[0-9a-f]*)$/.test(h)', '(?:\\d+)$/.test(h)', T_PARSE, 'elle içe aktarma: adres'],
+  ['K44-sync-host', SYNC, '!validProxyHost(host.toLowerCase())', '!/^[a-z0-9.-]{1,253}$/i.test(host)', T_SYNC, 'K44'],
+  ['K44-sync-public', SYNC, '  if (!(num(flags) & 3) && !isPublicIPv4(host)) return null;\n', '', T_SYNC, 'K44'],
+
+  ['K45-watch', BG, '  watching = true;\n  const awake = keepAwake();', '  watching = true;\n  const awake = () => {};', T_BG, 'K45'],
+  ['K45-sync', BG, '  let retry = false;\n  const awake = keepAwake();', '  let retry = false;\n  const awake = () => {};', T_BG, 'K45'],
+  ['K46-witnesses', BG, 'if (!r.ok && !(await judgeAnswers(pickBest(new Set([p.id]))))) {', 'if (!r.ok && !(await judgeReachable())) {', T_BG, 'K46'],
+  ['K47-verify', BG, 'const v = await connect(c.id);', 'const v = await connect(c.id, { verify: false });', T_BG, 'K47'],
+  ['K47-restore', BG, 'if (cur !== p && same() && S.proxies.has(p.id)) {', 'if (false) {', T_BG, 'K47'],
+  ['K49-import', BG, "} else if (S.proxies.size >= MAX_PROXIES) {\n        if (!full) (full = true), log('warn', 'log.listFull', { max: MAX_PROXIES });\n        continue;\n      } else {", '} else {', T_BG, 'K49'],
+  ['K49-merge', BG, 'mergeSnapshot(local, snap, { maxProxies: MAX_PROXIES })', 'mergeSnapshot(local, snap)', T_BG, 'K49'],
+  ['K49-merge-lib', SYNC, '      if (local.proxies.size >= (opts?.maxProxies ?? Infinity)) continue;\n', '', T_SYNC, 'K49'],
+  ['K50-chain', BG, '  const run = syncChain.then(fn);', '  const run = Promise.resolve().then(fn);', T_BG, 'K50'],
+  ['K50-settings-first', BG, '    await setupAlarms();\n    // Yönlendirmeyi değiştiren ayar', '    await chainSync(async () => {});\n    await setupAlarms();\n    // Yönlendirmeyi değiştiren ayar', T_BG, 'K50'],
+  ['K50-queued-pull', BG, '  chainSync(async () => {\n    if (!syncTargets().chrome) return;', '  (async () => {\n    if (!syncTargets().chrome) return;', T_BG, 'K50'],
+  ['K51-stop-real-ip', BG, '    if (job?.cancelled) break;\n', '', T_BG, 'K51'],
+  ['K51-stop-judge', BG, 'S.realIp = (await getRealIp(job)) || S.realIp;\n  if (job.cancelled) return;', 'S.realIp = (await getRealIp(job)) || S.realIp;', T_BG, 'K51'],
+  ['K51-lost-control', BG, 'function lostMidJob(job) {\n  if (inControl()) return false;', 'function lostMidJob(job) {\n  return false;', T_BG, 'K51'],
+  ['K51-site-map', BG, "    if (!ap.ok) abortJob(job, ap.error ? null : 'log.applyFail', { err: '@err.control' });\n    return ap.ok;", '    return true;', T_BG, 'K51'],
+  ['K52-retry', BG, 'if (i === 4) throw e;', 'throw e;', T_BG, 'K52'],
+  ['K53-mine-flag', SYNC, 'custom: true, enabled: !!s.enabled, mine: !!s.mine });', 'custom: true, enabled: !!s.enabled });\n  if (s.mine) out.mine = true;', T_SYNC, 'K53'],
+];
+
+const filter = process.argv[2];
+const picked = MUTANTS.filter((m) => !filter || m[0].includes(filter));
+const work = mkdtempSync(path.join(tmpdir(), 'proxyscout-mutants-'));
+const sources = new Map();
+const source = (file) => {
+  if (!sources.has(file)) sources.set(file, readFileSync(path.join(root, file), 'utf8'));
+  return sources.get(file);
+};
+
+function run(cwd, args) {
+  return new Promise((done) => {
+    const child = spawn(process.execPath, ['--test', '--test-reporter=spec', ...args], { cwd });
+    let out = '';
+    child.stdout.on('data', (d) => (out += d));
+    child.stderr.on('data', (d) => (out += d));
+    child.on('close', (code) => done({ code, out }));
+  });
+}
+
+const failedTests = (out) => [...new Set([...out.matchAll(/^\s*✖ (.+?) \(\d/gm)].map((m) => m[1]))];
+const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
+
+async function check(copy, [name, file, from, to, testFile, expect]) {
+  const orig = source(file);
+  const crlf = orig.includes('\r\n');
+  const norm = orig.replace(/\r\n/g, '\n');
+  const hits = norm.split(from).length - 1;
+  // Düzeltilen satır değişmiş: mutant yeni koda göre güncellenmeli (koruma sessizce düşmesin).
+  if (hits !== 1) return { name, state: hits ? 'AMBIGUOUS' : 'STALE' };
+  const next = norm.replace(from, () => to);
+  writeFileSync(path.join(copy, file), crlf ? next.replace(/\n/g, '\r\n') : next);
+  const { out } = await run(copy, [`--test-name-pattern=^${escapeRe(expect)}`, testFile]);
+  writeFileSync(path.join(copy, file), orig);
+  const failed = failedTests(out).filter((t) => t.startsWith(expect));
+  return { name, state: failed.length ? 'KILLED' : 'SURVIVED', failed };
+}
+
+let bad = 0;
+try {
+  const n = Math.max(1, Math.min(6, availableParallelism() - 1, picked.length));
+  const copies = Array.from({ length: n }, (_, i) => path.join(work, String(i)));
+  for (const c of copies) {
+    for (const d of ['extension', 'tests', 'tools', '.github']) cpSync(path.join(root, d), path.join(c, d), { recursive: true });
+    cpSync(path.join(root, 'package.json'), path.join(c, 'package.json'));
+  }
+  // Değiştirilmemiş kod önce geçmelidir: zaten kırık bir test her mutantı "yakalanmış" gösterirdi.
+  const base = await run(copies[0], [...new Set(picked.map((m) => m[4]))]);
+  if (base.code !== 0) {
+    console.log(base.out.split('\n').filter((l) => /✖|^ℹ (tests|pass|fail)/.test(l)).join('\n'));
+    throw new Error('testler değiştirilmemiş kodda geçmiyor');
+  }
+  let next = 0;
+  await Promise.all(
+    copies.map(async (copy) => {
+      while (next < picked.length) {
+        const r = await check(copy, picked[next++]);
+        if (r.state !== 'KILLED') bad++;
+        console.log(`${r.state.padEnd(9)} ${r.name}${r.failed?.length ? `  ✖ ${r.failed[0].slice(0, 110)}` : ''}`);
+      }
+    }),
+  );
+  console.log(bad ? `\n${bad} / ${picked.length} mutant yakalanmadı` : `\n${picked.length} mutantın tümü yakalandı`);
+} finally {
+  rmSync(work, { recursive: true, force: true });
+}
+process.exit(bad ? 1 : 0);

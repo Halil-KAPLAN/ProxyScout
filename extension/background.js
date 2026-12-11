@@ -1287,7 +1287,7 @@ async function verifyRoute() {
     if (S.realIp && r.ip === S.realIp) return { ok: false, error: 'direct' };
     return { ok: true, ...r };
   } catch (e) {
-    const errs = e.errors || [];
+    const errs = e.errors || [e];
     return { ok: false, error: errs.some((x) => x?.message === 'invalid') ? 'invalid' : errs.some((x) => x?.name === 'AbortError') ? 'timeout' : 'connect' };
   }
 }

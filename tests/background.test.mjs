@@ -248,6 +248,9 @@ test("K20: yalnızca liste indiren iş tarayıcının proxy ayarına dokunmaz; t
   await b.advance(1000);
   assert.equal((await b.state()).job.phase, 'download');
   assert.equal(b.proxy.value, null);
+  // İndirme sürerken proxy ayarını yeniden kuran bir işlem (ayar kaydı) de test PAC'ini kurmaz.
+  await b.cmd('saveSettings', { settings: { timeout: 9000 } });
+  assert.equal(b.proxy.value, null);
   await b.advance(5000);
   let st = await b.state();
   assert.deepEqual([st.job, st.proxies.length], [null, 2]);
@@ -382,7 +385,7 @@ test('K7: eski sürümün bozduğu kayıtlar açılışta onarılır; init tamam
   const b = await mockBrowser(t, {
     local: {
       markKey: TOKEN, realIp: REAL_IP, settings: 'bozuk', sources: [null, 5, { id: 'fpl', enabled: false }], active: on(P1),
-      proxies: [bad, px({ host: '31.1.0.2' }), null, 'metin', { host: 'kimliksiz', port: 1 }, { id: 5, type: 'http', host: 'x' }, { id: 'http://y:1', type: 'http', host: ['y'] }],
+      proxies: [bad, px({ host: '31.1.0.2' }), null, 'metin', { host: 'kimliksiz', port: 1, mine: true }, { id: 5, type: 'http', host: 'x', fav: true }, { id: 'http://y:1', type: 'http', host: ['y'], mine: true }],
     },
   });
   const st = await b.state();
@@ -936,6 +939,18 @@ test('K18: anonimliği bilinmeyen proxy en iyi aday seçiminde elit ve şeffaf o
   await b.advance(5000);
   const st = await b.state();
   assert.deepEqual([st.active.enabled, st.active.id, st.active.failed], [true, P2, null]);
+});
+
+test('K31: IPv6 çıkış adresi yanıtın "ip=" satırından okunur (aynı yanıttaki tarayıcı sürümü IP sanılmaz)', async (t) => {
+  const b = await mockBrowser(t, { local: local({ proxies: three(), settings: { ...QUIET, routeOnly: true, onlySites: ['example.com'] } }) });
+  online(b, P1, P2);
+  b.net.proxies['31.1.0.1:8080'].exit = '2001:db8::7';
+  assert.equal((await b.cmd('connect', { id: P1 })).ip, '2001:db8::7');
+  assert.equal(by(await b.state(), P1).exitIp, '2001:db8::7');
+  assert.equal((await b.cmd('checkIp')).ip, '2001:db8::7');
+  // IP'ye benzemeyen "ip=" satırı çıkış adresi sayılmaz: bağlantı doğrulanmış görünmez.
+  b.net.proxies['31.1.0.2:8080'].exit = '<b>1.2.3.4</b>';
+  assert.deepEqual(await b.cmd('connect', { id: P2 }), { ok: false, error: 'invalid' });
 });
 
 test('K40: Durdur yalnızca işin kendi isteklerini iptal eder (aynı anda süren IP sorgusu tamamlanır)', async (t) => {
