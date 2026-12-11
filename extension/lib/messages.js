@@ -71,6 +71,7 @@ const tr = {
   'err.control': 'Proxy ayarı başka bir eklentinin ya da ilkenin kontrolünde',
   'err.apply': 'Proxy ayarı tarayıcıya uygulanamadı',
   'err.pac': 'PAC betiği hata verdi',
+  'err.pending': 'Bağlantı henüz doğrulanmadı',
 
   // Komut hataları
   'e.jobRunning': 'Zaten çalışan bir işlem var. Önce durdurun.',
@@ -133,6 +134,7 @@ const tr = {
   'title.off': 'ProxyScout — Kapalı',
   'title.wait': 'ProxyScout — Bağlanıyor…',
   'title.bad': 'ProxyScout — {addr} yanıt vermiyor',
+  'title.setting': 'ProxyScout — {err}',
 
   // Üst çubuk
   'conn.direct': 'Doğrudan bağlantı',
@@ -516,6 +518,7 @@ const en = {
   'err.control': 'Proxy settings are controlled by another extension or a policy',
   'err.apply': 'The proxy setting could not be applied',
   'err.pac': 'The PAC script failed',
+  'err.pending': 'The connection has not been verified yet',
 
   'e.jobRunning': 'Another task is already running. Stop it first.',
   'e.notFound': 'Proxy not found.',
@@ -576,6 +579,7 @@ const en = {
   'title.off': 'ProxyScout — Off',
   'title.wait': 'ProxyScout — Connecting…',
   'title.bad': 'ProxyScout — {addr} is not responding',
+  'title.setting': 'ProxyScout — {err}',
 
   'conn.direct': 'Direct connection',
   'conn.off': 'Proxy off',

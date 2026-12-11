@@ -1,5 +1,5 @@
 // Popup ve yönetici sayfasının ortak kodu: arka planla bağlantı, kategoriler, biçimlendirme.
-import { t, getLang, errorText } from './i18n.js';
+import { t, getLang, errorText, SETTING_ERRORS } from './i18n.js';
 
 export { t, errorText };
 
@@ -143,9 +143,7 @@ export const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&a
 // Tür adı büyük harfle ("HTTP"). Tür metin değilse (bozuk kayıt) boş döner; liste çizimi yarıda kalmasın.
 export const typeName = (p) => (typeof p.type === 'string' ? p.type.toUpperCase() : '');
 
-// Bağlantı sorununun metni. 'control' / 'apply' / 'pac' kodlarında sorun proxy'de değil tarayıcının proxy ayarındadır:
-// "yanıt vermiyor" ya da "başka bir proxy deneyin" demek yanıltır, yalnızca hatanın kendisi yazılır.
-const SETTING_ERRORS = ['control', 'apply', 'pac'];
+// Bağlantı sorununun metni; sorun proxy'de değilse (SETTING_ERRORS) yalnızca durumun kendisi yazılır.
 export const failText = (code, key = 'conn.noResp', params = {}) =>
   SETTING_ERRORS.includes(code) ? '⚠ ' + errorText(code) : t(key, { ...params, err: errorText(code) });
 

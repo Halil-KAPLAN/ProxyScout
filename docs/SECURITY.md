@@ -5,7 +5,7 @@ rarely shows up as a crash. It shows up as a request that quietly leaves from th
 password that reaches the wrong server, or a list that calls dead proxies alive.
 
 This file records the rules the code keeps, why each one exists and which tests enforce it. It was
-written after the code audit of version 1.2.7; the findings (K1 to K53) are listed at the end.
+written after the code audit of version 1.2.7; the findings (K1 to K65) are listed at the end.
 [DEVELOPMENT.md](DEVELOPMENT.md) explains how things work; this file says what must not break.
 
 **Read it before changing anything under `extension/`, `tools/` or `.github/`.**
@@ -66,9 +66,9 @@ undoes the same fix, never to loosen the check.
 | Plain-HTTP services (the judge, ip-api.com) | Anyone on the path can rewrite the answer | `applyGeo`, `classify`, `checkIp` return only validated fields |
 | Proxy list sites, pasted text, provider lists | Any text of any size; private addresses; input built to stall a regular expression | `lib/parse.js`, `LIST_MAX`, `MAX_PROXIES`, `isPublicIPv4` |
 | Sync data (browser sync, the Drive file) | Written by other devices, older versions or anyone with the account: hostile JSON, sizes and clocks | `lib/sync.js` (`unpackProxy`, `validSource`, `mergeSnapshot`), `cleanSetting` |
-| Other extensions, company policy | Take over the proxy setting; trigger proxy sign-in requests for proxies that are not ours | `lostControl`, `inControl`, `proxyAuth` |
-| The network | Disappears at any moment; a dead network is not a dead proxy | `reachability`, `judgeAnswers` |
-| The platform | The MV3 worker is killed after 30 s without an event; storage, alarm and badge calls can fail; the clock can jump | `keepAwake`, `readState`, `step`, `ensureAlarm`, `clampLocalStamps` |
+| Other extensions, company policy | Take over the proxy setting, for a moment or for good; trigger proxy sign-in requests for proxies that are not ours | `lostControl`, `inControl`, `heldSince`, `proxyAuth` |
+| The network | Disappears at any moment, silently and for seconds; answers every request with its own sign-in page. A dead network is not a dead proxy | `reachability`, `judgeAnswers`, `judgeReachable`, `checkTwice` |
+| The platform | The MV3 worker is killed after 30 s without an event; the browser can stop at any moment; storage, alarm and badge calls can fail; the clock can jump | `keepAwake`, `readState`, `step`, `commitActive`, `ensureAlarm`, `clampLocalStamps` |
 | Data stored by older versions | Malformed records, private addresses from lists, the 1.2.7 marker key | `init` in `background.js` |
 | Contributors and CI | A workflow change can leak the store secrets or publish from a branch | `.github/workflows`, `tests/manifest.test.mjs` |
 
@@ -130,11 +130,15 @@ the user noticing. Guards: `bg` K15, K44.
 `{ ok, control, error }`. Only `controlled_by_other_extensions` and `not_controllable` count as lost
 control. Without control `connect` fails with `control`, a running test stops (`lostMidJob`), and a
 connection is shown as failed; when control comes back the route is verified again before it is
-shown as working. Guards: `bg` K4/K16, K16, K51.
+shown as working. Control that was lost and came back in the middle of an operation counts as lost
+for that operation: `controlEpoch` counts every loss and `heldSince` compares it. Guards: `bg`
+K4/K16, K16, K51, K56, K57.
 
 **R8. The proxy setting is touched only when needed and given back afterwards.** A job that only
 downloads lists installs no PAC (`noPac`), so the system or company proxy stays in force. The test
-PAC is installed when testing starts, and the setting is put back when the job ends. Guard: `bg` K20.
+PAC is installed when testing starts, and the setting is put back when the job ends. The hourly
+"My proxies" refresh does not test while the proxy is off, also when it had to wait behind another
+job (`mineQueue` remembers who asked). Guards: `bg` K20, K60.
 
 **R9. Test routing does not capture the user's traffic.**
 - Chromium applies a PAC to the whole browser. The site test therefore skips sites that are open in
@@ -214,47 +218,76 @@ the customer key and the answer carries passwords. Guard: `bg` K35.
 
 **T1. A failure is recorded only while the judge is known to answer.** A failed check is written
 only if something proved, **after the attempt started**, that the network and the judge work: another
-proxy answered, the direct probe succeeded, or one of up to three witness proxies answered
-(`reachability`, `judgeAnswers`). For a proxy that was working, the proof must come after its
-failure. Without proof the proxy is left exactly as it was. 400 such results in a row stop the test
-(`UNSURE_MAX`). The HTTPS and site phases follow the same rule. An outage used to mark the whole
-list dead. Guard: `bg` K14.
+proxy answered, the direct probe returned the judge's own answer, or one of up to three witness
+proxies answered (`reachability`, `judgeAnswers`). Any other 200 proves nothing: a network that
+shows a sign-in page answers every request with it (`judgeReachable` classifies the body). For a
+proxy that was working, the proof must come after its failure. Without proof the proxy is left
+exactly as it was. The HTTPS and site phases follow the same rule. 400 such results in a row stop
+the HTTP or the HTTPS phase (`UNSURE_MAX`), two candidates in a row stop the site phase
+(`SITE_UNSURE_MAX`): the site map must not stay in the PAC through an outage. An outage used to
+mark the whole list dead. Guards: `bg` K14, K54, K59.
 
-**T2. A working proxy is not condemned by one transient error.** After a connection error, a timeout
-or a 5xx it is tried once more at once (`checkTwice`). Guard: `bg` K14.
+**T2. A working proxy is not condemned by one transient error, nor by a short outage.** After a
+connection error, a timeout or a 5xx it is tried once more, and only after the judge was seen to
+answer (`checkTwice`): two attempts sent into the same silent outage prove nothing. The HTTPS
+phase does the same for a proxy whose HTTPS was working, the watchdog for the connected proxy and
+for every candidate. Guards: `bg` K14, K58.
 
 **T3. A result is written only for a request that went through the proxy under test.** If control of
-the setting is lost, the site-test map cannot be written or the job is stopped, nothing more is
-written. Guards: `bg` K51, K16.
+the setting is lost, even for a moment (R7), the site-test map cannot be written or the job is
+stopped, nothing more is written. The real IP follows the same rule: it is read from the lookup
+service's own JSON answer and kept only if the setting was ours for the whole request. Guards:
+`bg` K51, K16, K56, K54.
 
 **T4. A flag is set only by the test that measures it.** Stop does not turn "HTTPS not tested" into
 "HTTPS works"; an HTTPS failure during an outage leaves the old value. Guards: `bg` K17, K14.
 
-**T5. Stop cancels the job's own requests, and only those.** `fetchText` registers a request with
-the job it was given, never with whatever job is running. Guards: `bg` K40, K51.
+**T5. Stop cancels the job's own requests, and only those; nothing starts afterwards.**
+`fetchText` registers a request with the job it was given, never with whatever job is running, and
+refuses to start one for a job that is stopped or has ended. A wait inside a job (`pause`) ends
+with Stop, and what is still in flight when a job ends is aborted: a late probe would leave without
+the test PAC. Guards: `bg` K40, K51, K55.
 
 **T6. Ranking is a total order.** `pickBest` ranks an unknown anonymity level last instead of
 comparing with `undefined`. Guard: `bg` K18.
 
+**T7. A stopped download changes nothing it did not finish.** A source keeps its last result unless
+every one of its lists was fetched, and a fetch cut short by Stop is not a failure. Guard: `bg` K61.
+
 ### Connection and watchdog
 
 **C1. "Connected" means verified through the route.** `verifyRoute` reads the exit IP over HTTPS,
-opens an ordinary site, and fails with `direct` when the exit IP is the real one; control of the
-setting is checked again after it. Guards: `bg` K16, K31.
+opens an ordinary site, and fails with `direct` when the exit IP is the real one. Control of the
+setting must have been ours without a break from the moment the route was installed until the
+result is stored, the location lookup included (`heldSince`). Guards: `bg` K16, K31, K57.
 
 **C2. A watchdog result applies only to the connection it checked.** After every `await`,
 `watchActive` confirms that the same connection is still current (`same()`: `connectSeq`, enabled,
-id). Guard: `bg` K13.
+id) and that control of the setting was not lost since the check began. A loss keeps the `control`
+mark, whatever the check answered, and the route is verified again as soon as control is back.
+Guards: `bg` K13, K57.
 
 **C3. A failure found by the strong check is cleared only by the strong check.** A plain-HTTP judge
 answer does not turn a failed route green again. Proxy error events are ignored while a check runs
 and for 60 s after it. Guard: `bg` K33.
 
 **C4. Auto-switch connects through the same verification.** If no candidate passes, the user's own
-proxy stays selected and is shown as failed. Guard: `bg` K47.
+proxy stays selected and is shown as failed. That also holds when a candidate is deleted while it
+is tried, and when the network goes down in the middle: without proof (T1) a candidate is marked
+neither dead nor HTTP-only, and the search stops. Guards: `bg` K47, K58, K63.
 
 **C5. A dead connected proxy is told apart from an outage.** The watchdog asks witness proxies
-before it blames the connected one, and logs an outage once. Guard: `bg` K46.
+before it blames the connected one, and logs an outage once. A sign-in page is not an answer (T1).
+Guards: `bg` K46, K54.
+
+**C6. What is shown is what is routed, also when storage fails.** `connect` does not connect when
+the new state cannot be saved: memory and route go back to the last saved state. Switching off
+takes effect even if it cannot be saved; the error is reported and the save is tried again
+(`commitActive`, `activeUnsaved`). Guard: `bg` K62.
+
+**C7. A problem of the browser's proxy setting is not blamed on the proxy.** For `control`, `apply`,
+`pac` and `pending` (`SETTING_ERRORS`) the pages and the toolbar tooltip give the reason instead of
+"not responding". Guards: `tests/i18n.test.mjs` ("bağlantı sorunu metni…"), `bg` K65.
 
 ### Worker lifecycle
 
@@ -267,7 +300,9 @@ another period or is stuck in the future (the clock was set back). Re-creating a
 start restarted their countdown, so they never fired. Guard: `bg` K12.
 
 **W3. What the user sees survives a restart.** State that the badge or the pages show is saved when
-it changes (`saveActive`). Guard: `bg` K33.
+it changes (`saveActive`). While a connection is being verified the saved copy says `pending`: a
+browser that stops in the middle does not come back "connected", the route is verified again at
+start-up. Guards: `bg` K33, K64.
 
 ### Sync
 
@@ -333,14 +368,18 @@ denetimi…").
 - Did you run the Firefox tests too? The Firefox package has no PAC.
 
 **The test job (`testProxies`, `sslPhase`, `sitesPhase`, `checkHttp`)**
-- Can this write "dead" or "no HTTPS" during a network outage (T1)?
-- Can it write anything after Stop, after control was lost, or for a request that did not go through
-  the proxy (T3, T5)?
+- Can this write "dead" or "no HTTPS" during a network outage, or behind a sign-in page (T1, T2)?
+- Can it write anything after Stop, after control was lost (even for a moment), or for a request
+  that did not go through the proxy (T3, T5)?
+- Can a request or a wait start after Stop or after the job ended? Pass `job` to `fetchText` and
+  wait with `pause` (T5).
 - Does a new request carry a marker made immediately before it is sent (M2)?
 
 **`connect`, `watchActive`, `setEnabled`**
-- After each `await`: is this still the connection that was being checked (C2)?
-- Does every exit path save what the badge shows (W3)?
+- After each `await`: is this still the connection that was being checked, and was control of the
+  setting ours the whole time (C1, C2)?
+- Does every exit path save what the badge shows (W3)? What happens if that save fails (C6)?
+- Does every path that gives up on a candidate put the user's own proxy back (C4)?
 - Is `keepAwake()` held across the whole operation (W1)?
 
 **Parsing, or any new input (a list format, a service, a setting, a message)**
@@ -428,6 +467,18 @@ denetimi…").
 | K51 | Stop during preparation was ignored; results were written after control or the site map was lost | `bg` K51 |
 | K52 | One failed storage read at start-up left the extension dead | `bg` K52 |
 | K53 | A removed "My proxies" flag did not reach devices on the old version | `tests/sync.test.mjs` K53 |
+| K54 | A network sign-in page (200 to every request) counted as proof that the judge answers: working proxies were marked dead or HTTP-only, and an address on that page was stored as the real IP | `bg` K54 |
+| K55 | Stop and the end of a job did not end the evidence check: requests started afterwards (without the test PAC), the job outlived Stop, a site result was written after Stop | `bg` K55 |
+| K56 | Results were written for checks sent while another extension briefly held the proxy setting; its exit address could be stored as the real IP | `bg` K56 |
+| K57 | A loss of control during a watchdog check, or during the location lookup of a new connection, was erased by that check's result ("connected" while another extension routed the traffic) | `bg` K57 |
+| K58 | A short silent outage marked working proxies dead (both attempts fell into it), HTTPS-capable ones HTTP-only, and auto-switch candidates dead | `bg` K58 |
+| K59 | Only the HTTP phase stopped in an outage: the HTTPS phase checked the whole list, the site phase kept its map in the PAC for minutes | `bg` K59 |
+| K60 | An hourly "My proxies" refresh that waited behind a job ran as a user request: it tested, and installed the test PAC, while the proxy was off | `bg` K60 |
+| K61 | Stop during a download stamped sources that were never fetched with "0 proxies, just now" and counted the aborted lists as failures | `bg` K61 |
+| K62 | A failed storage write left "connected" shown with no route (traffic went directly), or "off" shown with the proxy still routing | `bg` K62 |
+| K63 | A candidate deleted while a fallback loop was trying it broke the loop: the user's proxy was not put back | `bg` K63 |
+| K64 | A browser that stopped during verification came back showing the unverified proxy as connected | `bg` K64 |
+| K65 | The toolbar tooltip said the proxy "is not responding" when the problem was the browser's proxy setting | `bg` K65 |
 
 ## Known limits
 
@@ -443,6 +494,11 @@ trade-off.
   other working proxy exists. In the same situation 400 results without proof stop a test.
 - **Checks already in flight when an outage starts** (at most the concurrency setting) can still
   mark proxies that were not working as dead.
+- **A short plain-text answer that contains an IPv4 address** is taken for the judge's answer (a
+  judge in the "azenv" format looks like that). A network whose sign-in page is such a text is not
+  told apart from the judge.
+- **A check that was in flight while another extension held the setting for a moment** is thrown
+  away with the whole job, although its own request may have left before the take-over.
 - **An outage of the HTTPS test target** (`cloudflareaccess.com`) marks proxies as HTTP-only.
 - **Sync with a device on 1.2.7** falls back to that version's whole-list rule on that device. A
   copy left in the account is not removed when sync was switched off under 1.2.7, or when the
@@ -454,6 +510,10 @@ trade-off.
 - **A device whose clock runs ahead** keeps winning merges within the five-minute clamp.
 - **Five failed storage reads in a row** at start-up leave the extension stopped until the browser
   restarts.
+- **If storage keeps failing**, a proxy that was switched off is on again after the browser
+  restarts: the saved state still says "connected" (C6 retries the save, it cannot force it).
+- **If the browser stops while auto-switch verifies a candidate**, that candidate is verified again
+  at start-up and stays selected; the user's own proxy is not put back.
 - **The watchdog's "not responding" and "no candidate" log lines** repeat at every check while the
   problem lasts.
 - **`saveSettings` answers only after the sync queue** when browser sync was switched off in that

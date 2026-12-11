@@ -120,12 +120,12 @@ test('flag() ve countryName(): metin olmayan ülke değeri hata fırlatmaz', () 
   for (const bad of [undefined, null, 5, ['http'], {}]) assert.equal(typeName({ type: bad }), '');
 });
 
-test('bağlantı sorunu metni: ayar hataları (control / apply / pac) "yanıt vermiyor" diye sunulmaz', () => {
+test('bağlantı sorunu metni: ayar hataları (control / apply / pac) ve bitmemiş doğrulama "yanıt vermiyor" diye sunulmaz', () => {
   setLang('en');
   assert.equal(failText('timeout'), '⚠ Not responding (Timed out)');
   assert.equal(failText('http:502'), '⚠ Not responding (HTTP 502)');
   assert.equal(failText('timeout', 'toast.connectedNoResp', { addr: '1.2.3.4:80' }), '1.2.3.4:80 selected but not responding (Timed out). Try another proxy.');
-  for (const code of ['control', 'apply', 'pac']) {
+  for (const code of ['control', 'apply', 'pac', 'pending']) {
     assert.equal(failText(code), '⚠ ' + MESSAGES.en['err.' + code]);
     assert.equal(failText(code, 'toast.connectedNoResp', { addr: '1.2.3.4:80' }), '⚠ ' + MESSAGES.en['err.' + code]);
     setLang('tr');

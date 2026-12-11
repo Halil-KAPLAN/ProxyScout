@@ -49,6 +49,10 @@ export function t(key, params = {}) {
 
 export const has = (key) => own(MESSAGES.en, key) !== undefined;
 
+// Sorunun proxy'de olmadığını söyleyen kodlar (tarayıcının proxy ayarı ya da bitmemiş doğrulama): bunlarda
+// "yanıt vermiyor" demek yanıltır, yalnızca durumun kendisi yazılır.
+export const SETTING_ERRORS = ['control', 'apply', 'pac', 'pending'];
+
 // Proxy hata kodu → metin. Eski sürümlerden kalan düz metinler olduğu gibi gösterilir.
 export function errorText(code) {
   if (!code) return '';

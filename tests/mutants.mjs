@@ -30,7 +30,7 @@ const TAB = "tab: { ...cfg, hostMap: {}, direct: [], token: '' }";
 const KEEP = 'const keepProxy = (p) => !!(p.mine || p.fav) || isPublicIPv4(p.host);';
 const CREDS = 'creds: !!S.settings.syncCreds && (await credsSyncAllowed()),';
 const NEG = 'if (badAt > okAt && Date.now() - badAt < 10000) return false;';
-const UP = 'else if (!(await net.up(wasAlive ? Date.now() : t0))) {';
+const UP = 'else if (r.unsure || !(await net.up(wasAlive ? Date.now() : t0))) {';
 const MANUAL = 'if (!/^\\d{1,5}$/.test(port) || !validPort(port) || !validProxyHost(host)) continue;';
 
 // [ad, dosya, aranan metin (dosyada tam bir kez geçmeli), yerine yazılan, test dosyası, kırılması beklenen testin adının başı]
@@ -85,17 +85,17 @@ export const MUTANTS = [
   ['K14-retry', BG, "if (r.ok || p.status !== 'alive' || !/^(connect|timeout|http:5\\d\\d)$/.test(r.error) || job?.cancelled) return r;", 'if (true) return r;', T_BG, 'K14'],
   ['K14-retry-5xx', BG, '!/^(connect|timeout|http:5\\d\\d)$/.test(r.error)', '!/^(connect|timeout)$/.test(r.error)', T_BG, 'K14'],
   ['K14-unsure', BG, UP, 'else if (false) {', T_BG, 'K14'],
-  ['K14-evidence-after-failure', BG, UP, 'else if (!(await net.up(t0))) {', T_BG, 'K14'],
+  ['K14-evidence-after-failure', BG, UP, 'else if (r.unsure || !(await net.up(t0))) {', T_BG, 'K14'],
   ['K14-evidence-window', BG, 'if (okAt > since) return true;', 'if (Date.now() - okAt < 5000) return true;', T_BG, 'K14'],
   ['K14-verdict-lifted', BG, NEG, 'if (Date.now() - badAt < 10000) return false;', T_BG, 'K14'],
   ['K14-verdict-kept', BG, NEG, '', T_BG, 'K14'],
   ['K14-unsure-max', BG, "if (++run >= UNSURE_MAX) abortJob(job, 'log.judgeLost', { judge });", '', T_BG, 'K14'],
-  ['K14-unsure-https', BG, ' && !(await net.up(p.ssl === true ? Date.now() : t0))) {', ' && false) {', T_BG, 'K14'],
-  ['K14-unsure-sites', BG, 'if (Object.values(sites).every((x) => !x.ok) && !(await net.up(Date.now()))) continue;', '', T_BG, 'K14'],
+  ['K14-unsure-https', BG, ' && !(await net.up(wasOk ? Date.now() : t0))) {', ' && false) {', T_BG, 'K14'],
+  ['K14-unsure-sites', BG, 'if (Object.values(sites).every((x) => !x.ok) && !(await net.up(Date.now()))) {', 'if (false) {', T_BG, 'K14'],
 
   ['K15-delete', BG, 'return removeIds(ids.filter((id) => id !== keep));', 'return removeIds(ids);', T_BG, 'K15'],
   ['K15-purge', BG, "p.status === 'dead' && !(S.active.enabled && S.active.id === p.id)", "p.status === 'dead'", T_BG, 'K15'],
-  ['K16-verify-control', BG, "    if (!inControl()) r = { ok: false, error: 'control' };\n", '', T_BG, 'K16'],
+  ['K16-verify-control', BG, "    if (!heldSince(epoch)) r = { ok: false, error: 'control' };\n", '', T_BG, 'K16'],
   ['K16-mark-lost', BG, "    S.active = { ...S.active, failed: 'control' };\n    saveActive();\n    log('err', 'log.controlLost');\n    flush();\n  });", '  });', T_BG, 'K16'],
   ['K16-lost-kinds', BG, "return c === 'controlled_by_other_extensions' || c === 'not_controllable';", "return c !== 'controllable_by_this_extension' && c !== 'controlled_by_this_extension';", T_BG, 'K16'],
   ['K16-regain', BG, "if (inControl()) return void (S.active.failed === 'control' && watchActive());", "if (inControl()) { if (S.active.failed === 'control') { S.active = { ...S.active, failed: null }; saveActive(); flush(); } return; }", T_BG, 'K16'],
@@ -120,7 +120,7 @@ export const MUTANTS = [
   ['K32-manual-port', PARSE, MANUAL, 'if (!validPort(port) || !validProxyHost(host)) continue;', T_PARSE, 'elle içe aktarma: port'],
   ['K32-manual-host', PARSE, MANUAL, 'if (!/^\\d{1,5}$/.test(port) || !validPort(port)) continue;', T_PARSE, 'elle içe aktarma: adres'],
 
-  ['K33-same-check', BG, 'const r = bad ? await verifyRoute() : await checkTwice(p);', 'const r = await checkTwice(p);', T_BG, 'K33'],
+  ['K33-same-check', BG, 'const r = bad ? await verifyRoute() : await checkTwice(p, null, up);', 'const r = await checkTwice(p, null, up);', T_BG, 'K33'],
   ['K33-debounce', BG, 'errDebounce || watching || Date.now() - watchEnded < 60000) return;', 'errDebounce) return;', T_BG, 'K33'],
   ['K33-witness-delay', BG, 'const timer = setTimeout(askWitnesses, 1500);', 'const timer = setTimeout(askWitnesses, 0);', T_BG, 'K33'],
 
@@ -152,7 +152,7 @@ export const MUTANTS = [
 
   ['K45-watch', BG, '  watching = true;\n  const awake = keepAwake();', '  watching = true;\n  const awake = () => {};', T_BG, 'K45'],
   ['K45-sync', BG, '  let retry = false;\n  const awake = keepAwake();', '  let retry = false;\n  const awake = () => {};', T_BG, 'K45'],
-  ['K46-witnesses', BG, 'if (!r.ok && !(await judgeAnswers(pickBest(new Set([p.id]))))) {', 'if (!r.ok && !(await judgeReachable())) {', T_BG, 'K46'],
+  ['K46-witnesses', BG, 'const up = () => judgeAnswers(pickBest(tried));', 'const up = () => judgeReachable();', T_BG, 'K46'],
   ['K47-verify', BG, 'const v = await connect(c.id);', 'const v = await connect(c.id, { verify: false });', T_BG, 'K47'],
   ['K47-restore', BG, 'if (cur !== p && same() && S.proxies.has(p.id)) {', 'if (false) {', T_BG, 'K47'],
   ['K49-import', BG, "} else if (S.proxies.size >= MAX_PROXIES) {\n        if (!full) (full = true), log('warn', 'log.listFull', { max: MAX_PROXIES });\n        continue;\n      } else {", '} else {', T_BG, 'K49'],
@@ -161,12 +161,46 @@ export const MUTANTS = [
   ['K50-chain', BG, '  const run = syncChain.then(fn);', '  const run = Promise.resolve().then(fn);', T_BG, 'K50'],
   ['K50-settings-first', BG, '    await setupAlarms();\n    // Yönlendirmeyi değiştiren ayar', '    await chainSync(async () => {});\n    await setupAlarms();\n    // Yönlendirmeyi değiştiren ayar', T_BG, 'K50'],
   ['K50-queued-pull', BG, '  chainSync(async () => {\n    if (!syncTargets().chrome) return;', '  (async () => {\n    if (!syncTargets().chrome) return;', T_BG, 'K50'],
-  ['K51-stop-real-ip', BG, '    if (job?.cancelled) break;\n', '', T_BG, 'K51'],
-  ['K51-stop-judge', BG, 'S.realIp = (await getRealIp(job)) || S.realIp;\n  if (job.cancelled) return;', 'S.realIp = (await getRealIp(job)) || S.realIp;', T_BG, 'K51'],
-  ['K51-lost-control', BG, 'function lostMidJob(job) {\n  if (inControl()) return false;', 'function lostMidJob(job) {\n  return false;', T_BG, 'K51'],
+  ['K51-stop-real-ip', BG, "  if (jobOff(job)) throw new DOMException('cancelled', 'AbortError');\n", '', T_BG, 'K51'],
+  ['K51-stop-judge', BG, '  if (job.cancelled || lostMidJob(job)) return;\n  if (!direct) log(', '  if (lostMidJob(job)) return;\n  if (!direct) log(', T_BG, 'K51'],
+  ['K51-lost-control', BG, 'function lostMidJob(job) {\n  if (heldSince(job.epoch)) return false;', 'function lostMidJob(job) {\n  return false;', T_BG, 'K51'],
   ['K51-site-map', BG, "    if (!ap.ok) abortJob(job, ap.error ? null : 'log.applyFail', { err: '@err.control' });\n    return ap.ok;", '    return true;', T_BG, 'K51'],
   ['K52-retry', BG, 'if (i === 4) throw e;', 'throw e;', T_BG, 'K52'],
   ['K53-mine-flag', SYNC, 'custom: true, enabled: !!s.enabled, mine: !!s.mine });', 'custom: true, enabled: !!s.enabled });\n  if (s.mine) out.mine = true;', T_SYNC, 'K53'],
+  ['K54-judge-own-answer', BG, "return !!c.ok || c.error === 'direct';", 'return res.ok;', T_BG, 'K54'],
+  ['K54-real-ip-json', BG, "      const j = res.ok ? JSON.parse(text) : null;\n      const m = String((j && (j.origin ?? j.query)) || '').match(IPV4);", '      const m = text.match(IPV4);', T_BG, 'K54: giriş sayfası gösteren ağda (her isteğe 200)'],
+  ['K55-refuse', BG, "  if (jobOff(job)) throw new DOMException('cancelled', 'AbortError');\n", '', T_BG, 'K55'],
+  ['K55-ended', BG, "      j.ended = true;\n", '', T_BG, 'K55: iş bittikten'],
+  ['K55-leftover', BG, "      for (const c of j.ctrls) c.abort();\n      awake();", '      awake();', T_BG, 'K55: iş bittikten'],
+  ['K55-throttle', BG, 'await pause(Math.max(0, askAt + 1000 - Date.now()), job);', 'await sleep(Math.max(0, askAt + 1000 - Date.now()));', T_BG, 'K55: yoklamalar arasındaki'],
+  ['K55-grace', BG, 'const grace = pause(2000, job);', 'const grace = sleep(2000);', T_BG, 'K55'],
+  ['K55-geo-pause', BG, 'if (i + 100 < need.length) await pause(4200, job);', 'if (i + 100 < need.length) await sleep(4200);', T_BG, 'K55: konum aşamasında'],
+  ['K55-geo-warn', BG, "if (!job.cancelled) log('warn', 'log.geoFail'", "log('warn', 'log.geoFail'", T_BG, 'K55: konum aşamasında'],
+  ['K56-count-losses', BG, "    if (lostControl(d?.levelOfControl)) controlEpoch++;\n", '', T_BG, 'K56: ikinci deneme'],
+  ['K56-held-since', BG, 'const heldSince = (epoch) => inControl() && controlEpoch === epoch;', 'const heldSince = () => inControl();', T_BG, 'K56: ikinci deneme'],
+  ['K56-before-checks', BG, "  if (job.cancelled || lostMidJob(job)) return;\n  if (!direct) log(", "  if (job.cancelled) return;\n  if (!direct) log(", T_BG, 'K56: denetim iş sürerken'],
+  ['K56-real-ip', BG, 'if (m && heldSince(epoch)) return m[0];', 'if (m) return m[0];', T_BG, 'K56: denetim başkasındayken'],
+  ['K57-watch-control', BG, "    if (!heldSince(epoch)) return void setFailed('control');\n", '', T_BG, 'K57'],
+  ['K57-reverify', BG, "    if (controlEpoch !== epoch && S.active.enabled && S.active.failed === 'control' && inControl()) watchActive();\n", '', T_BG, 'K57: denetim kontrol sırasında'],
+  ['K57-connect-geo', BG, "    let geo = null;\n    if (r.ok && heldSince(epoch) && (!p.country || p.city === undefined)) {\n      geo = await geoOne(r.ip);\n      if (seq !== connectSeq) return { ...r, superseded: true };\n    }\n    // Bu sırada denetim bir an bile kaybedildiyse sonuç bu proxy'ye ait değildir.\n    if (!heldSince(epoch)) r = { ok: false, error: 'control' };\n", "    let geo = null;\n    if (!heldSince(epoch)) r = { ok: false, error: 'control' };\n    if (r.ok && (!p.country || p.city === undefined)) {\n      geo = await geoOne(r.ip);\n      if (seq !== connectSeq) return { ...r, superseded: true };\n    }\n", T_BG, 'K57: bağlanma'],
+  ['K58-retry-after-evidence', BG, "  if (!(await up(Date.now()))) return { ...r, unsure: true };\n", '', T_BG, 'K58: yeniden test'],
+  ['K58-candidate', BG, 'const noNet = !rc.ok && (rc.unsure || !(await up()));', 'const noNet = false;', T_BG, 'K58: geçiş adayının denemesi'],
+  ['K58-candidate-verify', BG, "      else if (!(await up())) stop = 'net';\n", '', T_BG, 'K58: geçiş adayları'],
+  ['K58-https-retry', BG, "    if (wasOk && soft(r) && !job.cancelled && (await net.up(Date.now())) && !job.cancelled) r = await httpsCheck(p, job);\n", '', T_BG, 'K58: HTTPS aşamasında'],
+  ['K59-https', BG, "      if (++run >= UNSURE_MAX) abortJob(job, 'log.judgeLost', { judge: judgeName() });\n", '', T_BG, 'K59: HTTPS aşamasında'],
+  ['K59-sites', BG, "        if (!job.cancelled && ++run >= SITE_UNSURE_MAX) abortJob(job, 'log.judgeLost', { judge: judgeName() });\n", '', T_BG, 'K59: site aşamasında'],
+  ['K60-queue-flag', BG, 'mineQueue.set(id, user || !!mineQueue.get(id))', 'mineQueue.set(id, true)', T_BG, 'K60'],
+  ['K61-keep-stats', BG, "    if (st.tried < st.feeds) continue;\n", '', T_BG, 'K61'],
+  ['K61-stop-no-failure', BG, "      if (job.cancelled) return; // durdurulan indirme hata sayılmaz\n", '', T_BG, 'K61'],
+  ['K62-connect-revert', BG, "      if (seq === connectSeq) (S.active = storedActive), await applyProxy();\n", '', T_BG, 'K62: bağlanırken'],
+  ['K62-disable-route', BG, "  const err = await saveActive().then(() => null, (e) => e);\n  await applyProxy();\n  return err;", "  await saveActive();\n  await applyProxy();\n  return null;", T_BG, 'K62: kapatma'],
+  ['K62-save-again', BG, "  if (activeUnsaved && !S.connecting) await saveActive();\n", '', T_BG, 'K62: kapatma'],
+  ['K63-watch', BG, "      if (!S.proxies.has(c.id)) continue;\n", '', T_BG, 'K63: geçiş adayı'],
+  ['K63-connect', BG, "      if (!S.proxies.has(c.id)) continue; // önceki aday denenirken silinmiş\n", '', T_BG, 'K63: Bağlan komutunun'],
+  ['K64-pending', BG, "await saveActive({ ...S.active, failed: verify ? 'pending' : null });", 'await saveActive();', T_BG, 'K64'],
+  ['K64-reverify', BG, "ready.then(() => S.active.failed === 'pending' && watchActive()).catch(() => {});\n", '', T_BG, 'K64: bağlantı doğrulanırken'],
+  ['K64-wait-icon', BG, "  if (S.active.failed === 'pending') return 'wait'; // açılışta yeniden doğrulanıyor\n", '', T_BG, 'K64: bağlantı doğrulanırken'],
+  ['K65-tooltip', BG, "const why = state === 'bad' && SETTING_ERRORS.includes(S.active.failed) ? t('title.setting', { err: t('err.' + S.active.failed) }) : null;", 'const why = null;', T_BG, 'K65'],
 
   // Korumaların koruması: silinen ya da listeden düşen test, yeri değişen korunan satır fark edilmelidir.
   ['GUARD-test-renamed', T_PAC, "test('K44: tarayıcının IPv4 diye okuyup", "test('tarayıcının IPv4 diye okuyup", T_SEC, 'SECURITY.md: gösterilen her koruma testi vardır'],
