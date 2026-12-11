@@ -8,8 +8,9 @@
 
 A proxy finder and switcher for Chrome, Edge, Firefox and Opera (and other Chromium browsers such as
 Brave and Vivaldi). ProxyScout downloads free proxy lists from dozens of sources, really tests every
-proxy over HTTP and HTTPS, and sorts the working ones by anonymity. Click a proxy and all browser
-traffic goes through it; one switch turns it off again.
+proxy over HTTP and HTTPS, and sorts the working ones by anonymity. Click a proxy and the browser's
+traffic goes through it (private windows only if you allow the extension there); one switch turns it
+off again.
 
 ## Install
 
@@ -45,10 +46,16 @@ traffic goes through it; one switch turns it off again.
   - **Elite + HTTPS** – works on HTTPS sites and reveals neither your IP nor that you use a proxy.
   - **HTTPS (not elite)** – works on HTTPS sites; on `http://` sites the proxy (and, if transparent, your
     IP) is visible.
-  - **HTTPS not tested** – passed the HTTP test while the HTTPS test is off.
+  - **HTTPS not tested** – passed the HTTP test, but no HTTPS test was made (the HTTPS test is off, or
+    the proxy is given by a host name instead of an IP address).
 
   Proxies that pass only the HTTP test are listed separately under **HTTP only**: they cannot open HTTPS
-  sites, so they are not counted as working. Proxies that fail several times in a row are moved to **Dead**.
+  sites, so they are not counted as working. A working proxy is not moved to **Dead** by a single
+  connection error, timeout or server error (HTTP 5xx): it is tried again at once and moved only if
+  that fails too (any other wrong answer, such as a redirect or changed content, counts at once). A
+  proxy is marked as failed only while the test server is known to answer, directly or through another
+  proxy: during a network or server outage the proxies keep their state instead of all moving to
+  **Dead**.
 - **Site test:** the 30 best working proxies also try to open the sites you pick (YouTube, Discord,
   Google, Instagram and X by default; add or remove sites under **Settings → Site test**). Each row shows
   which sites opened and how fast, e.g. `YT 320 · DC —`, and the **Opens YouTube** filter lists only the
@@ -58,11 +65,18 @@ traffic goes through it; one switch turns it off again.
   connected, amber connecting, red not responding, grey off. The ⚡ button in the popup connects to the
   fastest proxy in the list (pick a country first if you like), and **Alt+Shift+P** turns the proxy on or
   off from anywhere (change it in the browser's extension shortcuts).
-- **No IP leak:** if the connected proxy dies, traffic does not fall back to a direct connection.
-  With **Auto switch** on, ProxyScout moves to the next best working proxy.
+- **No fallback to a direct connection:** if the connected proxy dies, traffic is not sent directly.
+  With **Auto switch** on, ProxyScout moves to the next best working proxy, after verifying it the
+  same way as when you connect yourself; if none passes, your proxy stays selected and is shown as not
+  responding. The connected proxy is not removed by any of the delete commands either; turn the proxy
+  off first.
 - **Privacy check** (**Show my IP**): your exit IP and its country, whether WebRTC shows your real IP,
-  and whether DNS goes through the proxy. One click turns on **WebRTC protection**, which keeps WebRTC
-  from going around the proxy while you are connected.
+  and whether DNS goes through the proxy. If only chosen sites go through the proxy, the check says so;
+  if your real IP could not be determined, it says that it could not confirm that the exit IP is the
+  proxy's.
+- **WebRTC protection** keeps WebRTC from going around the proxy while you are connected. It is off
+  until you turn it on (one click; the browser asks for a permission); while you are connected without
+  it, the popup and the manager show a hint.
 - **Only chosen sites through the proxy** (optional): list sites such as `youtube.com` in
   **Settings → Connection**; everything else goes direct.
 - **My proxies:** proxies you import, and lists from a paid provider. Add the provider's list address
@@ -86,7 +100,7 @@ traffic goes through it; one switch turns it off again.
 | Choose or add sources | Sidebar → **Sources** (on a phone: ⚙ at the top → **Sources**) |
 | Check for IP leaks | **Show my IP** at the top of the manager |
 | Send only some sites through the proxy | **Settings → Connection** → **Send only the sites below through the proxy** |
-| Save a list to a file | **Copy ▾** → **Save My proxies to a file** / **Save visible to a file** |
+| Copy a list or save it to a file | **Copy ▾**. Copies go to the clipboard without usernames and passwords; **Save My proxies to a file** / **Save visible to a file** write them into the file, which **Import** can load back |
 
 Keyboard: `Alt+Shift+P` = proxy on/off (anywhere in the browser). In the manager: `Enter` = connect to
 selected, `Del` = delete, `Ctrl+A` = select all, `Shift/Ctrl+click` = multi-select.
@@ -95,7 +109,8 @@ selected, `Del` = delete, `Ctrl+A` = select all, `Shift/Ctrl+click` = multi-sele
 
 Extensions cannot open raw connections, so ProxyScout tests proxies through the browser itself: a PAC
 script routes each test request through the proxy being tested, so hundreds of proxies are tested in
-parallel without affecting your browsing. A proxy must first load `httpbin.org` over HTTP (which shows
+parallel while your own tabs keep their route (the exceptions are listed under
+[Limitations](#limitations)). A proxy must first load `httpbin.org` over HTTP (which shows
 its exit IP and headers, and so its anonymity), then open two separate HTTPS connections to Cloudflare.
 In our measurements real websites opened through **83%** of the proxies that passed and **7%** of
 those that failed. Countries come from a bundled offline database (DB-IP Lite); city and ISP of working
@@ -104,14 +119,26 @@ proxies from ip-api.com.
 ## Sync
 
 The list you build in one browser shows up in your other browsers (**Settings → Sync**). Working
-proxies, favorites, proxies you added (including username/password), sources and settings are synced;
-dead and untested proxies are not.
+proxies, favorites and the proxies you added (these two whatever their state), sources and settings are
+synced; other dead and untested proxies are not. Usernames and passwords of your own proxies and the
+addresses of your **My proxies** lists are synced only if you also turn on credential sync (**Also sync
+the usernames / passwords of my own proxies and the addresses of my My proxies lists**). That option is
+set per device and is off on new installs (an install that had already synced before the option existed
+keeps it on); Firefox additionally asks for its "authentication information" data permission. Turning
+it off leaves them out of the next copy this browser writes; browsers that already received them keep
+them. Three more settings stay on the device and are not synced: the browser-sync switch, WebRTC
+protection and a Google client ID of your own.
 
-- **Browser sync** (no setup): uses the account you are signed in to the browser with, and works only
-  between the same browser (Chrome ↔ Chrome, Edge ↔ Edge, Firefox ↔ Firefox). Not available in Opera.
-- **Google Drive** (any browser): **Sign in with Google** and every browser connected with the same
-  account gets the same list. It is kept in a hidden app folder that only ProxyScout can access; your
-  other Drive files are not visible to it.
+- **Browser sync** (no setup, on by default): uses the account you are signed in to the browser with
+  (Chrome: Google, Edge: Microsoft, Firefox: Mozilla), and works only between the same browser
+  (Chrome ↔ Chrome, Edge ↔ Edge, Firefox ↔ Firefox). Not available in Opera and in Firefox for
+  Android. Turning it off also deletes the copy kept in the browser's sync storage; another browser of
+  yours that still has it on writes its own copy there again.
+- **Google Drive** (any browser except Firefox for Android): **Sign in with Google** and every browser
+  connected with the same account gets the same list. It is kept in a hidden app folder that only
+  ProxyScout can access; your other Drive files are not visible to it. **Disconnect** deletes that file
+  and asks Google to revoke ProxyScout's access; if the file cannot be deleted (for example while
+  offline), the log says so.
 
 To use your own Google client (for example in a fork), see
 [Configuring Google sign-in](docs/DEVELOPMENT.md#configuring-google-sign-in).
@@ -120,25 +147,54 @@ To use your own Google client (for example in a fork), see
 
 - Free/public proxies are not trustworthy: they can see or modify unencrypted (`http://`) traffic.
   Do not use them for logins or sensitive tasks. HTTPS sites stay end-to-end encrypted.
+- Private windows are not routed through the proxy unless you allow the extension there: **Allow in
+  Incognito** in Chrome and Opera (Edge: **Allow in InPrivate**) on the extension's details page,
+  **Run in Private Windows** in Firefox. Until then those windows connect directly, with your real IP;
+  ProxyScout shows a warning.
 - Chrome, Edge and Opera do not support username/password for SOCKS5 proxies (HTTP proxies are
   supported); Firefox supports both.
 - Only one extension can control the proxy setting at a time — disable other proxy/VPN extensions.
-- WebRTC protection needs the optional "privacy" permission (the browser asks once). While it is on,
-  video calls and similar features may be slower or may not work.
+  While another extension or a policy of your organization controls the setting (Chrome, Edge and Opera
+  report this), ProxyScout does not start tests, and connecting fails with a message instead of looking
+  connected.
+- Local addresses bypass the proxy as listed under **Settings → Connection** (by default: names without
+  a dot, `localhost`, `127.0.0.1`, the private IPv4 ranges and `*.local`). IPv6 addresses, `[::1]`
+  included, are not treated as local; add the ones you need to that list.
+- WebRTC protection is off until you turn it on; without it, WebRTC can show sites your real IP even
+  while you are connected. It needs the optional "privacy" permission (the browser asks once). While it
+  is on, video calls and similar features may be slower or may not work.
 - With a SOCKS4 proxy, domain names are resolved by your own DNS (the privacy check warns about this);
   HTTP and SOCKS5 proxies resolve them on the proxy side.
-- Firefox: credentials of your own proxies are synced only after you grant the optional
-  "authentication information" permission (Settings → Sync → **Sync now**).
-- While connected, list downloads go through the active proxy.
-- Chrome, Edge and Opera: while the site test runs, opening one of the listed sites in another tab may
-  go through the proxy being tested.
-- Deletions are not synced: a working proxy deleted on one device can come back from another device.
+- Firefox: usernames, passwords and My proxies list addresses are synced only after you also grant the
+  optional "authentication information" permission; until then they stay on this device.
+- While connected, list downloads go through the active proxy. Your **My proxies** lists are the
+  exception: the host in a list address is requested directly, not through the connected proxy, so the
+  list provider sees your real IP. On Chrome, Edge and Opera this applies to the whole browser while
+  the lists are being downloaded: anything else you open on the list's host meanwhile goes direct too
+  (in Firefox only the extension's own request does). A list address that redirects to another address
+  is not followed while a proxy is connected, because the redirect would pass through that proxy: enter
+  the final address, or refresh the list while disconnected.
+  Use an `https://` list address: with `http://` the list, including the proxies' usernames and
+  passwords, and any key in the address travel unencrypted (ProxyScout warns when you add one).
+- Chrome, Edge and Opera: the site test routes the listed sites through the proxy being tested for the
+  whole browser. A listed site that is open in a tab is skipped for that run (its earlier results stay),
+  but a visit you start while the test is running, or content that another page loads from a listed
+  site, may still go through the proxy being tested. In Firefox only the extension's own requests are
+  rerouted: your tabs, other extensions and the service workers of sites keep their route.
+- Chrome, Edge and Opera: while a test runs and no proxy is connected, the rest of the browser's traffic
+  goes direct, even if the system has its own proxy configured.
+- The list holds at most 200,000 proxies and a single list file is read up to 16 MB; the log says so
+  when a limit is reached.
+- Proxy deletions are not synced: a working proxy deleted on one device can come back from another
+  device.
 
 ## Development
 
 No build step: edit `extension/` and reload the extension. `npm test` runs the unit tests;
 `npm run build` (Node.js 26+, no dependencies) creates the store packages in `dist/`. Building, tests,
-releases and store setup: [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
+releases and store setup: [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md). The rules that keep traffic
+from leaking and test results honest, with the tests that guard them, are in
+[docs/SECURITY.md](docs/SECURITY.md); read it before changing the code.
 
 ## Privacy
 

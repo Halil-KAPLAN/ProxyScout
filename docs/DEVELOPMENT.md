@@ -1,6 +1,9 @@
 # ProxyScout — Development
 
 Building, testing, releasing and store setup. For what the extension does, see the [README](../README.md).
+**Before changing code, read [SECURITY.md](SECURITY.md):** the rules the routing code, the tests, the
+list parser, sync and the release workflow must keep, the tests that guard each rule and the findings
+of the code audit behind them.
 
 - [Running from source](#running-from-source)
 - [Tests](#tests)
@@ -40,11 +43,18 @@ narrow-screen layout. To test on a phone:
 
 ```
 npm test                 # unit tests (node --test)
+npm run mutants          # mutation check: undoes each audited fix in a copy; its test must fail
 node tests/e2e.mjs <puppeteer folder> [screenshot folder]
 node tests/e2e-firefox.mjs <selenium-webdriver folder> [screenshot folder] [firefox.exe]
 node tests/sync-e2e.mjs <puppeteer folder> [screenshot folder]
 node tests/bench.mjs <puppeteer folder> [proxies per group]
 ```
+
+`npm run mutants` (`tests/mutants.mjs`) copies `extension/` and `tests/` to a temporary folder, applies
+one small change at a time that undoes a fix, and runs the test that guards it: `KILLED` means the
+test failed as it should, `SURVIVED` that the test no longer guards the rule, `STALE` that the line
+it changes has moved and the entry must be updated. `node tests/mutants.mjs K14` runs the entries
+whose name contains `K14`. A fix gets an entry there together with its test (see SECURITY.md).
 
 ## Building the store packages
 
@@ -64,59 +74,207 @@ These instructions are also for add-on reviewers.
   File dates in the zips are fixed, so the same source always produces byte-identical packages.
 - **What the build does:** copies `extension/` unchanged, except that:
   - the `key` field is removed from the manifest (the stores assign their own IDs);
+  - **Chrome/Edge and Opera:** `lib/firefox-shim.js` is left out;
   - **Firefox:** a Manifest V2 `manifest.json` is generated (`firefoxManifest()` in
-    `tools/build-zip.mjs`), `background.html` is added and `<script src="lib/firefox-shim.js">` is
-    inserted into `manager.html` and `popup.html`. The persistent background page keeps the
-    `proxy.onRequest` listener alive, so traffic cannot leak around the proxy while connected;
+    `tools/build-zip.mjs`; the content security policy of the extension pages is carried over as a
+    plain string), `background.html` is added and `<script src="lib/firefox-shim.js">` is inserted into
+    `manager.html` and `popup.html`. The background page is persistent, so the `proxy.onRequest`
+    listener is always there to route a request (a suspended event page would let requests through
+    unrouted);
   - **Opera:** `short_name` is plain text and `data/ipv4-country.bin` is stored as base64 in
     `data/ipv4-country.json` (Opera's validator rejects `__MSG_…__` short names and `.bin` files).
 
   No code is transpiled, minified or bundled.
+- **Page security policy:** the extension pages (and the background script) of all three packages run
+  under the policy in `manifest.json`:
+  `script-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'; img-src 'self' data:; font-src 'self'; style-src 'self'; style-src-attr 'unsafe-inline'`.
+  Scripts, style sheets, fonts and images come from the package only (images also from `data:`
+  addresses); inline `style="…"` attributes are allowed, `<style>` elements, inline scripts and event
+  attributes are not. `default-src` and `connect-src` are left out on purpose: they would stop the
+  background script from fetching the list sites and test addresses. `tests/manifest.test.mjs` checks
+  the policy and that the pages comply with it.
 
 ## How the tests work
 
 Browser extensions cannot open raw TCP connections, so the tests use the browser's own network stack:
-the extension installs a single **PAC script**. A test request carries the proxy as `TYPE~ip~port`
-behind a random per-install token, and the PAC script routes only that request through that proxy
-(Firefox: the same decision in JS, `findProxy()` in `lib/pac.js`, via `proxy.onRequest`).
+the extension installs a single **PAC script**. A test request names its proxy in a marker, and the PAC
+script routes only that request through that proxy:
 
-1. **HTTP test** – `http://httpbin.org/get` is requested through the proxy. The returned IP and headers
-   give whether it works, its anonymity level and its latency. Proxies that modify content are rejected.
+| Marker | Where | The request goes |
+| --- | --- | --- |
+| `__pxc=<expiry>~<TYPE>~<host>~<port>~<mac>` | URL of an HTTP request (HTTP test) | through the named proxy |
+| `pxs<expiry>-<type>-<a>-<b>-<c>-<d>-<port>-<nonce>-<mac>.cloudflareaccess.com` | host name of an HTTPS request (HTTPS test) | through the named proxy |
+| `__pxd=<expiry>~<mac>` | URL (real-IP and country lookups, reachability check of the test server) | direct; valid only for the host it was made for |
+| `pxa<expiry>-<nonce>-<mac>.cloudflareaccess.com` | host name (connection check) | through the connected proxy, also when only chosen sites use it |
+
+`<TYPE>` is `PROXY`, `SOCKS` or `SOCKS5`, `<type>` is `h`, `4` or `5`, and `<a>`–`<d>` are the four
+parts of the proxy's IPv4 address. Markers are signed so that web pages cannot make their own. The key
+(16 random bytes, `markKey` in local storage, never synced) is created at install time and never
+leaves the device; the key of 1.2.7, which had been sent inside URLs, is deleted at the upgrade: a marker carries only its expiry time
+(`<expiry>`: seconds in base 36, 60 seconds after it was made) and the first 16 (URL markers) or 12
+(host names) hex digits of SHA-256(key + "\n" + content) as `<mac>`. A marker seen by a test server or a tested proxy is useless a
+minute later, and a missing, expired or forged marker, or one in the format of 1.2.7 and earlier
+(which carried the key itself), is ignored: the request is routed like any other.
+
+The routing decision exists once, in the `px…` functions of `lib/pac.js`: `buildPac()` puts their source
+text into the PAC script and `findProxy()` calls the same functions for Firefox's `proxy.onRequest`, so
+the two browsers cannot decide differently. Those functions must therefore stay plain ES5, ASCII-only
+and self-contained (no module scope, no PAC built-ins such as `shExpMatch`; list entries are matched
+by the module's own wildcard matcher, never by a regular expression built from user text). The order
+of the decision: test markers, direct marker, hosts to request directly (`direct`: the hosts of "My
+proxies" lists while a download job runs), site-test map (`hostMap`), no proxy connected → direct,
+connection-check name, bypass list, "only these sites" list, connected proxy.
+
+1. **HTTP test** – `http://httpbin.org/get` (the test address in Settings; it must be `http://`) is
+   requested through the proxy. The returned IP and headers give whether it works, its anonymity level
+   and its latency. Proxies that modify content are rejected.
+   A failed result is written only while the test server is known to answer: something must have
+   shown, after the attempt started, that the network and the server work. That is a proxy that
+   answered, the test address requested directly, or one of up to three other proxies (those that
+   answered in this run, otherwise the best known ones). The direct request comes first; the other
+   proxies are asked when it fails or takes longer than 1.5 seconds. This is asked at most once a
+   second, a "no" needs at least 2 seconds (a proxy answering in that time counts) and is kept for 10
+   seconds unless a proxy answers. For a proxy that was working, the evidence must come after its
+   failure. Without evidence the proxy keeps its state (the number is logged), and after 400 such
+   results in a row the test stops and the remaining proxies keep theirs. If the direct request fails
+   when a test starts, the test still runs, because only the direct path may be blocked; this is
+   logged. The HTTPS and site steps follow the same rule: an HTTPS failure or a run in which every
+   site failed is not stored without evidence. The check of the connected proxy asks the direct
+   address and other working proxies in the same way before it marks that proxy dead or switches; an
+   outage is logged once. A proxy that was working and now fails with a connection error, a
+   timeout or an HTTP 5xx answer is tried a second time at once and marked dead only if that fails too;
+   every other failure (another HTTP error, a redirect, a login request, changed content) counts at
+   once, as does any failure of a proxy that was not working before.
 2. **HTTPS test** – every proxy that passed (SOCKS included) opens **two separate** HTTPS connections to
-   Cloudflare; both must return the proxy's exit IP. Then it must carry a page load: the first 256 KB of a
-   large cached file on the same host must arrive within the HTTPS timeout (otherwise "too slow"). The test
-   host (`pxs…-<type>-<ip>-<port>-….cloudflareaccess.com`) carries the proxy in its name, so all proxies are
-   tested at once without changing the PAC script.
+   Cloudflare; both must answer, and not with your real IP. Then it must carry a page load: the first
+   256 KB of a large cached file on the same host must arrive within the HTTPS timeout (otherwise "too
+   slow"; the step is skipped if the file cannot be found). The test host carries the proxy, the expiry
+   time and the signature in its name (the `pxs…` marker above), so all proxies are tested at once
+   without changing the PAC script. That name has room for an IPv4 address only: a proxy given by host
+   name is not HTTPS-tested and stays "HTTPS not tested". With the HTTPS test turned off in Settings,
+   SOCKS proxies are counted as HTTPS-capable without a test and HTTP proxies stay "HTTPS not tested".
    On connect, the proxy is verified again: the exit IP is read (ipify / icanhazip) **and** a real site
-   (Wikipedia) must open; some proxies only allow a few addresses.
+   (Wikipedia) must open; some proxies only allow a few addresses. While only chosen sites go through
+   the proxy, those requests would go direct, so the exit IP is read through the `pxa…` name instead and
+   the site check is left out. If the browser rejects the proxy setting, or another extension or a
+   policy controls it (`levelOfControl` is `controlled_by_other_extensions` or `not_controllable`),
+   connecting fails with `apply` / `control` instead of reporting success, and a test does not start;
+   `chrome.proxy.settings.onChange` keeps that state current while connected: when control is lost
+   the connection is shown as failed and a running test stops without writing further results, and
+   when control returns the route is verified again before it is shown as working. (Firefox has no
+   such setting to lose: the decision is made per request in `proxy.onRequest`.)
+   **Auto switch** connects to a candidate through the same verification. If none of the candidates
+   passes, the proxy the user chose stays selected and is shown as failed. A failure found by this
+   verification is cleared only by the same verification, not by the plain HTTP check.
    Measured on 2026-10-29 (Firefox and Chrome, Wikipedia + GitHub opened in the browser): of the proxies
    ProxyScout reported as connected, 71% opened both sites (39% before the load test and the site check).
    HTTP-only proxies (no HTTPS) opened none.
 3. **Site test** (optional, on by default) – the 30 best usable proxies open each site in Settings →
    Site test (`settings.sites`, built-ins in `lib/sites.js`). Chrome's PAC script sees only the host of
    an HTTPS request, so the site hosts are routed through one proxy at a time with `hostMap`, all sites
-   in parallel (10 s timeout). Free proxies switch between working and failing within minutes, so a site
-   that did not open is tried again at once and once more after all proxies are done (15 s each); in a
-   30-proxy measurement half of the failures opened later. The time to the response headers is stored as
-   `p.sites[url] = { ok, ms }`.
+   in parallel (10 s timeout). The map is keyed by host name without the port. On Chrome, Edge and Opera
+   it applies to the whole browser, so a site whose host is open in a tab (`tabs.query`) is left out of
+   the run: this is logged, the site's earlier results stay, and if every site is open the step is
+   skipped. A visit started during the run, or a request another page makes to a listed host, can still
+   be rerouted. Firefox applies the map only to the extension's own requests: `tabId` is -1 **and**
+   `originUrl` / `documentUrl` is the extension's own URL. `tabId` -1 alone is not enough (measured in
+   Firefox 160: the background page of another extension and the requests of a site's service worker
+   have it too). Every other request gets a configuration without the map, without the `direct` list
+   and without the signing key, so test markers do not apply to it either. Free proxies switch between working and
+   failing within minutes, so a site that did not open is tried again at once and once more after all
+   proxies are done (15 s each); in a 30-proxy measurement half of the failures opened later.
+   The time to the response headers is stored as `p.sites[url] = { ok, ms }`.
    A redirect or any status below 400 counts as open. After connecting, the sites are measured again
-   through the active proxy.
+   through the active proxy (not while a job runs or while only chosen sites go through the proxy).
 4. **Location** – country from the bundled DB-IP Lite database (`lib/geoip.js`, refreshed with
    `node tools/build-geo.mjs`); city and ISP of working proxies from ip-api.com (15 batch requests per
    minute on the free tier). Windows cannot draw flag emojis, so a small flag font is bundled.
 
-While connected, local network addresses and the bypass list in Settings go direct.
+While connected, the entries of the bypass list in Settings go direct: by default names without a dot
+(`<local>`), `localhost`, `127.0.0.1`, the private IPv4 ranges and `*.local`. `<local>` does not match
+IP addresses, so IPv6 literals (`[::1]` and IPv4-mapped addresses included) go through the proxy unless
+they are listed. Nothing falls back to a direct connection: the PAC script is installed as mandatory
+while a proxy is connected (if the script fails, requests fail), a proxy directive the browser could not
+parse is replaced by the black hole `PROXY 0.0.0.0:9`, and on Firefox a proxied decision is returned as
+`[proxyInfo, null]`, without a fallback entry; if the Firefox listener itself fails while a proxy is
+enabled, it answers with the black hole. On Chrome, Edge and Opera the PAC script is the browser's proxy
+setting for as long as a test runs (it is installed when the test phase starts, not for a download
+alone): with no proxy connected, all other traffic goes direct during the test, even if the system has
+its own proxy configured.
+
+**Downloads.** A list is fetched without cookies and read up to 16 MB (a longer one is cut at its last
+complete line); the whole list holds at most 200,000 proxies, whether they come from a download, an
+import or sync. Both limits are logged when they are hit.
+From public lists only public IPv4 addresses are accepted: no private, loopback, link-local or reserved
+ranges and no octets written with leading zeros. Records with such addresses that an older version
+took from a list are removed at start-up (logged); the user's own proxies, favorites and the connected
+proxy stay. A "My proxies" list is read like Import (host names,
+credentials and private addresses are allowed); when it was downloaded completely, proxies that left
+it are removed, except favorites and the connected proxy, and unless the list shrank to less than half.
+While connected, downloads go through the active proxy, but the hosts of "My proxies" list addresses
+are requested directly (`direct` in the routing decision) while the lists are being downloaded; the
+rule is removed as soon as the download phase ends. On Chrome, Edge and Opera it is per host and for
+the whole browser, tabs included; in Firefox it applies to the extension's own requests only. It does
+not cover a redirect to another host, so while a proxy is connected the redirect of a "My proxies"
+list address is not followed (`redirect: 'manual'`): the download fails with `listRedirect`.
+
+**Background schedule.** Periodic work runs from `chrome.alarms`: `watch` (every 2 minutes by default:
+checks the connected proxy), `recheck` (optional re-test of working proxies, at least 5 minutes apart),
+`syncPull` (every 15 minutes), `mineRefresh` (every hour: downloads the enabled "My proxies" lists; new
+proxies are tested only while a proxy is connected) and the one-shot `syncPush`. A periodic alarm is
+created only when it is missing, its period has changed or it is scheduled more than one period ahead
+(the system clock was set back), and not at every start of the service worker: creating an alarm that
+already exists restarts its countdown, and a Manifest V3 worker restarts so often that the longer
+alarms would never fire. `syncPush` is different on purpose: every change sets
+it again, a minute ahead and not earlier than two minutes after the last write, so the write happens
+once changes have stopped; after a write that failed with a network error it is set 10 minutes ahead,
+at most three times in a row. Outside the alarms, a proxy error reported by the browser starts a check
+of the connected proxy 5 seconds later (not while a check runs or within a minute after one), and a
+change delivered by browser sync starts a pull.
 
 ## Sync internals
 
-- The snapshot holds working proxies, favorites, user-added proxies, sources and settings, compressed
-  (3,000 proxies ≈ 75 KB). Dead/untested proxies are left out (`lib/sync.js`).
-- It is written in one go when a test finishes or 1 minute after a manual change, at most every
-  2 minutes. Newer remote data is fetched and merged first (field-level "last writer wins"). Other
-  devices pick up changes at startup, when browser sync delivers them and every 15 minutes.
-- Browser sync uses `chrome.storage.sync` (Chrome/Edge account, Firefox: Mozilla account; Opera has
-  none). Google Drive uses the `drive.appdata` scope; access tokens last one hour and are renewed
-  silently for the chosen account (`lib/drive.js`).
+- The snapshot (`lib/sync.js`) holds working proxies, favorites and user-added proxies (these two in
+  any state), sources and settings, compressed; other dead/untested proxies are left out. Browser sync
+  takes at most 2,000 proxies (about 60 KB; fewer if that is needed to stay inside the 100 KB of
+  `chrome.storage.sync`), Google Drive at most 5,000. For built-in sources only the choices (on/off,
+  types) are carried, for custom sources their definition. Usernames/passwords and "My proxies" list
+  sources are included only while credential sync (`syncCreds`) is on and, on Firefox, the
+  "authentication information" data permission is granted. `syncCreds` is off for new installs; an
+  install upgraded from 1.2.7 gets it on if it had already written a synced copy, so that its other
+  devices do not lose their credentials, and off otherwise.
+- Four settings are device-local (`LOCAL_ONLY_SETTINGS` in `lib/settings.js`): `syncChrome` (the
+  browser-sync switch), `syncCreds`, `webrtcProtect` and `driveClientId`. They are never written to a
+  snapshot and never taken from one. The snapshot also carries a random ID of the installation that
+  wrote it, so that a device can skip its own snapshot.
+- It is written in one go, about a minute after a job (download or test) finishes or after a manual
+  change, and not earlier than two minutes after the previous write. Newer remote data is fetched and
+  merged first, "last writer wins" item by item: a proxy's test result, its favorite / My proxies flags
+  and its credentials each have their own timestamp; every setting has its own; a built-in source has
+  one for its choices; custom sources are merged as a union, each with its own timestamp, and a
+  deleted one leaves a tombstone (the 200 newest are kept) so that another device does not bring it
+  back, unless it was edited there after the deletion. Deletions of proxies are not synced. What
+  arrives is validated before it is used: settings pass the same checks as the settings form
+  (`sanitizeSettings` / `cleanSetting` in `lib/settings.js`), sources are reduced to their known fields
+  (`cleanSource`), malformed proxy rows are dropped.
+- A timestamp from the future (a device with a wrong clock) is counted as at most five minutes ahead of
+  the receiving device's clock, at every merge. That keeps a far-future timestamp from being stored on
+  the other devices; the device with the wrong clock keeps winning for as long as its clock is ahead.
+  Once its clock is right again, its own timestamps that lie more than five minutes ahead are pulled
+  back to the present (`clampLocalStamps`: at start, before every pull and in every merge), together
+  with the "last push / last check / seen" marks of the sync status, which would otherwise stop its
+  pushes and pulls until that date.
+- Other devices pick up changes when their background script starts (only if the last check is more
+  than 14 minutes old, because a Manifest V3 worker starts often), when browser sync delivers a change
+  and with the `syncPull` alarm. Pushes and pulls run one after another on a single promise chain, so a
+  push is never dropped because a pull is running.
+- Browser sync uses `chrome.storage.sync` (Chrome: Google account, Edge: Microsoft account, Firefox:
+  Mozilla account; Opera and Firefox for Android have none) and is on by default; turning it off
+  removes the snapshot from the sync storage. Google Drive uses the `drive.appdata` scope; access tokens
+  last one hour and are renewed silently for the chosen account (`lib/drive.js`); disconnecting deletes
+  the file (up to five files of that name) and revokes the token. Both steps are best effort: a failed
+  deletion is logged. A device that still syncs writes its own copy again at its next push (to Drive
+  as long as its sign-in is still valid).
 
 ## Configuring Google sign-in
 
@@ -165,8 +323,40 @@ git commit -am "Version 1.2.2"
 git push
 ```
 
-Pushes without a version bump only run the tests. To check the store secrets without uploading
-anything: **Actions → Release → Run workflow → "Yalnızca mağaza anahtarlarını sına"**.
+`git commit -a` takes only files that git already tracks: add new files (a new module, a new test
+listed in the `test` script of `package.json`) with `git add` first, or the tests fail on GitHub.
+
+Pushes without a version bump only run the tests. Pushes to other branches and pull requests run the
+tests and a trial build ([`.github/workflows/ci.yml`](../.github/workflows/ci.yml)). To check the store
+secrets without uploading anything: **Actions → Release → Run workflow → "Yalnızca mağaza anahtarlarını
+sına"**.
+
+Every job that uses a secret (release, stores, Opera and the secrets check) runs only on `main`: **Run
+workflow** on another branch runs only the tests. The workflow token is read-only; only the
+release job may write to the repository (tag and GitHub Release) and only the Opera job may open an
+issue. Store secrets are given to the single step that runs `tools/publish.mjs`, not to the whole job,
+and step outputs reach shell scripts as environment variables, never as part of the script text.
+`tests/manifest.test.mjs` checks these rules.
+
+The Chrome Web Store may process an upload in the background. `tools/publish.mjs` waits until the store
+reports the upload as finished and stops with an error if it failed, was not found or is still running
+after 2.5 minutes; nothing is submitted for review in that case. If a store job fails, use **Re-run
+failed jobs** on the same workflow run: the release and the packages are reused. A new push does not
+help, because the tag already exists and the store jobs are skipped.
+
+The workflow sends only the package. What has to be done by hand when it changes:
+
+- **Store listings:** descriptions, permission justifications, data-use answers and reviewer notes
+  live in each store's dashboard. After editing [`store/LISTING.md`](../store/LISTING.md), paste the
+  new text there (the sync line differs per browser, see the top of that file). When a version adds a
+  permission, the Chrome Web Store does not accept the submission until the permission's justification
+  has been entered on the item's **Privacy** tab: the upload job fails at its last step; enter the
+  justification and submit the uploaded draft in the dashboard.
+- **Privacy policy:** the Chrome Web Store and Edge listings link to `PRIVACY.md` on GitHub, which is
+  current as soon as it is pushed. The copy on the project website
+  (<https://halil-kaplan.github.io/proxyscout/privacy.html>, used by the Firefox listing) is not built
+  from this repository: update it whenever `PRIVACY.md` changes.
+- **Opera:** upload the package as described in the issue the workflow opens.
 
 ## One-time store setup
 
@@ -224,8 +414,9 @@ Once a store is live, replace its `<!-- …_LINK -->` placeholder in both README
 extension/
   manifest.json          Manifest V3 (Chrome/Edge/Opera; the Firefox MV2 manifest is generated)
   background.js          download, test, connect, auto switch, sync (service worker / Firefox background page)
-  lib/pac.js             PAC script generation and the same decision in JS (Firefox proxy.onRequest)
-  lib/platform.js        browser differences (Firefox, Opera), Firefox data-collection permission
+  lib/pac.js             routing decision (shared by the PAC script and Firefox proxy.onRequest), signed test markers
+  lib/settings.js        default settings, validation of settings (stored, from the form, from sync), device-local settings
+  lib/platform.js        browser differences (Firefox, Opera), private-window check, Firefox data-collection permission
   lib/firefox-shim.js    Firefox only: maps chrome.* to the promise-based browser.*
   lib/parse.js           list parser
   lib/sources.js         built-in sources
@@ -236,16 +427,24 @@ extension/
   lib/i18n.js            language selection and translation helpers
   lib/messages.js        English / Turkish strings (add new languages here)
   lib/ui.js              shared UI code
+  lib/icons.js           line icons (inline SVG)
   manager.*              full-page manager
   popup.*                toolbar popup
   _locales/              extension name/description translations
   fonts/                 flag font (Twemoji, CC-BY 4.0)
 tests/
   logic.test.mjs         parser, PAC and geo database tests
+  pac.test.mjs           routing decision: local and IP-literal hosts, list entries, signed markers, PAC/Firefox parity
+  parse.test.mjs         list parser: linear time, public addresses only, manual import, credentials
+  settings.test.mjs      settings validation: ranges, lists, test address, device-local settings
+  background.test.mjs    the real background script in a mock browser (helpers/chrome-mock.mjs): connecting, checks, jobs, proxy auth, sync
+  mutants.mjs            mutation check of the audited fixes (npm run mutants)
   i18n.test.mjs          translation keys and source structure
   sync.test.mjs          sync snapshot, merge, quota, input validation, Drive client
   firefox.test.mjs       Firefox: PAC/JS decision parity, ProxyInfo, generated manifest
+  android.test.mjs       Firefox for Android: manifest, platform detection, sync options
   opera.test.mjs         Opera: generated manifest, JSON country database
+  manifest.test.mjs      page security policy, exact permission lists, release workflow rules, Chrome upload polling
   sites.test.mjs         site test: URL checks, site list, host routing
   e2e.mjs                end-to-end test in Chrome for Testing (needs puppeteer)
   e2e-firefox.mjs        end-to-end test in Firefox (needs selenium-webdriver)

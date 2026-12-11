@@ -1,0 +1,451 @@
+# ProxyScout: security and reliability rules
+
+ProxyScout routes a browser's traffic and decides which proxies count as working. A mistake here
+rarely shows up as a crash. It shows up as a request that quietly leaves from the real IP address, a
+password that reaches the wrong server, or a list that calls dead proxies alive.
+
+This file records the rules the code keeps, why each one exists and which tests enforce it. It was
+written after the code audit of version 1.2.7; the findings (K1 to K53) are listed at the end.
+[DEVELOPMENT.md](DEVELOPMENT.md) explains how things work; this file says what must not break.
+
+**Read it before changing anything under `extension/`, `tools/` or `.github/`.**
+
+## Working rules
+
+1. **A failing K test means the code is wrong, not the test.** Tests whose names start with `K<n>:`
+   state a rule a user depends on. Never delete, skip, rename or loosen one to make a change pass. If
+   the rule itself has to change, say so first, then change the test, this file and the mutant in one
+   commit.
+2. **A fix starts with a test that fails.** Reproduce the problem in the mock browser
+   (`tests/helpers/chrome-mock.mjs` runs the real `extension/background.js` with a fake `chrome.*`, a
+   fake network and a virtual clock), name the test `K<n>: <the rule, as the user would notice it>`,
+   then fix the code. A new finding takes the next free number and a row in the table below.
+3. **Prove the test bites.** Add a row to `tests/mutants.mjs` that undoes the fix in one place, and
+   run `npm run mutants`: the K test must fail on the mutated copy. A test that passes with and
+   without the fix guards nothing.
+4. **Behaviour that depends on the browser is checked in a browser.** The mock encodes what we believe
+   about Chromium and Firefox (how an unparsable PAC directive is treated, when a worker is killed,
+   what `proxy.onRequest` receives). A new belief of that kind is confirmed in the real browser
+   before the mock is taught it.
+5. **Text follows behaviour.** A new network request, a new piece of data that leaves the device or a
+   change the user can see goes into `PRIVACY.md`, both READMEs and `store/LISTING.md` in the same
+   change.
+
+```bash
+npm test             # all unit and background tests (a few seconds)
+npm run mutants      # every mutant must be KILLED; STALE means the fixed line moved: update the row
+node tests/mutants.mjs K14   # only the mutants whose name contains "K14"
+```
+
+## Threat model
+
+### What is protected
+
+- **The real IP address and the traffic.** While a proxy is connected, nothing the user did not
+  exempt may leave directly, and nothing may go through a proxy the user did not choose.
+- **Credentials and keys.** Proxy usernames and passwords, "My proxies" list addresses (they carry
+  the provider's customer key), the marker key, the Google token, the store secrets in CI.
+- **The truth of what is shown.** "Connected", "working", the exit IP and the country are claims the
+  user acts on.
+- **The list and the settings** across restarts, upgrades and sync.
+- **The browser around the extension:** the system or company proxy, other extensions, the pages the
+  user has open.
+
+### What is not trusted
+
+| Source | What it can do | Where it is handled |
+| --- | --- | --- |
+| Web pages | Request any URL and host name: forged markers, IPv6 literals, hosts on the bypass list | `pxDecide`, `pxValid`, `pxInList` (`lib/pac.js`) |
+| Proxies (under test or connected) | Read and rewrite every plain-HTTP request and answer, see HTTPS host names, answer slowly, endlessly, with 5xx, redirects or 407 | `classify`, `checkHttp`, `fetchText` limits, `proxyAuth`, markers that expire |
+| Plain-HTTP services (the judge, ip-api.com) | Anyone on the path can rewrite the answer | `applyGeo`, `classify`, `checkIp` return only validated fields |
+| Proxy list sites, pasted text, provider lists | Any text of any size; private addresses; input built to stall a regular expression | `lib/parse.js`, `LIST_MAX`, `MAX_PROXIES`, `isPublicIPv4` |
+| Sync data (browser sync, the Drive file) | Written by other devices, older versions or anyone with the account: hostile JSON, sizes and clocks | `lib/sync.js` (`unpackProxy`, `validSource`, `mergeSnapshot`), `cleanSetting` |
+| Other extensions, company policy | Take over the proxy setting; trigger proxy sign-in requests for proxies that are not ours | `lostControl`, `inControl`, `proxyAuth` |
+| The network | Disappears at any moment; a dead network is not a dead proxy | `reachability`, `judgeAnswers` |
+| The platform | The MV3 worker is killed after 30 s without an event; storage, alarm and badge calls can fail; the clock can jump | `keepAwake`, `readState`, `step`, `ensureAlarm`, `clampLocalStamps` |
+| Data stored by older versions | Malformed records, private addresses from lists, the 1.2.7 marker key | `init` in `background.js` |
+| Contributors and CI | A workflow change can leak the store secrets or publish from a branch | `.github/workflows`, `tests/manifest.test.mjs` |
+
+### What is trusted
+
+Only the extension's own pages (popup and manager). The message handler in `background.js` does not
+check the sender. That is safe only because the manifest exposes nothing to web pages: no content
+scripts, no `externally_connectable`, no `web_accessible_resources`. The permission test in
+`tests/manifest.test.mjs` pins this; adding any of them requires a sender check first.
+
+## Invariants
+
+Each rule names the code that keeps it and the tests that guard it (`bg` =
+`tests/background.test.mjs`, `pac` = `tests/pac.test.mjs`, and so on).
+
+### Routing
+
+**R1. One decision, one implementation.** `pxDecide` in `lib/pac.js` decides where every request
+goes. `buildPac` embeds the source text of the `px*` functions in the PAC script (Chromium);
+`findProxy` calls the same functions for Firefox's `proxy.onRequest`. There is no second copy to
+drift. So the `px*` functions must stay plain ES5, use nothing from module scope, be listed in `PX`,
+contain ASCII only (comments included: Chromium rejects a PAC with other characters), call no PAC
+built-in (`shExpMatch`, `dnsResolve`…) and never build a regular expression from user text.
+Guards: `pac` K4, `tests/firefox.test.mjs`, the last test of `tests/sites.test.mjs`.
+
+**R2. While a proxy is connected, nothing falls back to a direct connection.**
+- The PAC is `mandatory` whenever a proxy is active (`applyProxy`), so a PAC that fails to run breaks
+  the request instead of sending it directly. It is not mandatory for a test-only PAC, which must
+  never be able to break the user's browsing.
+- Chromium treats a directive it cannot parse as `DIRECT`. `cleanDirective` and `pxVia` therefore
+  turn any such address or port into the black hole `PROXY 0.0.0.0:9`.
+- Firefox: the listener returns `[info, null]`, so a proxy that does not answer is not replaced by
+  the browser's own proxy; if the listener throws while a proxy is on, the request goes to the black
+  hole. The listener is registered at top level and waits for `ready`, so requests made during
+  start-up are not decided before the state is loaded.
+
+Guards: `bg` K4, K36; `pac` K4, K44.
+
+**R3. An address the browser would read differently never reaches it.** When the last label of a
+host is numeric (decimal or `0x…`), browsers parse it as IPv4. `pxHostOk` and `validProxyHost`
+accept such a host only as a clean dotted quad without leading zeros. `08.8.8.8`, `1.2.3` or
+`a.0x1` are refused at import, at sync and again in the PAC. Guards: `pac` K44, `tests/parse.test.mjs`
+("elle içe aktarma: adres…"), `tests/sync.test.mjs` K44.
+
+**R4. `<local>` and CIDR entries never match an IPv6 literal.** `<local>` means "a name without a
+dot" and an IPv6 literal has none; a page could otherwise request `http://[2001:db8::1]/` past the
+proxy. CIDR entries match dotted quads only. Guard: `pac` K1.
+
+**R5. List entries are data.** Bypass and "only these sites" entries are cleaned to one safe form
+(`cleanBypassEntry`, `cleanSiteEntry`) when saved, when synced and again when the PAC is built, and
+are matched by `pxGlob`, which cannot throw. One entry with `(` used to break the whole PAC.
+Guard: `pac` K4.
+
+**R6. The record of the connected proxy is never removed.** Not by Delete, "Delete dead", the
+start-up clean-up or a "My proxies" refresh: removing it would switch the connection off without
+the user noticing. Guards: `bg` K15, K44.
+
+**R7. The extension knows whether it controls the proxy setting.** `applyProxy` returns
+`{ ok, control, error }`. Only `controlled_by_other_extensions` and `not_controllable` count as lost
+control. Without control `connect` fails with `control`, a running test stops (`lostMidJob`), and a
+connection is shown as failed; when control comes back the route is verified again before it is
+shown as working. Guards: `bg` K4/K16, K16, K51.
+
+**R8. The proxy setting is touched only when needed and given back afterwards.** A job that only
+downloads lists installs no PAC (`noPac`), so the system or company proxy stays in force. The test
+PAC is installed when testing starts, and the setting is put back when the job ends. Guard: `bg` K20.
+
+**R9. Test routing does not capture the user's traffic.**
+- Chromium applies a PAC to the whole browser. The site test therefore skips sites that are open in
+  a tab at that moment, and the "always direct" list exists only while a "My proxies" list is being
+  downloaded.
+- Firefox applies markers, the site-test map and the direct list only to the extension's own
+  requests: `tabId === -1` **and** an origin under the extension's own URL. A request without a tab
+  can also come from another extension or a site's service worker.
+
+Guards: `bg` K19, K2/K35, K35.
+
+### Markers
+
+A marker tells the PAC that a request belongs to a test: `__pxc=` (through this proxy), `__pxd=`
+(directly), and the host names `pxs…` / `pxa….cloudflareaccess.com` for HTTPS, where a PAC sees only
+the host.
+
+**M1. The key never leaves the device.** A marker carries an expiry time and the first hex digits of
+SHA-256(key + "\n" + content), never the key. The key is 16 random bytes under `markKey` in local
+storage and is not synced. Version 1.2.7 wrote the key itself into URLs; that key (`token`) is
+ignored and deleted at start-up. Guards: `pac` K2; `bg` K2, K43.
+
+**M2. A marker authorises one thing for one minute.** It expires after 60 s (`MARKER_TTL`) and is
+refused when it claims to be valid more than 10 minutes ahead. A `__pxd` marker is bound to the host
+it was made for. When a URL holds several, only the last one counts. Guard: `pac` K2.
+
+**M3. An invalid marker changes nothing.** A missing, broken, expired or forged marker is ignored
+and the request is routed like any other. Sending it to the black hole would let pages detect the
+extension. Guard: `pac` K2.
+
+### Untrusted input
+
+**I1. Parsing takes linear time and bounded memory.** `LIST_RE` has no nested or overlapping
+repetition (user ≤ 64, password ≤ 128 characters). A list body is cut at 16 MB (`LIST_MAX`) at the
+last complete line, a judge answer at 128 KB, a snapshot at 8 MB and 10,000 rows. The list holds at
+most 200,000 proxies (`MAX_PROXIES`) whatever the source: download, import or sync.
+Guards: `tests/parse.test.mjs` ("süre doğrusaldır…"), `bg` K8, K49; `tests/sync.test.mjs` K10, K49.
+
+**I2. A public list can add only public IPv4 addresses.** `isPublicIPv4` refuses loopback, private,
+link-local, reserved ranges and octets with leading zeros. Otherwise a list could make the browser
+probe the user's router or local services. Addresses the user imports by hand are theirs to choose.
+Records left by older versions are dropped at start-up unless they are the user's own, a favourite
+or the connected proxy; sync applies the same rule. Guards: `tests/parse.test.mjs`
+("herkese açık liste: yerel…"), `bg` K44, `tests/sync.test.mjs` K44.
+
+**I3. A remote answer is validated field by field, by type.** `applyGeo` stores a country code only
+if it is a string of two capital letters; `checkIp` returns named, validated fields and never
+spreads a remote object; an exit IP must look like an IP address. A judge answer over 64 KB, or one
+that is HTML, is "modified", not "working". Guards: `bg` K6, K7, K31.
+
+**I4. Start-up always completes.** A malformed record is dropped, a failing late step (alarms,
+badge) is logged and skipped (`step`), and a storage read that fails is retried five times
+(`readState`). An `init` that throws leaves a browser whose proxy can no longer be switched off.
+Guards: `bg` K7, K52.
+
+**I5. Settings and sources are cleaned at every entry.** Stored data, the settings form and sync all
+pass through `sanitizeSettings` / `cleanSetting` (`lib/settings.js`) and `cleanSource`. The judge
+address must be plain `http://`: a PAC sees the marker only in HTTP URLs. Built-in sources are
+rebuilt from `DEFAULT_SOURCES`; a snapshot cannot change their address.
+Guards: `tests/settings.test.mjs`, `bg` K10/K28, `tests/sync.test.mjs` K10.
+
+**I6. Data never becomes markup or script.** Pages build HTML from state only through `esc()`,
+`num()` and `flag()` (`lib/ui.js`, `lib/i18n.js`). The content security policy allows scripts from
+the package only, in all three manifests. Guards: `tests/i18n.test.mjs` (`esc()`, `num()`,
+`flag()`), `tests/manifest.test.mjs` K6.
+
+**I7. Proxy sign-in is answered only for our own proxies, once.** `proxyAuth` returns `{}` for a
+proxy it does not know (the browser's own dialog and other extensions keep working), supplies stored
+credentials once per request, cancels when they are refused, and answers only after `ready`.
+Guard: `bg` K5.
+
+**I8. A provider list is fetched directly.** While a proxy is connected, "My proxies" list addresses
+bypass it for the length of the download, and their redirects are not followed: the address carries
+the customer key and the answer carries passwords. Guard: `bg` K35.
+
+### Test results
+
+**T1. A failure is recorded only while the judge is known to answer.** A failed check is written
+only if something proved, **after the attempt started**, that the network and the judge work: another
+proxy answered, the direct probe succeeded, or one of up to three witness proxies answered
+(`reachability`, `judgeAnswers`). For a proxy that was working, the proof must come after its
+failure. Without proof the proxy is left exactly as it was. 400 such results in a row stop the test
+(`UNSURE_MAX`). The HTTPS and site phases follow the same rule. An outage used to mark the whole
+list dead. Guard: `bg` K14.
+
+**T2. A working proxy is not condemned by one transient error.** After a connection error, a timeout
+or a 5xx it is tried once more at once (`checkTwice`). Guard: `bg` K14.
+
+**T3. A result is written only for a request that went through the proxy under test.** If control of
+the setting is lost, the site-test map cannot be written or the job is stopped, nothing more is
+written. Guards: `bg` K51, K16.
+
+**T4. A flag is set only by the test that measures it.** Stop does not turn "HTTPS not tested" into
+"HTTPS works"; an HTTPS failure during an outage leaves the old value. Guards: `bg` K17, K14.
+
+**T5. Stop cancels the job's own requests, and only those.** `fetchText` registers a request with
+the job it was given, never with whatever job is running. Guards: `bg` K40, K51.
+
+**T6. Ranking is a total order.** `pickBest` ranks an unknown anonymity level last instead of
+comparing with `undefined`. Guard: `bg` K18.
+
+### Connection and watchdog
+
+**C1. "Connected" means verified through the route.** `verifyRoute` reads the exit IP over HTTPS,
+opens an ordinary site, and fails with `direct` when the exit IP is the real one; control of the
+setting is checked again after it. Guards: `bg` K16, K31.
+
+**C2. A watchdog result applies only to the connection it checked.** After every `await`,
+`watchActive` confirms that the same connection is still current (`same()`: `connectSeq`, enabled,
+id). Guard: `bg` K13.
+
+**C3. A failure found by the strong check is cleared only by the strong check.** A plain-HTTP judge
+answer does not turn a failed route green again. Proxy error events are ignored while a check runs
+and for 60 s after it. Guard: `bg` K33.
+
+**C4. Auto-switch connects through the same verification.** If no candidate passes, the user's own
+proxy stays selected and is shown as failed. Guard: `bg` K47.
+
+**C5. A dead connected proxy is told apart from an outage.** The watchdog asks witness proxies
+before it blames the connected one, and logs an outage once. Guard: `bg` K46.
+
+### Worker lifecycle
+
+**W1. Long work keeps the worker alive.** A fetch in flight does not count as activity; Chromium
+kills an MV3 worker after 30 s without an event or API call. `keepAwake()` is held during jobs,
+`connect`, `watchActive` and sync. Guard: `bg` K45.
+
+**W2. Alarms survive a restart.** `ensureAlarm` creates an alarm only when it is missing, has
+another period or is stuck in the future (the clock was set back). Re-creating alarms at every
+start restarted their countdown, so they never fired. Guard: `bg` K12.
+
+**W3. What the user sees survives a restart.** State that the badge or the pages show is saved when
+it changes (`saveActive`). Guard: `bg` K33.
+
+### Sync
+
+**Y1. A snapshot is untrusted input.** Every row, source, setting and stamp is validated; unknown
+fields are dropped; codes are looked up with `Object.hasOwn`. Guard: `tests/sync.test.mjs` K10.
+
+**Y2. Merging is per item.** Each setting and each source has its own stamp (`keyTs`, `srcTs`),
+deleted sources leave a tombstone (`srcDel`), and stamps from the future are clamped. A new device
+that changed one setting used to wipe the settings and sources of every other device.
+Guards: `tests/sync.test.mjs` K21, K10, K53; `bg` K10.
+
+**Y3. Passwords leave the device only by a choice made on this device.** `syncCreds` is off unless
+the user switched it on (or the installation had already synced before the setting existed), and on
+Firefox the data permission must be granted as well. Guards: `bg` K25, `tests/sync.test.mjs` K25.
+
+**Y4. Device settings stay on the device.** `syncChrome`, `syncCreds`, `webrtcProtect` and
+`driveClientId` are neither written to nor taken from a snapshot. Guard: `tests/sync.test.mjs`
+("cihazda kalan ayarlar…").
+
+**Y5. One sync step at a time.** Every pull, push and clean-up runs on one chain (`chainSync`);
+state is assigned before the first `await` of a merge. A settings save does not wait behind it.
+Guards: `bg` K11, K50.
+
+**Y6. Switching sync off removes the copy.** Guard: `bg` K25.
+
+**Y7. A remote Drive file that disappeared is created again.** Guard: `tests/sync.test.mjs` K23.
+
+### Pages
+
+These have no automated test; check them by hand when the pages change.
+
+- **U1.** Delete, "mark dead" and the like act only on rows the user can see: the selection is
+  cut down to the visible rows whenever the category, the search or the list changes (K41).
+- **U2.** A dialog acts only on this opening's answer: `returnValue` is reset before `showModal()`
+  (K29).
+- **U3.** The settings form saves only the fields the user changed, and an emptied number field is
+  never saved as 0 (K30; `collectSettings` is tested in `tests/settings.test.mjs`).
+- **U4.** The popup takes a click even when the list was rebuilt between press and release (K39).
+- **U5.** What the extension does not cover is said on screen: private windows without the browser's
+  permission (K3), WebRTC without the optional protection (K27), "only these sites" in the IP check
+  (K28).
+
+### Release pipeline
+
+- **P1.** The workflow token is read-only by default; a job asks for exactly what it writes.
+- **P2.** Store secrets are given to the `tools/publish.mjs` step only, never to a whole job.
+- **P3.** No `${{ … }}` inside script text (it is injected before the shell parses it).
+- **P4.** Publishing jobs run on `main` only, and only for a version without a tag.
+- **P5.** The Chrome upload is awaited and checked before publishing.
+
+Guards: `tests/manifest.test.mjs` K37, K38.
+
+## Before you change…
+
+**`lib/pac.js`, `applyProxy`, the Firefox listener**
+- Is the decision still made only in `pxDecide`? Does the new `px*` function follow R1?
+- Which path does a request take if this code throws, or if the browser cannot parse the result?
+  It must not be the direct one while a proxy is connected (R2).
+- Did you run the Firefox tests too? The Firefox package has no PAC.
+
+**The test job (`testProxies`, `sslPhase`, `sitesPhase`, `checkHttp`)**
+- Can this write "dead" or "no HTTPS" during a network outage (T1)?
+- Can it write anything after Stop, after control was lost, or for a request that did not go through
+  the proxy (T3, T5)?
+- Does a new request carry a marker made immediately before it is sent (M2)?
+
+**`connect`, `watchActive`, `setEnabled`**
+- After each `await`: is this still the connection that was being checked (C2)?
+- Does every exit path save what the badge shows (W3)?
+- Is `keepAwake()` held across the whole operation (W1)?
+
+**Parsing, or any new input (a list format, a service, a setting, a message)**
+- What is the largest and the most hostile input, and what does it cost (I1)?
+- Is every field checked by type before it is stored or shown (I3, I6)?
+- Does it pass through `sanitizeSettings` / `cleanSource` / `validProxyHost` on every path,
+  including sync and data stored by an older version (I5)?
+
+**Sync**
+- Is the new field validated in `unpackProxy` / `validSource` / `cleanSetting` (Y1)?
+- Should it leave the device at all (Y3, Y4)?
+- Does the work run inside `chainSync` (Y5)?
+- What does a device on the previous version do with the new snapshot?
+
+**Pages**
+- Is every value from state escaped (I6)?
+- Does the action apply to what the user sees and just confirmed (U1, U2)?
+
+**`manifest.json`, `tools/`, `.github/`**
+- A new permission, content script or exposed resource changes the trust boundary: update the
+  permission test on purpose, with a sender check where needed.
+- Does a secret reach only the step that needs it (P2)?
+
+**A new network request**
+- Does it go through the proxy or directly, and is that what the user expects while connected?
+- Add it to `PRIVACY.md` (both languages) and to the reviewer notes in `store/LISTING.md`.
+
+## Findings of the audit
+
+`bg` = `tests/background.test.mjs`. "Manual" = no automated guard.
+
+| # | Problem | Guard |
+| --- | --- | --- |
+| K1 | A page could bypass the proxy with an IPv6 address (`<local>` matched every name without a dot) | `pac` K1 |
+| K2 | The marker key was sent in clear inside test URLs | `pac` K2, `bg` K2 |
+| K3 | Private windows are not covered and nothing said so | manual (U5); `tests/android.test.mjs` |
+| K4 | The PAC failed open: not mandatory, one bad list entry broke it, two diverging implementations | `pac` K4, `bg` K4 |
+| K5 | Proxy sign-in was cancelled for every proxy that was not ours, and answered before start-up finished | `bg` K5 |
+| K6 | The IP check passed a remote object to the page (HTML injection); weak page policy | `bg` K6, `tests/manifest.test.mjs` K6, `tests/i18n.test.mjs` |
+| K7 | A non-string country from a remote answer broke the list and start-up | `bg` K7 |
+| K8 | List parsing was quadratic and nothing was size-limited | `tests/parse.test.mjs`, `bg` K8 |
+| K9 | A bad `%` sequence in a password dropped the whole list | `tests/parse.test.mjs` |
+| K10 | A sync snapshot was trusted: settings, sources, type codes, clocks | `tests/sync.test.mjs` K10, `bg` K10 |
+| K11 | A scheduled sync push was dropped when it met the start-up pull | `bg` K11 |
+| K12 | Alarms were re-created at every worker start and never fired | `bg` K12 |
+| K13 | The watchdog wrote its result into a connection the user had changed meanwhile | `bg` K13 |
+| K14 | One failed request, or a network outage, marked proxies dead | `bg` K14 |
+| K15 | Deleting the connected proxy switched the connection off silently | `bg` K15 |
+| K16 | "Connected" was shown while another extension controlled the proxy setting | `bg` K16 |
+| K17 | Stop marked untested SOCKS proxies as HTTPS-capable | `bg` K17 |
+| K18 | A proxy with unknown anonymity could be ranked first | `bg` K18 |
+| K19 | The site test sent the user's own traffic for those sites through each tested proxy | `bg` K19 |
+| K20 | Any job replaced the system proxy with a direct connection | `bg` K20 |
+| K21 | Sync merged all settings and all sources as one block | `tests/sync.test.mjs` K21 |
+| K22 | Deleted sources came back from other devices (proxy deletions are still not synced) | `tests/sync.test.mjs` K21 |
+| K23 | A Drive file deleted remotely was never written again | `tests/sync.test.mjs` K23 |
+| K24 | A changed password never reached the other devices | `tests/sync.test.mjs` K24 |
+| K25 | Passwords and list addresses were synced by default, without a choice | `bg` K25, `tests/sync.test.mjs` K25 |
+| K26 | The privacy policy did not name every service contacted | manual (working rule 5) |
+| K27 | WebRTC protection is off by default and nothing said so | manual (U5) |
+| K28 | The IP check claimed protection that "only these sites" does not give | `bg` K10/K28, manual (U5) |
+| K29 | Esc in the import dialog repeated the previous import | manual (U2) |
+| K30 | An emptied number field was saved as 0; every state update refilled the form | `tests/settings.test.mjs` |
+| K31 | With an IPv6 exit, the browser version was taken for the exit IP | `bg` K31 |
+| K32 | Public lists could add private and local addresses; ports and hosts were not validated | `tests/parse.test.mjs` |
+| K33 | A weak check turned a failed connection green; proxy errors caused a check loop | `bg` K33 |
+| K34 | A page could hold two live connections to the worker and apply every update twice | `tests/i18n.test.mjs` ("createStore…") |
+| K35 | Provider lists (with the customer key) were fetched through the connected free proxy | `bg` K35 |
+| K36 | Firefox fell back to the browser's proxy or a direct connection when the proxy failed | `bg` K36 |
+| K37 | The release workflow gave every step write access and the store secrets | `tests/manifest.test.mjs` K37 |
+| K38 | The Chrome upload was published without waiting for its result | `tests/manifest.test.mjs` K38 |
+| K39 | Popup clicks were lost when the list was rebuilt | manual (U4) |
+| K40 | Stop aborted requests that did not belong to the job | `bg` K40 |
+| K41 | Delete acted on selected rows hidden by a filter | manual (U1) |
+| K42 | The README described the test differently from the code | manual (working rule 5) |
+| K43 | After the upgrade the leaked 1.2.7 marker key stayed valid | `bg` K43 |
+| K44 | Addresses the browser cannot parse went direct; old records with private addresses stayed | `pac` K44, `bg` K44, `tests/sync.test.mjs` K44 |
+| K45 | The worker was killed in the middle of a long watchdog check or sync | `bg` K45 |
+| K46 | With the judge unreachable directly, a dead connected proxy was not noticed | `bg` K46 |
+| K47 | Auto-switch connected to a candidate without verifying it | `bg` K47 |
+| K48 | A connection was shown as working as soon as control of the setting returned | `bg` K16 |
+| K49 | Import and sync could grow the list without limit | `bg` K49, `tests/sync.test.mjs` K49 |
+| K50 | A settings save waited behind sync; a remote change was merged in the middle of another step | `bg` K50 |
+| K51 | Stop during preparation was ignored; results were written after control or the site map was lost | `bg` K51 |
+| K52 | One failed storage read at start-up left the extension dead | `bg` K52 |
+| K53 | A removed "My proxies" flag did not reach devices on the old version | `tests/sync.test.mjs` K53 |
+
+## Known limits
+
+Accepted on purpose. Do not report them as new findings; do not "fix" one without discussing the
+trade-off.
+
+- **Chromium applies a PAC to the whole browser.** During a test, the site-test map and the "always
+  direct" list affect ordinary tabs for the sites involved (R9 narrows this, it cannot remove it).
+  Chromium also never proxies loopback addresses.
+- **Firefox sends some of its own service requests directly** when the proxy is dead, and
+  `proxy.onRequest` is not called for private windows without the user's permission.
+- **A dead connected proxy cannot be told from an outage** when the direct path is blocked and no
+  other working proxy exists. In the same situation 400 results without proof stop a test.
+- **Checks already in flight when an outage starts** (at most the concurrency setting) can still
+  mark proxies that were not working as dead.
+- **An outage of the HTTPS test target** (`cloudflareaccess.com`) marks proxies as HTTP-only.
+- **Sync with a device on 1.2.7** falls back to that version's whole-list rule on that device. A
+  copy left in the account is not removed when sync was switched off under 1.2.7, or when the
+  Google token had already expired at the moment Drive was disconnected.
+- **Proxy deletions are not synced**, removing a favourite from a proxy that is not working does not
+  reach other devices, and a favourite from another device is silently not added when the list is
+  full.
+- **Bypass entries saved by an older version** are rewritten into the cleaned form at the upgrade.
+- **A device whose clock runs ahead** keeps winning merges within the five-minute clamp.
+- **Five failed storage reads in a row** at start-up leave the extension stopped until the browser
+  restarts.
+- **The watchdog's "not responding" and "no candidate" log lines** repeat at every check while the
+  problem lasts.
+- **`saveSettings` answers only after the sync queue** when browser sync was switched off in that
+  save (the remote copy is being removed).
+- `tests/sync-e2e.mjs`, `tests/e2e*.mjs` and `tests/bench.mjs` are manual scripts, not part of
+  `npm test`.
