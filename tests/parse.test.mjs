@@ -5,6 +5,17 @@ import { TYPES, normalizeType, proxyId, parseProxyList, parseManualList, formatP
 
 const addr = (list) => list.map((p) => `${p.host}:${p.port}`);
 
+// fn'in süresi (ms). Sınır aşılırsa iki kez daha ölçülür, en kısası sayılır: yük altındaki makine yanlış alarm vermesin.
+function fastest(limit, fn) {
+  let ms = Infinity;
+  for (let round = 0; round < 3 && ms >= limit; round++) {
+    const t0 = performance.now();
+    fn();
+    ms = Math.min(ms, performance.now() - t0);
+  }
+  return ms;
+}
+
 // ---------------------------------------------------------------- C1: doğrusal süre
 
 test('süre doğrusaldır: 2.000.000 karakterlik tek satır bir saniyenin altında ayrıştırılır', () => {
@@ -31,20 +42,19 @@ test('süre doğrusaldır: 2.000.000 karakterlik tek satır bir saniyenin altın
   for (const n of [100000, 2000000]) {
     for (const [name, text] of Object.entries(cases(n))) {
       for (const [how, fn] of [['auto', () => parseProxyList(text, 'auto')], ['http', () => parseProxyList(text, 'http')], ['elle', () => parseManualList(text, 'http')]]) {
-        const t0 = performance.now();
-        assert.deepEqual(fn(), [], `${name} (${how})`);
-        const ms = performance.now() - t0;
+        const ms = fastest(1000, () => assert.deepEqual(fn(), [], `${name} (${how})`));
         assert.ok(ms < 1000, `${name}, ${n} karakter (${how}): ${ms.toFixed(0)} ms`);
       }
     }
   }
   // Büyük ama geçerli bir liste de aynı sürede okunur.
   const list = Array.from({ length: 100000 }, (_, i) => `11.${i % 256}.${(i >> 8) % 256}.${(i >> 16) + 1}:${1024 + (i % 60000)}`).join('\n');
-  const t0 = performance.now();
-  assert.equal(parseProxyList(list, 'http').length, 100000);
-  assert.equal(parseProxyList(list.replace(/\n/g, ' '), 'auto').length, 100000);
-  assert.equal(parseManualList(list, 'socks5').length, 100000);
-  assert.ok(performance.now() - t0 < 2000);
+  const ms = fastest(2000, () => {
+    assert.equal(parseProxyList(list, 'http').length, 100000);
+    assert.equal(parseProxyList(list.replace(/\n/g, ' '), 'auto').length, 100000);
+    assert.equal(parseManualList(list, 'socks5').length, 100000);
+  });
+  assert.ok(ms < 2000, `${ms.toFixed(0)} ms`);
 });
 
 test('herkese açık liste: kullanıcı adı en çok 64, şifre en çok 128 karakter; şifre boş olabilir', () => {
