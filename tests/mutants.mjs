@@ -22,6 +22,7 @@ const T_SYNC = 'tests/sync.test.mjs';
 const T_SET = 'tests/settings.test.mjs';
 const T_I18N = 'tests/i18n.test.mjs';
 const T_MAN = 'tests/manifest.test.mjs';
+const T_SEC = 'tests/security.test.mjs';
 
 const VALID = "return !!key && t > s && t <= s + 600 && pxMac(key, text, mac.length) === mac;";
 const VIA = "return pxHostOk(host) && +port > 0 && +port < 65536 ? kind + ' ' + host + ':' + port : 'PROXY 0.0.0.0:9';";
@@ -33,7 +34,7 @@ const UP = 'else if (!(await net.up(wasAlive ? Date.now() : t0))) {';
 const MANUAL = 'if (!/^\\d{1,5}$/.test(port) || !validPort(port) || !validProxyHost(host)) continue;';
 
 // [ad, dosya, aranan metin (dosyada tam bir kez geçmeli), yerine yazılan, test dosyası, kırılması beklenen testin adının başı]
-const MUTANTS = [
+export const MUTANTS = [
   ['K1-local-ipv6', PAC, "if (host.indexOf('.') === -1 && host.indexOf(':') === -1) return true;", "if (host.indexOf('.') === -1) return true;", T_PAC, 'K1'],
   ['K1-cidr-host', PAC, '      if (ip === -1) continue;\n', '', T_PAC, 'K1'],
 
@@ -166,11 +167,14 @@ const MUTANTS = [
   ['K51-site-map', BG, "    if (!ap.ok) abortJob(job, ap.error ? null : 'log.applyFail', { err: '@err.control' });\n    return ap.ok;", '    return true;', T_BG, 'K51'],
   ['K52-retry', BG, 'if (i === 4) throw e;', 'throw e;', T_BG, 'K52'],
   ['K53-mine-flag', SYNC, 'custom: true, enabled: !!s.enabled, mine: !!s.mine });', 'custom: true, enabled: !!s.enabled });\n  if (s.mine) out.mine = true;', T_SYNC, 'K53'],
+
+  // Korumaların koruması: silinen ya da listeden düşen test, yeri değişen korunan satır fark edilmelidir.
+  ['GUARD-test-renamed', T_PAC, "test('K44: tarayıcının IPv4 diye okuyup", "test('tarayıcının IPv4 diye okuyup", T_SEC, 'SECURITY.md: gösterilen her koruma testi vardır'],
+  ['GUARD-test-unknown', T_PAC, "test('K2: anahtar boşsa", "test('K99: anahtar boşsa", T_SEC, 'SECURITY.md: bulgu tablosu kesintisizdir'],
+  ['GUARD-test-unlisted', 'package.json', ' tests/sites.test.mjs', '', T_SEC, 'npm test, tests/ klasöründeki her'],
+  ['GUARD-mutant-stale', PAC, "if (host.indexOf('.') === -1 && host.indexOf(':') === -1) return true;", "if (host.indexOf(':') === -1 && host.indexOf('.') === -1) return true;", T_SEC, 'mutants.mjs: her satırın geri aldığı kod yerinde durur'],
 ];
 
-const filter = process.argv[2];
-const picked = MUTANTS.filter((m) => !filter || m[0].includes(filter));
-const work = mkdtempSync(path.join(tmpdir(), 'proxyscout-mutants-'));
 const sources = new Map();
 const source = (file) => {
   if (!sources.has(file)) sources.set(file, readFileSync(path.join(root, file), 'utf8'));
@@ -188,6 +192,8 @@ function run(cwd, args) {
 }
 
 const failedTests = (out) => [...new Set([...out.matchAll(/^\s*✖ (.+?) \(\d/gm)].map((m) => m[1]))];
+// "K4" beklenirken "K44: …" adlı test sayılmaz.
+const named = (expect) => (t) => t.startsWith(expect) && !/\d/.test(t[expect.length] || '');
 const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
 
 async function check(copy, [name, file, from, to, testFile, expect]) {
@@ -199,38 +205,46 @@ async function check(copy, [name, file, from, to, testFile, expect]) {
   if (hits !== 1) return { name, state: hits ? 'AMBIGUOUS' : 'STALE' };
   const next = norm.replace(from, () => to);
   writeFileSync(path.join(copy, file), crlf ? next.replace(/\n/g, '\r\n') : next);
-  const { out } = await run(copy, [`--test-name-pattern=^${escapeRe(expect)}`, testFile]);
+  const { out } = await run(copy, [`--test-name-pattern=^${escapeRe(expect)}(?!\\d)`, testFile]);
   writeFileSync(path.join(copy, file), orig);
-  const failed = failedTests(out).filter((t) => t.startsWith(expect));
+  const failed = failedTests(out).filter(named(expect));
   return { name, state: failed.length ? 'KILLED' : 'SURVIVED', failed };
 }
 
-let bad = 0;
-try {
-  const n = Math.max(1, Math.min(6, availableParallelism() - 1, picked.length));
-  const copies = Array.from({ length: n }, (_, i) => path.join(work, String(i)));
-  for (const c of copies) {
-    for (const d of ['extension', 'tests', 'tools', '.github']) cpSync(path.join(root, d), path.join(c, d), { recursive: true });
-    cpSync(path.join(root, 'package.json'), path.join(c, 'package.json'));
+async function main() {
+  const filter = process.argv[2];
+  const picked = MUTANTS.filter((m) => !filter || m[0].includes(filter));
+  const work = mkdtempSync(path.join(tmpdir(), 'proxyscout-mutants-'));
+  let bad = 0;
+  try {
+    const n = Math.max(1, Math.min(6, availableParallelism() - 1, picked.length));
+    const copies = Array.from({ length: n }, (_, i) => path.join(work, String(i)));
+    for (const c of copies) {
+      for (const d of ['extension', 'tests', 'tools', 'docs', '.github']) cpSync(path.join(root, d), path.join(c, d), { recursive: true });
+      cpSync(path.join(root, 'package.json'), path.join(c, 'package.json'));
+    }
+    // Değiştirilmemiş kod önce geçmelidir: zaten kırık bir test her mutantı "yakalanmış" gösterirdi.
+    const base = await run(copies[0], [...new Set(picked.map((m) => m[4]))]);
+    if (base.code !== 0) {
+      console.log(base.out.split('\n').filter((l) => /✖|^ℹ (tests|pass|fail)/.test(l)).join('\n'));
+      throw new Error('testler değiştirilmemiş kodda geçmiyor');
+    }
+    let next = 0;
+    await Promise.all(
+      copies.map(async (copy) => {
+        while (next < picked.length) {
+          const r = await check(copy, picked[next++]);
+          if (r.state !== 'KILLED') bad++;
+          console.log(`${r.state.padEnd(9)} ${r.name}${r.failed?.length ? `  ✖ ${r.failed[0].slice(0, 110)}` : ''}`);
+        }
+      }),
+    );
+    console.log(bad ? `\n${bad} / ${picked.length} mutant yakalanmadı` : `\n${picked.length} mutantın tümü yakalandı`);
+  } finally {
+    rmSync(work, { recursive: true, force: true });
   }
-  // Değiştirilmemiş kod önce geçmelidir: zaten kırık bir test her mutantı "yakalanmış" gösterirdi.
-  const base = await run(copies[0], [...new Set(picked.map((m) => m[4]))]);
-  if (base.code !== 0) {
-    console.log(base.out.split('\n').filter((l) => /✖|^ℹ (tests|pass|fail)/.test(l)).join('\n'));
-    throw new Error('testler değiştirilmemiş kodda geçmiyor');
-  }
-  let next = 0;
-  await Promise.all(
-    copies.map(async (copy) => {
-      while (next < picked.length) {
-        const r = await check(copy, picked[next++]);
-        if (r.state !== 'KILLED') bad++;
-        console.log(`${r.state.padEnd(9)} ${r.name}${r.failed?.length ? `  ✖ ${r.failed[0].slice(0, 110)}` : ''}`);
-      }
-    }),
-  );
-  console.log(bad ? `\n${bad} / ${picked.length} mutant yakalanmadı` : `\n${picked.length} mutantın tümü yakalandı`);
-} finally {
-  rmSync(work, { recursive: true, force: true });
+  process.exit(bad ? 1 : 0);
 }
-process.exit(bad ? 1 : 0);
+
+// İçe aktarılınca çalışmaz: tests/security.test.mjs tabloyu buradan okur.
+if (import.meta.main) await main();

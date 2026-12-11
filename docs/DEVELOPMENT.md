@@ -50,11 +50,16 @@ node tests/sync-e2e.mjs <puppeteer folder> [screenshot folder]
 node tests/bench.mjs <puppeteer folder> [proxies per group]
 ```
 
-`npm run mutants` (`tests/mutants.mjs`) copies `extension/` and `tests/` to a temporary folder, applies
-one small change at a time that undoes a fix, and runs the test that guards it: `KILLED` means the
-test failed as it should, `SURVIVED` that the test no longer guards the rule, `STALE` that the line
+`npm run mutants` (`tests/mutants.mjs`) copies the code, the tests and the docs to a temporary folder,
+applies one small change at a time that undoes a fix, and runs the test that guards it: `KILLED` means
+the test failed as it should, `SURVIVED` that the test no longer guards the rule, `STALE` that the line
 it changes has moved and the entry must be updated. `node tests/mutants.mjs K14` runs the entries
 whose name contains `K14`. A fix gets an entry there together with its test (see SECURITY.md).
+
+`npm test` notices a broken guard without running the mutants: `tests/security.test.mjs` checks that
+every entry of `tests/mutants.mjs` still finds its line exactly once and that the test it names
+exists, that every guard test SECURITY.md names exists, that every `K` test has a row in its findings
+table, and that the `test` script of `package.json` lists every `tests/*.test.mjs` file.
 
 ### The mock browser
 
@@ -531,6 +536,7 @@ tests/
   android.test.mjs       Firefox for Android: manifest, platform detection, sync options
   opera.test.mjs         Opera: generated manifest, JSON country database
   manifest.test.mjs      page security policy, exact permission lists, release workflow rules, Chrome upload polling
+  security.test.mjs      docs/SECURITY.md and mutants.mjs agree with the tests; npm test runs every test file
   sites.test.mjs         site test: URL checks, site list, host routing
   e2e.mjs                end-to-end test in Chrome for Testing (needs puppeteer)
   e2e-firefox.mjs        end-to-end test in Firefox (needs selenium-webdriver)

@@ -37,6 +37,12 @@ npm run mutants      # every mutant must be KILLED; STALE means the fixed line m
 node tests/mutants.mjs K14   # only the mutants whose name contains "K14"
 ```
 
+`npm test` also keeps this file, the tests and the mutants in step (`tests/security.test.mjs`). It
+fails when a guard test named here was deleted or renamed, when a `K` test has no row in the findings
+table, when a row of `tests/mutants.mjs` no longer finds the line it undoes, and when a test file is
+missing from the `test` script. The answer is to restore the guard or to update the row so that it
+undoes the same fix, never to loosen the check.
+
 ## Threat model
 
 ### What is protected
