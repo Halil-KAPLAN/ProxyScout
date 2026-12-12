@@ -193,6 +193,10 @@ function createBrowser(opts) {
     createdTabs: [],
     boots: [],
     kills: [],
+    reloads: [],
+    version: '0.0.0',
+    pendingUpdate: null,
+    reloadMs: opts.reloadMs ?? 20,
     gen: 0,
     alive: false,
   };
@@ -234,7 +238,7 @@ function createBrowser(opts) {
   active = b;
 
   // ---- olaylar ve API çağrıları
-  const EVENTS = ['installed', 'startup', 'connect', 'message', 'alarm', 'proxyError', 'proxyChange', 'proxyRequest', 'authRequired', 'storageChanged', 'command'];
+  const EVENTS = ['installed', 'startup', 'updateAvailable', 'connect', 'message', 'alarm', 'proxyError', 'proxyChange', 'proxyRequest', 'authRequired', 'storageChanged', 'command'];
   const makeEvent = () => {
     const ls = [];
     return { ls, addListener: (f) => void ls.push(f), removeListener: (f) => void (ls.includes(f) && ls.splice(ls.indexOf(f), 1)), hasListener: (f) => ls.includes(f), hasListeners: () => ls.length > 0 };
@@ -434,10 +438,12 @@ function createBrowser(opts) {
       runtime: {
         id: EXT_ID,
         getURL: (p = '') => `${b.firefox ? 'moz' : 'chrome'}-extension://${EXT_ID}/${String(p).replace(/^\//, '')}`,
-        getManifest: () => ({ manifest_version: b.firefox ? 2 : 3, name: 'ProxyScout', version: '0.0.0' }),
+        getManifest: () => ({ manifest_version: b.firefox ? 2 : 3, name: 'ProxyScout', version: b.version }),
+        reload: () => void later(() => reloadNow('reload')),
         getPlatformInfo: () => ipc('runtime.getPlatformInfo', () => ({ os: 'win', arch: 'x86-64' })),
         onInstalled: ev.installed,
         onStartup: ev.startup,
+        onUpdateAvailable: ev.updateAvailable,
         onConnect: ev.connect,
         onMessage: ev.message,
       },
@@ -544,6 +550,26 @@ function createBrowser(opts) {
     await b.boot(reason);
     await b.advance(b.settle);
   };
+  // Eklentinin yeniden başlaması (runtime.reload ya da güncelleme): reloadMs boyunca arka plan sayfası yoktur;
+  // bekleyen güncelleme o sırada kurulur.
+  const reloadNow = (reason) => {
+    if (!b.alive) return;
+    b.reloads.push({ t: clock.now, gen: b.gen, reason });
+    b.kill(reason);
+    const previousVersion = b.pendingUpdate && b.version;
+    if (b.pendingUpdate) (b.version = b.pendingUpdate), (b.pendingUpdate = null);
+    const started = () => previousVersion && fire('installed', [{ reason: 'update', previousVersion }]);
+    later(() => active === b && !b.alive && b.boot(reason).then(started, (e) => errors.push(e)), b.reloadMs);
+  };
+  // Firefox'a yeni sürüm gelmesi: dinleyen varsa runtime.onUpdateAvailable çalışır ve güncelleme eklenti yeniden
+  // başlayana dek bekler; yoksa eklenti hemen yeniden başlatılır.
+  b.update = async (version = '9.9.9') => {
+    if (!b.firefox) throw new Error('chrome-mock: b.update yalnızca Firefox modelinde tanımlı');
+    if (!b.alive) await b.boot('event:update');
+    b.pendingUpdate = version;
+    if (ev.updateAvailable.ls.length) fire('updateAvailable', [{ version }]);
+    else reloadNow('update');
+  };
   if (opts.idleKill) clock.add(() => b.alive && clock.now - lastActivity >= 30000 && b.kill('idle'), 1000, { every: true });
 
   b.emit = async (name, ...args) => {
@@ -591,7 +617,9 @@ function createBrowser(opts) {
     if (!(await clock.run(() => done, max))) throw new Error('chrome-mock: kimlik doğrulama isteği yanıtlanmadı');
     return answer;
   };
-  b.ffRequest = (url, tabId = -1) => Promise.resolve().then(() => ev.proxyRequest.ls[0](typeof url === 'object' ? url : { url, tabId, ...(tabId === -1 && { originUrl: OWN_BG, documentUrl: OWN_BG }) }));
+  // Arka plan sayfası yokken (eklenti yeniden başlarken) dinleyici de yoktur: Firefox isteği doğrudan gönderir.
+  b.ffRequest = (url, tabId = -1) =>
+    Promise.resolve().then(() => (b.alive ? ev.proxyRequest.ls[0](typeof url === 'object' ? url : { url, tabId, ...(tabId === -1 && { originUrl: OWN_BG, documentUrl: OWN_BG }) }) : { type: 'direct' }));
   b.openPort = async (name = 'ui') => {
     if (!b.alive) await b.boot('event:connect');
     lastActivity = clock.now;

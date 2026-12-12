@@ -171,6 +171,29 @@ chrome.runtime.onInstalled.addListener(({ reason }) => {
 
 chrome.runtime.onStartup.addListener(() => ready);
 
+// Firefox, dinleyen yokken güncellemeyi hemen kurup eklentiyi yeniden başlatır; arka plan sayfası yokken
+// proxy.onRequest de yoktur, istekler doğrudan çıkar. Dinleyen varken güncelleme, eklenti yeniden başlayana dek bekler.
+let updateWaiting = false;
+
+// Bekleyen güncelleme, yeniden başlamanın bir şey bozmayacağı anda kurulur: proxy kapalı, iş yok, sayfa açık değil.
+async function applyUpdate() {
+  if (!updateWaiting) return false;
+  // Son değişiklikler ve yazılamamış kapatma kaydı yeniden başlamada kaybolmasın.
+  if (saveTimer || activeUnsaved) await saveNow();
+  // Kayıttaki kopya da kapalı olmalı: yeniden başlayan eklenti onu geri yükler.
+  if (S.active.enabled || storedActive.enabled || activeUnsaved || S.job || ports.size) return false;
+  chrome.runtime.reload();
+  return true;
+}
+const checkUpdate = () => applyUpdate().catch(() => false);
+
+if (IS_FIREFOX)
+  chrome.runtime.onUpdateAvailable?.addListener(async () => {
+    updateWaiting = true;
+    await ready;
+    if (!(await checkUpdate())) log('info', 'log.updateHeld');
+  });
+
 // ---------------------------------------------------------------- yardımcılar
 
 function randomHex(n) {
@@ -1628,7 +1651,10 @@ function refreshMineSources(ids = S.sources.filter((s) => s.mine && s.enabled).m
 
 chrome.alarms.onAlarm.addListener(async (a) => {
   await ready;
-  if (a.name === 'watch') watchActive();
+  if (a.name === 'watch') {
+    watchActive();
+    checkUpdate();
+  }
   if (a.name === 'syncPush') syncPushAll();
   if (a.name === 'syncPull' && pullDue(5)) syncPullAll(); // açılış alması az önce yaptıysa yinelenmez
   if (a.name === 'mineRefresh') refreshMineSources();

@@ -165,6 +165,11 @@ Kendi Google istemcinizi kullanmak için (ör. bir çatalda):
   proxy'lerde proxy tarafında çözülür.
 - Firefox: kullanıcı adları, şifreler ve Benim proxy'lerim liste adresleri, isteğe bağlı "kimlik
   doğrulama bilgisi" iznini de verdikten sonra senkronlanır; o zamana kadar yalnızca bu cihazda kalır.
+- Firefox: bir proxy bağlıyken ProxyScout'un yeni sürümü kurulmaz. Firefox bir eklentiyi güncellemek
+  için yeniden başlatır; o sırada yapılan istekler doğrudan çıkardı. Güncelleme, proxy ve ProxyScout
+  sayfaları kapalıyken ya da tarayıcı yeniden açılınca kurulur (bekleyen güncelleme kayıtta
+  belirtilir). Bağlıyken eklentiyi kendiniz yeniden yükler ya da devre dışı bırakırsanız aynı şey
+  olur: istekler kısa bir an doğrudan gider.
 - Bağlıyken liste indirme aktif proxy üzerinden yapılır. **Benim proxy'lerim** listeleri bunun
   dışındadır: liste adresindeki alan adı bağlı proxy üzerinden değil, doğrudan istenir; yani liste
   sağlayıcınız gerçek IP'nizi görür. Chrome, Edge ve Opera'da bu, listeler indirilirken tüm tarayıcı

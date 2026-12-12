@@ -5,7 +5,7 @@ rarely shows up as a crash. It shows up as a request that quietly leaves from th
 password that reaches the wrong server, or a list that calls dead proxies alive.
 
 This file records the rules the code keeps, why each one exists and which tests enforce it. It was
-written after the code audit of version 1.2.7; the findings (K1 to K78) are listed at the end.
+written after the code audit of version 1.2.7; the findings (K1 to K79) are listed at the end.
 [DEVELOPMENT.md](DEVELOPMENT.md) explains how things work; this file says what must not break.
 
 **Read it before changing anything under `extension/`, `tools/` or `.github/`.**
@@ -104,8 +104,15 @@ Guards: `pac` K4, `tests/firefox.test.mjs`, the last test of `tests/sites.test.m
   the browser's own proxy; if the listener throws while a proxy is on, the request goes to the black
   hole. The listener is registered at top level and waits for `ready`, so requests made during
   start-up are not decided before the state is loaded.
+- Firefox routes only while the background page is alive: when the add-on restarts, requests made
+  in the gap go out directly. An update is the one restart the add-on decides about. It listens for
+  `runtime.onUpdateAvailable` (Firefox then waits instead of restarting it at once) and installs the
+  update with `runtime.reload()` only while the proxy is off both in memory and in the saved copy
+  (the restarted add-on restores that copy), nothing waits to be saved, no job runs and none of its
+  pages is open: when the update arrives, else at a watchdog tick, else when the browser restarts
+  (`applyUpdate`).
 
-Guards: `bg` K4, K36; `pac` K4, K44.
+Guards: `bg` K4, K36, K79; `pac` K4, K44.
 
 **R3. An address the browser would read differently never reaches it.** When the last label of a
 host is numeric (decimal or `0x…`), browsers parse it as IPv4. `pxHostOk` and `validProxyHost`
@@ -419,6 +426,8 @@ denetimi…").
 - Which path does a request take if this code throws, or if the browser cannot parse the result?
   It must not be the direct one while a proxy is connected (R2).
 - Did you run the Firefox tests too? The Firefox package has no PAC.
+- Can this restart the add-on or unload the Firefox background page (`runtime.reload()`, a
+  non-persistent page) while a proxy may be connected (R2)?
 
 **The test job (`testProxies`, `sslPhase`, `sitesPhase`, `checkHttp`)**
 - Can this write "dead" or "no HTTPS" during a network outage, or behind a sign-in page (T1, T2)?
@@ -552,6 +561,7 @@ denetimi…").
 | K76 | A Drive request that never answered held the sync queue until the browser restarted; "disconnect" did not finish | `tests/background-sync.test.mjs` K76 |
 | K77 | Closing the Google window while reconnecting dropped a working Drive connection | `tests/background-sync.test.mjs` K77 |
 | K78 | A storage write that failed while auto-switch tried candidates broke the loop: the last failed candidate stayed selected, and Connect answered with the storage error | `bg` K78 |
+| K79 | Firefox: an update that arrived while a proxy was connected restarted the add-on at once, and requests made during the restart went out directly | `bg` K79 |
 
 ## Known limits
 
@@ -563,6 +573,12 @@ trade-off.
   Chromium also never proxies loopback addresses.
 - **Firefox sends some of its own service requests directly** when the proxy is dead, and
   `proxy.onRequest` is not called for private windows without the user's permission.
+- **Firefox: a restart of the add-on other than an update** (reloading it by hand, disabling and
+  enabling it, installing a temporary build over it) while a proxy is connected lets the requests
+  of some ten milliseconds out directly. An update waits instead (R2), so a user who never switches
+  the proxy off gets a new version when the browser restarts. That Firefox holds the update of a
+  signed build back as documented was not checked in a real browser: a temporary add-on cannot
+  receive one.
 - **A dead connected proxy cannot be told from an outage** when the direct path is blocked and no
   other working proxy exists. In the same situation 400 results without proof stop a test.
 - **Checks already in flight when an outage starts** (at most the concurrency setting) can still

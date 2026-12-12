@@ -127,6 +127,7 @@ const tr = {
   'log.activeKept': "Bağlı proxy silinmedi; silmek için önce proxy'yi kapatın.",
   'log.siteSkipOpen': 'Site testi: açık sekmeniz olduğu için bu turda atlandı: {sites}',
   'log.controlLost': "Proxy ayarının kontrolü başka bir eklentiye ya da ilkeye geçti: trafik seçtiğiniz proxy'den geçmiyor olabilir.",
+  'log.updateHeld': "ProxyScout'un yeni sürümü hazır. Proxy ve ProxyScout sayfaları kapalıyken ya da tarayıcı yeniden açılınca kurulur: bağlıyken eklentinin yeniden başlaması istekleri doğrudan gönderirdi.",
   'log.pacError': 'PAC betiği hatası: {err}',
   'log.syncRemoved': '{target} senkron kopyası silindi.',
 
@@ -573,6 +574,7 @@ const en = {
   'log.activeKept': 'The connected proxy was not deleted; switch the proxy off first.',
   'log.siteSkipOpen': 'Site test: skipped in this run because you have them open in a tab: {sites}',
   'log.controlLost': 'Another extension or a policy took control of the proxy settings: traffic may not be going through the selected proxy.',
+  'log.updateHeld': "A new version of ProxyScout is ready. It is installed while the proxy is off and ProxyScout's pages are closed, or when the browser restarts: restarting the add-on while connected would send requests directly.",
   'log.pacError': 'PAC script error: {err}',
   'log.syncRemoved': '{target} sync copy deleted.',
 

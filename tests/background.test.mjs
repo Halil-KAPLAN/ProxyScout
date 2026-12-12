@@ -2097,3 +2097,130 @@ test('K78: Bağlan komutunun denediği adayın kaydı yazılamazsa komut hata ve
   assert.deepEqual([reply, st.active.id, st.active.failed, b.route('https://example.com/').directive], [{ ok: true, data: { ok: false, error: 'connect' } }, P1, 'connect', 'PROXY 31.1.0.1:8080']);
   assert.deepEqual(b.errors, []);
 });
+
+// ---------------------------------------------------------------- K79
+
+test('K79: Firefox\'ta proxy bağlıyken gelen eklenti güncellemesi bekletilir (yeniden başlarken istekler doğrudan çıkardı); proxy kapatılınca kurulur', async (t) => {
+  const b = await mockBrowser(t, { firefox: true, local: local({ proxies: three(), active: on(P1) }) });
+  online(b, P1);
+  await b.update('9.9.9');
+  // Güncelleme geldiği anda ve sonrasında sayfa istekleri proxy'den geçer: eklenti yeniden başlamaz.
+  const asked = [];
+  for (let i = 0; i < 20; i++) {
+    asked.push(b.ffRequest('https://example.com/', 1));
+    await b.advance(5);
+  }
+  await b.advance(5000);
+  const seen = (await Promise.all(asked)).map((r) => JSON.stringify(r));
+  assert.deepEqual([...new Set(seen)], [JSON.stringify([{ type: 'http', host: '31.1.0.1', port: 8080 }, null])]);
+  await b.advance(10 * MIN);
+  assert.deepEqual([b.reloads.length, b.version, (await b.state()).active.enabled], [0, '0.0.0', true]);
+  assert.equal(count(await b.logs(), 'log.updateHeld'), 1); // her denetim turunda yinelenmez
+  // Proxy kapatılınca (trafik zaten doğrudan) sonraki denetim turunda kurulur; kapalı durum yeniden başlamada korunur.
+  await b.cmd('setEnabled', { enabled: false });
+  await b.advance(5 * MIN);
+  assert.deepEqual([b.reloads.length, b.version, (await b.state()).active.enabled, b.errors], [1, '9.9.9', false, []]);
+});
+
+test('K79: Firefox\'ta proxy kapalıyken ve iş yokken gelen güncelleme hemen kurulur; süren test bitene dek bekler', async (t) => {
+  const b = await mockBrowser(t, { firefox: true, local: local({ proxies: three() }) });
+  online(b, P1, P2, P3);
+  await b.update('9.9.8');
+  await b.advance(5000);
+  assert.deepEqual([b.reloads.length, b.version], [1, '9.9.8']);
+  // Test sürerken gelen güncelleme işi yarıda kesmez.
+  b.net.proxies['31.1.0.3:8080'] = { delay: 20000 };
+  await b.cmd('test', { ids: [P1, P2, P3] });
+  await b.advance(3000);
+  assert.ok((await b.state()).job);
+  await b.update('9.9.9');
+  await b.advance(5000);
+  assert.deepEqual([b.reloads.length, !!(await b.state()).job], [1, true]);
+  assert.ok(await b.until(() => b.reloads.length === 2, 10 * MIN));
+  await b.advance(5000);
+  // İşin sonuçları yeniden başlamadan önce kaydedilmiştir.
+  assert.deepEqual([b.version, (await b.state()).proxies.map((p) => p.status)], ['9.9.9', ['alive', 'alive', 'dead']]);
+});
+
+test('K79: kapatma kaydı yazılamadıysa bekleyen güncelleme kurulmaz (yeniden başlayan eklenti proxy\'yi geri açardı)', async (t) => {
+  const b = await mockBrowser(t, { firefox: true, local: local({ proxies: three(), active: on(P1) }) });
+  online(b, P1);
+  await b.update('9.9.9');
+  b.apiFail['storage.local.set'] = (keys) => keys === 'active' && 'IO error';
+  await b.call('setEnabled', { enabled: false });
+  await b.advance(10 * MIN);
+  assert.deepEqual([b.reloads.length, b.local.active.enabled, (await b.state()).active.enabled], [0, true, false]);
+  // Kayıt yazılabildiğinde kurulur.
+  delete b.apiFail['storage.local.set'];
+  await b.advance(10 * MIN);
+  assert.deepEqual([b.reloads.length, b.version, b.local.active.enabled], [1, '9.9.9', false]);
+  b.errors.length = 0; // yazılamayan kaydın bildirimi bu testin konusu değil
+});
+
+test('K79: ProxyScout sayfası açıkken bekleyen güncelleme kurulmaz (yeniden başlayan eklenti sayfayı kullanıcının önünde keserdi); sayfa kapanınca kurulur', async (t) => {
+  const b = await mockBrowser(t, { firefox: true, local: local({ proxies: three() }) });
+  const page = await b.openPort();
+  await b.update('9.9.9');
+  await b.advance(10 * MIN);
+  assert.deepEqual([b.reloads.length, count(await b.logs(), 'log.updateHeld')], [0, 1]);
+  page.disconnect();
+  await b.advance(5 * MIN);
+  assert.deepEqual([b.reloads.length, b.version], [1, '9.9.9']);
+});
+
+test('K79: bekleyen güncelleme kurulmadan önce son değişiklik kaydedilir: yeniden başlamada kaybolmaz', async (t) => {
+  const b = await mockBrowser(t, { firefox: true, local: local({ proxies: three() }) });
+  await b.cmd('fav', { ids: [P1], value: true });
+  await b.update('9.9.9');
+  await b.advance(5000);
+  assert.deepEqual([b.reloads.length, (await b.state()).proxies.find((p) => p.id === P1).fav], [1, true]);
+});
+
+test("K79: Chrome'da güncelleme olayı dinlenmez: Chrome'un kendi güncelleme akışı değişmez", async (t) => {
+  const b = await mockBrowser(t, { local: local({ proxies: three(), active: on(P1) }) });
+  assert.deepEqual(await b.emit('updateAvailable', { version: '9.9.9' }), []);
+  await b.advance(5 * MIN);
+  assert.equal(b.reloads.length, 0);
+});
+
+test("K79: kapatma kaydı yazılırken gelen denetim turu güncellemeyi kurmaz (kayıt bitmeden yeniden başlayan eklenti proxy'yi geri açardı)", async (t) => {
+  const b = await mockBrowser(t, { firefox: true, local: local({ proxies: three(), active: on(P1) }) });
+  online(b, P1);
+  await b.update('9.9.9');
+  await b.advance(1000);
+  b.apiDelay['storage.local.set'] = 3000;
+  b.send({ cmd: 'setEnabled', enabled: false });
+  await b.advance(100);
+  await b.fireAlarm('watch');
+  await b.advance(1000);
+  assert.deepEqual([b.reloads.length, b.local.active.enabled], [0, true]); // kayıt hâlâ yazılıyor
+  delete b.apiDelay['storage.local.set'];
+  await b.advance(5 * MIN);
+  assert.deepEqual([b.reloads.length, b.version, b.local.active.enabled, b.errors], [1, '9.9.9', false, []]);
+});
+
+test('K79: yazılamamış bir Otomatik Geçiş değişikliği varken bekleyen güncelleme kurulmaz (değişiklik yeniden başlamada kaybolurdu)', async (t) => {
+  const b = await mockBrowser(t, { firefox: true, local: local({ proxies: three() }) });
+  b.apiFail['storage.local.set'] = (keys) => keys === 'active' && 'IO error';
+  await b.call('setAutoSwitch', { value: true });
+  await b.update('9.9.9');
+  await b.advance(10 * MIN);
+  assert.deepEqual([b.reloads.length, (await b.state()).active.autoSwitch], [0, true]);
+  delete b.apiFail['storage.local.set'];
+  await b.advance(10 * MIN);
+  assert.deepEqual([b.reloads.length, b.version, (await b.state()).active.autoSwitch, b.errors], [1, '9.9.9', true, []]);
+});
+
+test('K79: bağlanma sürerken (kaydı henüz yazılmamışken) gelen güncelleme kurulmaz', async (t) => {
+  const b = await mockBrowser(t, { firefox: true, local: local({ proxies: three() }) });
+  online(b, P1);
+  b.apiDelay['storage.local.set'] = 3000;
+  b.send({ cmd: 'connect', id: P1 });
+  await b.advance(100);
+  await b.update('9.9.9');
+  await b.advance(1000);
+  assert.deepEqual([b.reloads.length, b.local.active?.enabled ?? false], [0, false]); // kayıt hâlâ yazılıyor
+  delete b.apiDelay['storage.local.set'];
+  await b.advance(5 * MIN);
+  assert.deepEqual([b.reloads.length, (await b.state()).active.enabled, b.errors], [0, true, []]);
+});

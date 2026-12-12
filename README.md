@@ -168,6 +168,11 @@ To use your own Google client (for example in a fork), see
   HTTP and SOCKS5 proxies resolve them on the proxy side.
 - Firefox: usernames, passwords and My proxies list addresses are synced only after you also grant the
   optional "authentication information" permission; until then they stay on this device.
+- Firefox: a new version of ProxyScout is not installed while a proxy is connected. Firefox restarts
+  an add-on to update it, and requests made during that restart would go out directly. The update is
+  installed once the proxy is off and ProxyScout's pages are closed, or when the browser restarts (the
+  log says when one is waiting). Reloading or disabling the add-on yourself while connected has that
+  effect: for a moment requests go direct.
 - While connected, list downloads go through the active proxy. Your **My proxies** lists are the
   exception: the host in a list address is requested directly, not through the connected proxy, so the
   list provider sees your real IP. On Chrome, Edge and Opera this applies to the whole browser while

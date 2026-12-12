@@ -265,6 +265,18 @@ export const MUTANTS = [
   ["K78-watch-restore", BG, "        log('err', 'log.jobError', { label: 'active', err: errParam(v.save) });\n        seq = connectSeq;\n", "        log('err', 'log.jobError', { label: 'active', err: errParam(v.save) });\n", T_BG, "K78: otomatik"],
   ["K78-stash", BG, "const stashActive = () => void saveActive().catch(() => {});", "const stashActive = () => void saveActive();", T_BG, "K78: otomatik"],
   ["K78-connect", BG, "      const rc = await connect(c.id).catch((e) => (e.unsaved ? { save: e } : Promise.reject(e)));\n", "      const rc = await connect(c.id);\n", T_BG, "K78: Bağlan komutunun"],
+  ["K79-listen", BG, "if (IS_FIREFOX)\n  chrome.runtime.onUpdateAvailable?.addListener(", "if (false)\n  chrome.runtime.onUpdateAvailable?.addListener(", T_BG, "K79: Firefox'ta proxy bağlıyken"],
+  ["K79-firefox-only", BG, "if (IS_FIREFOX)\n  chrome.runtime.onUpdateAvailable?.addListener(", "if (true)\n  chrome.runtime.onUpdateAvailable?.addListener(", T_BG, "K79: Chrome'da"],
+  ["K79-connected", BG, "  if (S.active.enabled || storedActive.enabled || activeUnsaved || S.job || ports.size) return false;\n", "  if (storedActive.enabled || activeUnsaved || S.job || ports.size) return false;\n", T_BG, "K79: bağlanma sürerken"],
+  ["K79-job", BG, "  if (S.active.enabled || storedActive.enabled || activeUnsaved || S.job || ports.size) return false;\n", "  if (S.active.enabled || storedActive.enabled || activeUnsaved || ports.size) return false;\n", T_BG, "K79: Firefox'ta proxy kapalıyken"],
+  ["K79-stored", BG, "  if (S.active.enabled || storedActive.enabled || activeUnsaved || S.job || ports.size) return false;\n", "  if (S.active.enabled || activeUnsaved || S.job || ports.size) return false;\n", T_BG, "K79: kapatma kaydı yazılırken"],
+  ["K79-unsaved", BG, "  if (S.active.enabled || storedActive.enabled || activeUnsaved || S.job || ports.size) return false;\n", "  if (S.active.enabled || storedActive.enabled || S.job || ports.size) return false;\n", T_BG, "K79: yazılamamış"],
+  ["K79-pages", BG, "  if (S.active.enabled || storedActive.enabled || activeUnsaved || S.job || ports.size) return false;\n", "  if (S.active.enabled || storedActive.enabled || activeUnsaved || S.job) return false;\n", T_BG, "K79: ProxyScout sayfası"],
+  ["K79-save-first", BG, "  if (saveTimer || activeUnsaved) await saveNow();\n", "  if (activeUnsaved) await saveNow();\n", T_BG, "K79: bekleyen güncelleme"],
+  ["K79-save-retry", BG, "  if (saveTimer || activeUnsaved) await saveNow();\n", "  if (saveTimer) await saveNow();\n", T_BG, "K79: kapatma kaydı yazılamadıysa"],
+  ["K79-tick", BG, "    watchActive();\n    checkUpdate();\n", "    watchActive();\n", T_BG, "K79: Firefox'ta proxy bağlıyken"],
+  ["K79-now", BG, "    if (!(await checkUpdate())) log('info', 'log.updateHeld');\n", "    log('info', 'log.updateHeld');\n", T_BG, "K79: Firefox'ta proxy kapalıyken"],
+  ["K79-log", BG, "    if (!(await checkUpdate())) log('info', 'log.updateHeld');\n", "    await checkUpdate();\n", T_BG, "K79: ProxyScout sayfası"],
 
   // Korumaların koruması: silinen ya da listeden düşen test, yeri değişen korunan satır fark edilmelidir.
   ['GUARD-test-renamed', T_PAC, "test('K44: tarayıcının IPv4 diye okuyup", "test('tarayıcının IPv4 diye okuyup", T_SEC, 'SECURITY.md: gösterilen her koruma testi vardır'],

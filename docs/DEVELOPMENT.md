@@ -94,7 +94,10 @@ The returned `b`:
 
 - **Worker:** `b.boot()`, `b.kill()`, `b.restart()` (stores, alarms and the proxy setting stay;
   `background.js` and the lib files it imports are loaded as a fresh module instance at every start),
-  `b.alive`, `b.gen`, `b.boots`, `b.kills`.
+  `b.alive`, `b.gen`, `b.boots`, `b.kills`. `b.update(version)` is a new version arriving in Firefox:
+  with a `runtime.onUpdateAvailable` listener it waits for `runtime.reload()`, without one the add-on
+  restarts at once (`b.reloads`, `b.version`). While it restarts there is no background page for
+  `reloadMs` (20 ms) and `b.ffRequest` answers "direct", as Firefox does.
 - **Commands and events** (they wake a sleeping worker):
   - `b.cmd(name, fields)`: `runtime.sendMessage`; moves the clock until the answer arrives and returns
     its `data` (throws on an error answer). `b.call(name, fields)` returns the raw `{ ok, data | error }`.
@@ -173,7 +176,8 @@ These instructions are also for add-on reviewers.
     plain string), `background.html` is added and `<script src="lib/firefox-shim.js">` is inserted into
     `manager.html` and `popup.html`. The background page is persistent, so the `proxy.onRequest`
     listener is always there to route a request (a suspended event page would let requests through
-    unrouted);
+    unrouted). For the same reason an update is not installed while a proxy is connected
+    (`applyUpdate` in `background.js`; the log says when one is waiting);
   - **Opera:** `short_name` is plain text and `data/ipv4-country.bin` is stored as base64 in
     `data/ipv4-country.json` (Opera's validator rejects `__MSG_…__` short names and `.bin` files).
 
