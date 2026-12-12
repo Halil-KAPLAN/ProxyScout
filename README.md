@@ -122,7 +122,8 @@ The list you build in one browser shows up in your other browsers (**Settings â†
 proxies, favorites and the proxies you added (these two whatever their state), sources and settings are
 synced; other dead and untested proxies are not. Usernames and passwords of your own proxies and the
 addresses of your **My proxies** lists are synced only if you also turn on credential sync (**Also sync
-the usernames / passwords of my own proxies and the addresses of my My proxies lists**). That option is
+the usernames / passwords of my own proxies and the addresses of my My proxies lists**); while it is
+off, the proxies those lists download stay on the device as well (favorites excepted). That option is
 set per device and is off on new installs (an install that had already synced before the option existed
 keeps it on); Firefox additionally asks for its "authentication information" data permission. Turning
 it off leaves them out of the next copy this browser writes; browsers that already received them keep

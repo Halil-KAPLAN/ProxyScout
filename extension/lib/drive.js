@@ -47,23 +47,37 @@ export function parseAuthRedirect(url) {
   return { token, exp: Date.now() + (+h.get('expires_in') || 3600) * 1000 };
 }
 
+// Bir isteğin yanıtı ve gövdesi için süre sınırı: yanıtsız kalan istek senkron sırasını süresiz tutmasın.
+const CALL_MS = 25000;
+
 export function createDriveClient({ getToken, fetchImpl = fetch }) {
-  async function call(url, opts = {}, retry = true) {
+  // take: yanıtı süre sınırı içinde okuyan işlev (gövde okuması da sınıra dahildir).
+  async function call(url, opts = {}, take = (res) => res, retry = true) {
     const token = await getToken();
-    const res = await fetchImpl(url, { ...opts, headers: { ...(opts.headers || {}), Authorization: `Bearer ${token}` } });
-    if (res.status === 401 && retry) {
-      await getToken(true); // anahtar süresi dolmuş: yenile ve bir kez daha dene
-      return call(url, opts, false);
+    const ctl = new AbortController();
+    let late = false;
+    const timer = setTimeout(() => ((late = true), ctl.abort()), CALL_MS);
+    try {
+      const res = await fetchImpl(url, { ...opts, signal: ctl.signal, headers: { ...(opts.headers || {}), Authorization: `Bearer ${token}` } });
+      if (res.status === 401 && retry) {
+        await getToken(true); // anahtar süresi dolmuş: yenile ve bir kez daha dene
+        return await call(url, opts, take, false);
+      }
+      if (res.status === 403 && /insufficient/i.test(await res.clone().text())) throw new Error('e.driveScopeMissing');
+      if (!res.ok) throw new Error(`drive:http_${res.status}`);
+      return await take(res);
+    } catch (e) {
+      // Süre dolduysa hata ağ hatası sayılır (gönderim sonra yeniden denenir).
+      throw late ? new DOMException('err.timeout', 'AbortError') : e;
+    } finally {
+      clearTimeout(timer);
     }
-    if (res.status === 403 && /insufficient/i.test(await res.clone().text())) throw new Error('e.driveScopeMissing');
-    if (!res.ok) throw new Error(`drive:http_${res.status}`);
-    return res;
   }
 
   // Aynı adla birden çok dosya oluşmuşsa (iki cihaz ilk kez aynı anda yazdıysa) her cihaz en yenisini kullanır.
   async function find() {
     const q = new URLSearchParams({ spaces: 'appDataFolder', q: `name='${DRIVE_FILE}'`, orderBy: 'modifiedTime desc', fields: 'files(id,modifiedTime)', pageSize: '10' });
-    const { files = [] } = await (await call(`${API}?${q}`)).json();
+    const { files = [] } = await call(`${API}?${q}`, {}, (res) => res.json());
     return files[0] || null;
   }
 
@@ -79,7 +93,7 @@ export function createDriveClient({ getToken, fetchImpl = fetch }) {
       size += value.length;
       if (size > MAX_BYTES) {
         reader.cancel().catch(() => {});
-        throw new Error('e.driveTooLarge');
+        throw Object.assign(new Error('e.driveTooLarge'), { unreadable: true });
       }
       parts.push(value);
     }
@@ -88,12 +102,18 @@ export function createDriveClient({ getToken, fetchImpl = fetch }) {
 
   return {
     find,
-    // Dosya yoksa null döner.
+    // Dosya yoksa null döner. Okunamayan dosyada (bozuk ya da çok büyük) hata unreadable ve fileId taşır: çağıran
+    // bunu ağ hatasından ayırır ve aynı dosyanın üzerine yazabilir.
     async read() {
       const f = await find();
       if (!f) return null;
-      const data = JSON.parse(await readText(await call(`${API}/${f.id}?alt=media`)));
-      return { id: f.id, modifiedTime: f.modifiedTime, data };
+      try {
+        const text = await call(`${API}/${f.id}?alt=media`, {}, readText);
+        return { id: f.id, modifiedTime: f.modifiedTime, data: JSON.parse(text) };
+      } catch (e) {
+        if (e instanceof SyntaxError || e.unreadable) Object.assign(e, { unreadable: true, fileId: f.id, modifiedTime: f.modifiedTime });
+        throw e;
+      }
     },
     // Dönüş: yazılan dosyanın kimliği (verilen id'den farklı olabilir).
     async write(data, id) {
@@ -111,8 +131,8 @@ export function createDriveClient({ getToken, fetchImpl = fetch }) {
       const boundary = 'pxs' + Math.random().toString(36).slice(2);
       const meta = JSON.stringify({ name: DRIVE_FILE, parents: ['appDataFolder'], mimeType: 'application/json' });
       const multipart = `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${meta}\r\n--${boundary}\r\nContent-Type: application/json\r\n\r\n${body}\r\n--${boundary}--`;
-      const res = await call(`${UPLOAD}?uploadType=multipart&fields=id`, { method: 'POST', headers: { 'Content-Type': `multipart/related; boundary=${boundary}` }, body: multipart });
-      return (await res.json()).id;
+      const made = await call(`${UPLOAD}?uploadType=multipart&fields=id`, { method: 'POST', headers: { 'Content-Type': `multipart/related; boundary=${boundary}` }, body: multipart }, (res) => res.json());
+      return made.id;
     },
     // Dosyayı Drive'dan siler (bağlantı kaldırılırken). Dosya zaten yoksa (404) da başarılı sayılır.
     async remove(id) {

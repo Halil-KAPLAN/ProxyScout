@@ -2057,3 +2057,43 @@ test('K65: sorun tarayıcının proxy ayarındaysa araç çubuğu ipucu proxy\'y
   const st = await b.state();
   assert.deepEqual([st.active.failed, b.badge.title], ['connect', 'ProxyScout — 31.1.0.1:8080 is not responding']);
 });
+
+// ---------------------------------------------------------------- K78
+
+test('K78: otomatik geçiş adayı denenirken kayıt yazılamazsa son denenen aday etkin kalmaz; kullanıcının proxy\'si (hatasıyla) etkin kalır', async (t) => {
+  const b = await mockBrowser(t, { local: local({ proxies: three(), active: on(P1, { autoSwitch: true }) }) });
+  b.net.proxies['31.1.0.1:8080'] = { dead: true };
+  b.net.proxies['31.1.0.2:8080'] = { https: false }; // doğrulamayı geçemez: etkin kayıt olarak kalabilirdi
+  b.net.proxies['31.1.0.3:8080'] = { delay: 3000 };
+  await b.fireAlarm('watch');
+  assert.ok(await b.until(() => checks(b, /__pxc=[^&]*~31\.1\.0\.3~/).length > 0, MIN)); // ikinci aday deneniyor
+  b.apiFail['storage.local.set'] = (keys) => keys === 'active' && 'IO error'; // etkin kayıt yazılamıyor
+  await b.advance(MIN);
+  let st = await b.state();
+  assert.deepEqual([st.active.id, st.active.failed, b.route('https://example.com/').directive], [P1, 'connect', 'PROXY 31.1.0.1:8080']);
+  assert.ok(count(logsOf(st), 'log.jobError {"label":"active"') >= 1);
+  assert.deepEqual([count(logsOf(st), 'log.autoSwitch '), b.errors], [0, []]);
+  // Kayıt yeniden yazılabildiğinde saklanan bağlantı da kullanıcının proxy'sidir (çalışan aday kalmadı).
+  assert.equal(b.local.active.id, P2);
+  delete b.apiFail['storage.local.set'];
+  b.net.proxies['31.1.0.3:8080'] = { dead: true };
+  await b.fireAlarm('watch');
+  await b.advance(2 * MIN);
+  st = await b.state();
+  assert.deepEqual([st.active.id, st.active.failed, b.local.active.id, b.local.active.failed], [P1, 'connect', P1, 'connect']);
+});
+
+test('K78: Bağlan komutunun denediği adayın kaydı yazılamazsa komut hata vermez; kullanıcının seçtiği proxy etkin kalır', async (t) => {
+  const b = await mockBrowser(t, { local: local({ proxies: three(), active: { ...OFF, autoSwitch: true } }) });
+  b.net.proxies['31.1.0.1:8080'] = { https: false };
+  b.net.proxies['31.1.0.2:8080'] = { https: false, delay: 2000 };
+  let reply;
+  b.send({ cmd: 'connect', id: P1 }).then((r) => (reply = r));
+  assert.ok(await b.until(() => b.local.active?.id === P2, MIN)); // sıradaki aday (P2) doğrulanıyor
+  b.apiFail['storage.local.set'] = (keys) => keys === 'active' && 'IO error'; // üçüncü adaya geçişin ilk kaydı yazılamayacak
+  assert.ok(await b.until(() => reply !== undefined, 2 * MIN));
+  await b.advance(5000);
+  const st = await b.state();
+  assert.deepEqual([reply, st.active.id, st.active.failed, b.route('https://example.com/').directive], [{ ok: true, data: { ok: false, error: 'connect' } }, P1, 'connect', 'PROXY 31.1.0.1:8080']);
+  assert.deepEqual(b.errors, []);
+});

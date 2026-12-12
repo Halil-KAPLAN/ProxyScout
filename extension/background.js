@@ -8,7 +8,7 @@ import { parseProxyList, parseManualList, proxyId, isPublicIPv4 } from './lib/pa
 import { buildPac, findProxy, toProxyInfo, directiveFor, checkMarker, markDirect, httpsCheckHost, activeCheckHost, cleanSiteEntry } from './lib/pac.js';
 import { t, has, setLang, resolveLang, SETTING_ERRORS } from './lib/i18n.js';
 import { loadGeo } from './lib/geoip.js';
-import { buildSnapshot, mergeSnapshot, packForChromeSync, unpackFromChromeSync, SYNC_PREFIX, stampSettings, stampSources, initSyncMeta, cleanSource, clampLocalStamps } from './lib/sync.js';
+import { buildSnapshot, mergeSnapshot, packForChromeSync, unpackFromChromeSync, SYNC_PREFIX, stampSettings, stampSources, initSyncMeta, cleanSource, clampLocalStamps, snapshotId, lacksPush } from './lib/sync.js';
 import { createDriveClient, authUrl, parseAuthRedirect, fetchEmail, BUILTIN_CLIENT_ID } from './lib/drive.js';
 
 const IPV4 = /\b(?:\d{1,3}\.){3}\d{1,3}\b/g;
@@ -34,6 +34,8 @@ const S = {
   keyTs: {},              // ayar başına ve kaynak başına değişiklik anı, silinen kullanıcı kaynakları (bkz. lib/sync.js)
   srcTs: {},
   srcDel: [],
+  acks: {},               // birleştirilmiş özetlerin onayı (bkz. lib/sync.js mergeAcks)
+  pushPending: false,     // gönderilmeyi bekleyen değişiklik var (alarm yitse de unutulmaz)
   sync: { chrome: {}, drive: {} },
 };
 
@@ -117,6 +119,8 @@ async function init() {
   S.settingsTs = sy.settingsTs || 0;
   S.sourcesTs = sy.sourcesTs || 0;
   S.sync = { chrome: sy.chrome || {}, drive: sy.drive || {} };
+  S.acks = sy.acks && typeof sy.acks === 'object' && !Array.isArray(sy.acks) ? sy.acks : {};
+  S.pushPending = sy.pending === true;
   // Ayar / kaynak başına damgalar 1.2.7'de yoktu: ilk açılışta o sürümün tek damgasından türetilir (var olan aynen kalır).
   await step(() => Object.assign(S, initSyncMeta({ settings: S.settings, settingsTs: S.settingsTs, sources: S.sources, sourcesTs: S.sourcesTs, keyTs: sy.keyTs, srcTs: sy.srcTs })));
   S.srcDel = Array.isArray(sy.srcDel) ? sy.srcDel : [];
@@ -133,6 +137,7 @@ async function init() {
   await step(setupAlarms);
   // Düzeltilen damgalarla yeniden gönderilir (ileri tarihe kurulmuş gönderim alarmı da yenilenir).
   if (healed) scheduleSyncPush();
+  else await step(resumePush);
 }
 
 // Açılışta diğer cihazların kaydettiği listeyi al (init'i bekletmeden). Servis çalışanı her uyanışında baştan
@@ -371,7 +376,7 @@ async function saveNow() {
     arr.push(rest);
   }
   await chrome.storage.local.set({ proxies: arr, realIp: S.realIp });
-  if (activeUnsaved && !S.connecting) await saveActive();
+  if (activeUnsaved && !S.connecting) stashActive();
 }
 
 // storedActive: depolamadaki son kopya (kaydedilemeyen bağlantı buna döner). Yazılamayan kayıt (activeUnsaved)
@@ -383,9 +388,12 @@ const saveActive = (a = S.active) =>
     () => void ((storedActive = a), (activeUnsaved = false)),
     (e) => {
       activeUnsaved = true;
-      throw e;
+      throw Object.assign(e, { unsaved: true }); // çağıran, kayıt hatasını diğer hatalardan ayırır
     },
   );
+
+// Sonucu beklenmeyen kayıt: yazılamazsa hata sahipsiz kalmaz; activeUnsaved ile sonraki kayıtta yeniden denenir.
+const stashActive = () => void saveActive().catch(() => {});
 
 // Etkin kaydı saklar ve rotayı bellekteki duruma uydurur; kayıt hatası rotanın kurulmasını engellemez (hata döner).
 async function commitActive() {
@@ -530,7 +538,7 @@ if (!IS_FIREFOX)
     if (inControl()) return void (S.active.failed === 'control' && watchActive());
     if (S.active.failed === 'control') return;
     S.active = { ...S.active, failed: 'control' };
-    saveActive();
+    stashActive();
     log('err', 'log.controlLost');
     flush();
   });
@@ -750,16 +758,21 @@ async function downloadSources(job, ids) {
     delete s.stat;
     // Durdurulduğu için listelerinin tümü indirilmemiş kaynağın son sonucu olduğu gibi kalır.
     if (st.tried < st.feeds) continue;
-    // Benim proxy'lerim: liste eksiksiz ve boş olmadan indiyse listeden çıkanlar kaldırılır; favoriler ve bağlı
-    // proxy kalır. Liste yarısından fazla küçüldüyse (sağlayıcı eksik yanıt vermiş olabilir) silinmez.
+    // Benim proxy'lerim: eksiksiz inen listeden çıkanlar kaldırılır (favoriler ve bağlı proxy kalır). Önceki eksiksiz
+    // indirmenin yarısından küçük liste o seferlik silmez; sonraki indirme de böyleyse küçülme gerçek sayılır.
     let removed = 0;
+    const whole = {};
     if (s.mine && !job.cancelled && !st.failed && !st.cut && st.count > 0 && st.seen instanceof Set) {
       const owned = [...S.proxies.values()].filter((p) => p.source === s.id && p.mine);
       const gone = owned.filter((p) => !st.seen.has(p.id) && !p.fav && !(S.active.enabled && S.active.id === p.id)).map((p) => p.id);
-      if (gone.length && (owned.length < 4 || st.count * 2 >= owned.length)) removed = removeIds(gone);
-      else if (gone.length) log('warn', 'log.mineShrunk', { name: s.name, n: st.count, had: owned.length });
+      const had = s.listCount > 0 ? s.listCount : owned.length;
+      const trusted = owned.length < 4 || st.count * 2 >= had;
+      if (gone.length && trusted) removed = removeIds(gone);
+      else if (gone.length) log('warn', 'log.mineShrunk', { name: s.name, n: st.count, had });
+      // lastFull: listenin bu cihazda eksiksiz kabul edildiği an (senkron, bundan eski kaydı geri eklemez).
+      Object.assign(whole, { listCount: st.count }, trusted && { lastFull: Date.now() });
     }
-    Object.assign(s, { lastFetch: Date.now(), lastCount: st.count, lastNew: st.fresh, lastRemoved: removed, failed: st.failed, error: st.failed === st.feeds ? st.error : null });
+    Object.assign(s, { lastFetch: Date.now(), lastCount: st.count, lastNew: st.fresh, lastRemoved: removed, failed: st.failed, error: st.failed === st.feeds ? st.error : null }, whole);
     if (s.mine) log('info', 'log.mineSource', { name: s.name, n: st.count, fresh: st.fresh, removed });
   }
   await chrome.storage.local.set({ sources: S.sources });
@@ -1401,7 +1414,7 @@ async function connect(id, { verify = true } = {}) {
     // Bu sırada denetim bir an bile kaybedildiyse sonuç bu proxy'ye ait değildir.
     if (!heldSince(epoch)) r = { ok: false, error: 'control' };
     S.active = { ...S.active, failed: r.ok ? null : r.error };
-    saveActive();
+    stashActive();
     if (r.ok) {
       Object.assign(p, { latency: r.ms, sslMs: r.ms, lastCheck: Date.now(), status: 'alive', error: null, streak: 0, exitIp: r.ip });
       p.ssl = true; // HTTPS üzerinden doğrulandı
@@ -1471,7 +1484,7 @@ async function watchActive() {
   const setFailed = (failed) => {
     if ((S.active.failed || null) === failed) return;
     S.active = { ...S.active, failed };
-    saveActive();
+    stashActive();
     scheduleFlush();
   };
   try {
@@ -1519,8 +1532,15 @@ async function watchActive() {
       if (!S.proxies.has(c.id)) continue;
       applyResult(c, rc);
       if (!rc.ok) continue;
-      // Aday gerçek doğrulamayla bağlanır: düz HTTP yanıtı HTTPS'in de çalıştığını göstermez.
-      const v = await connect(c.id);
+      // Aday gerçek doğrulamayla bağlanır: düz HTTP yanıtı HTTPS'in de çalıştığını göstermez. Kaydı yazılamayan
+      // geçiş hata fırlatır: aday denemek bırakılır, aşağıda kullanıcının proxy'si geri konur.
+      const v = await connect(c.id).catch((e) => (e.unsaved ? { save: e } : Promise.reject(e)));
+      if (v.save) {
+        log('err', 'log.jobError', { label: 'active', err: errParam(v.save) });
+        seq = connectSeq;
+        stop = 'save';
+        break;
+      }
       if (v.superseded) return;
       if (v.ok) return void log('info', 'log.autoSwitch', { from: fmt(p), to: fmt(c) });
       seq = connectSeq;
@@ -1566,7 +1586,7 @@ chrome.proxy[IS_FIREFOX ? 'onError' : 'onProxyError'].addListener(async (details
     const mark = S.active.enabled && S.proxies.has(S.active.id) && S.active.failed !== 'pac';
     if (err === pacErr && !mark) return;
     if (err !== pacErr) log('err', 'log.pacError', { err: (pacErr = err) });
-    if (mark) (S.active = { ...S.active, failed: 'pac' }), saveActive();
+    if (mark) (S.active = { ...S.active, failed: 'pac' }), stashActive();
     return flush();
   }
   if (S.job || S.connecting || !S.active.enabled || errDebounce || watching || Date.now() - watchEnded < 60000) return;
@@ -1626,10 +1646,12 @@ chrome.alarms.onAlarm.addListener(async (a) => {
 const PUSH_DELAY = 60 * 1000;
 const PUSH_MIN_GAP = 2 * 60 * 1000;
 const DRIVE_MAX_PROXIES = 5000;
+const HEAL_GAP = 6 * 3600 * 1000; // okunamayan kopyanın üzerine kendiliğinden yazma aralığı
+const SEEN_MAX = 8; // hedef başına hatırlanan özet kimliği
 
 const saveSyncState = () =>
   chrome.storage.local.set({
-    sync: { deviceId: S.deviceId, settingsTs: S.settingsTs, sourcesTs: S.sourcesTs, keyTs: S.keyTs, srcTs: S.srcTs, srcDel: S.srcDel, chrome: S.sync.chrome, drive: S.sync.drive },
+    sync: { deviceId: S.deviceId, settingsTs: S.settingsTs, sourcesTs: S.sourcesTs, keyTs: S.keyTs, srcTs: S.srcTs, srcDel: S.srcDel, acks: S.acks, pending: S.pushPending, chrome: S.sync.chrome, drive: S.sync.drive },
   });
 
 function syncView() {
@@ -1648,12 +1670,19 @@ function syncTargets() {
 // Açık bir hedefin son yoklaması (başarısız deneme dahil) min dakikadan eski mi?
 const pullDue = (min) => ['chrome', 'drive'].some((k) => syncTargets()[k] && Date.now() - (S.sync[k].lastCheck || 0) > min * 60000);
 
+let pushWanted = 0; // gönderim isteği sayacı: süren gönderim sırasında gelen istek "bekliyor" işaretini korur
 function scheduleSyncPush() {
   const tg = syncTargets();
   if (!tg.chrome && !tg.drive) return;
+  pushWanted++;
+  // Bekleyen gönderim kalıcıdır: alarmı yitse de (tarayıcı kapanışı, tükenen denemeler) unutulmaz.
+  if (!S.pushPending) (S.pushPending = true), saveSyncState().catch(() => {});
   const last = Math.max(S.sync.chrome.lastPush || 0, S.sync.drive.lastPush || 0);
   chrome.alarms.create('syncPush', { when: Math.max(Date.now() + PUSH_DELAY, last + PUSH_MIN_GAP) });
 }
+
+// Bekleyen gönderimin alarmı yittiyse yeniden kurulur (açılışta ve başarılı her almadan sonra).
+const resumePush = async () => void (S.pushPending && !(await chrome.alarms.get('syncPush')) && scheduleSyncPush());
 
 // creds = false: kullanıcı adı/şifreler ve "Benim proxy'lerim" liste adresleri özete yazılmaz. Yalnızca kullanıcı
 // ayarlardan açtıysa ve (Firefox'ta) "kimlik doğrulama bilgisi" veri iznini verdiyse yazılır.
@@ -1666,6 +1695,7 @@ const localSyncState = async () => ({
   keyTs: S.keyTs,
   srcTs: S.srcTs,
   srcDel: S.srcDel,
+  acks: S.acks,
   creds: !!S.settings.syncCreds && (await credsSyncAllowed()),
   device: S.deviceId,
 });
@@ -1679,7 +1709,7 @@ function adoptOrphans() {
 // Saat ilerideyken yazılmış yerel damgaları düzeltir (bkz. lib/sync.js clampLocalStamps). Dönüş: değişen oldu mu
 // (çağıran senkron durumunu kaydeder).
 function healStamps() {
-  const local = { proxies: S.proxies, keyTs: S.keyTs, srcTs: S.srcTs, srcDel: S.srcDel, settingsTs: S.settingsTs, sourcesTs: S.sourcesTs, status: [S.sync.chrome, S.sync.drive] };
+  const local = { proxies: S.proxies, keyTs: S.keyTs, srcTs: S.srcTs, srcDel: S.srcDel, acks: S.acks, settingsTs: S.settingsTs, sourcesTs: S.sourcesTs, status: [S.sync.chrome, S.sync.drive] };
   const h = clampLocalStamps(local);
   Object.assign(S, { settingsTs: local.settingsTs, sourcesTs: local.sourcesTs });
   for (const id of h.ids) touch(S.proxies.get(id));
@@ -1689,11 +1719,11 @@ function healStamps() {
 
 // Uzak özeti yerel duruma birleştir.
 async function applyRemote(snap, from) {
-  const local = { proxies: S.proxies, settings: S.settings, settingsTs: S.settingsTs, sources: S.sources, sourcesTs: S.sourcesTs, keyTs: S.keyTs, srcTs: S.srcTs, srcDel: S.srcDel };
+  const local = { proxies: S.proxies, settings: S.settings, settingsTs: S.settingsTs, sources: S.sources, sourcesTs: S.sourcesTs, keyTs: S.keyTs, srcTs: S.srcTs, srcDel: S.srcDel, acks: S.acks };
   const r = mergeSnapshot(local, snap, { maxProxies: MAX_PROXIES });
   // Damgalar, değerler değişmese de ilerleyebilir: her durumda geri alınır ve saklanır. Sonuç, ilk beklemeden önce
   // durumun tamamına yazılır: araya giren bir kullanıcı kaydı (saveSettings) eski hâlin üzerine yazılmasın.
-  Object.assign(S, { settingsTs: local.settingsTs, sourcesTs: local.sourcesTs, keyTs: local.keyTs, srcTs: local.srcTs, srcDel: local.srcDel });
+  Object.assign(S, { settingsTs: local.settingsTs, sourcesTs: local.sourcesTs, keyTs: local.keyTs, srcTs: local.srcTs, srcDel: local.srcDel, acks: local.acks });
   if (r.settings) S.settings = local.settings;
   if (r.sources) S.sources = local.sources;
   for (const id of r.healed) touch(S.proxies.get(id));
@@ -1727,27 +1757,58 @@ async function applyRemote(snap, from) {
 
 const BROWSER_SYNC = IS_FIREFOX ? 'Firefox' : 'Chrome';
 
-async function chromePull() {
+// Aynı özet ikinci kez işlenmez. Özet kimliğiyle tanınır, anıyla sıralanmaz: saati geride bir cihazın hiç alınmamış
+// özeti "eski" sayılıp atlanmasın. Liste yoksa (eski sürümün kaydı) o sürümün aldığı özetin anı geçerlidir.
+const wasSeen = (st, o) => (Array.isArray(st.seen) ? st.seen.includes(snapshotId(o)) : o.ts === st.seenTs);
+const seenWith = (st, id) => [id, ...(Array.isArray(st.seen) ? st.seen : []).filter((x) => x !== id)].filter(Boolean).slice(0, SEEN_MAX);
+
+// Okunamayan kopya (bozuk, karışmış, çok büyük) hata sayılmaz ve birleştirilmez: gönderim onun üzerine yazar. Alma
+// sırasında görülürse bu cihaz kendi kopyasını yazar (HEAL_GAP'te bir: okuyamayan cihaz yazıp durmasın).
+function unreadableCopy(st, target, id, pushing) {
+  if (st.bad !== id) log('warn', 'log.syncUnreadable', { target });
+  st.bad = id;
+  if (!pushing && Date.now() - (st.healAt || 0) > HEAL_GAP) (st.healAt = Date.now()), scheduleSyncPush();
+  return false;
+}
+
+// Başka cihazın özetini birleştirir. O cihaz bu cihazın son gönderimini almadan yazdıysa (aynı anda yazılmış, biri
+// diğerinin üzerine düşmüş) birleşik durum yeniden gönderilir; pushing: zaten gönderim sürüyor.
+async function takeRemote(st, snap, id, target, pushing) {
+  const behind = lacksPush(snap, S.deviceId, st.sent);
+  await applyRemote(snap, target);
+  Object.assign(st, { seen: seenWith(st, id), lastPull: Date.now(), bad: null });
+  if (behind && !pushing) scheduleSyncPush();
+  return true;
+}
+
+async function chromePull(pushing = false) {
   healStamps();
-  S.sync.chrome.lastCheck = Date.now(); // deneme anı: başarısız yoklama da her uyanışta yinelenmesin
+  const st = S.sync.chrome;
+  st.lastCheck = Date.now(); // deneme anı: başarısız yoklama da her uyanışta yinelenmesin
   const all = await chrome.storage.sync.get(null);
   const meta = all[SYNC_PREFIX + 'meta'];
-  if (!meta || meta.device === S.deviceId || meta.ts <= (S.sync.chrome.seenTs || 0)) return false;
-  const snap = await unpackFromChromeSync(all);
-  if (!snap) return false;
-  await applyRemote(snap, BROWSER_SYNC);
-  // snap.ts birleştirmede yerel saate göre sınırlanır (saati ileride bir cihazın özeti sonrakileri gölgelemesin).
-  Object.assign(S.sync.chrome, { seenTs: Math.min(meta.ts, snap.ts || meta.ts), lastPull: Date.now() });
+  if (!meta || meta.device === S.deviceId || wasSeen(st, meta)) return false;
+  let snap;
+  try {
+    snap = await unpackFromChromeSync(all);
+  } catch {
+    return unreadableCopy(st, BROWSER_SYNC, snapshotId(meta) || 'meta', pushing);
+  }
+  if (!snap) return false; // parçası eksik: yazım sürüyor olabilir
+  if (typeof snap !== 'object') return unreadableCopy(st, BROWSER_SYNC, snapshotId(meta) || 'meta', pushing);
+  await takeRemote(st, snap, snapshotId(meta), BROWSER_SYNC, pushing);
+  // snap.ts birleştirmede yerel saate göre sınırlanır (eski sürümün okuduğu alan).
+  st.seenTs = Math.min(meta.ts, snap.ts || meta.ts);
   return true;
 }
 
 async function chromePush() {
-  await chromePull();
+  await chromePull(true);
   const { items, count, bytes, ts } = await packForChromeSync(await localSyncState());
   const stale = Object.keys(await chrome.storage.sync.get(null)).filter((k) => k.startsWith(SYNC_PREFIX) && !(k in items));
   await chrome.storage.sync.set(items); // tek yazma işlemi
   if (stale.length) await chrome.storage.sync.remove(stale);
-  Object.assign(S.sync.chrome, { lastPush: Date.now(), seenTs: ts, count, bytes, error: null });
+  Object.assign(S.sync.chrome, { lastPush: Date.now(), seenTs: ts, sent: ts, seen: seenWith(S.sync.chrome), count, bytes, error: null, bad: null });
   log('ok', 'log.syncPushed', { target: BROWSER_SYNC, n: count });
 }
 
@@ -1775,6 +1836,7 @@ chrome.storage.onChanged.addListener(async (changes, area) => {
     if (!syncTargets().chrome) return;
     try {
       await chromePull();
+      S.sync.chrome.error = null; // başarılı alma, önceki hatayı durumdan kaldırır
     } catch (e) {
       S.sync.chrome.error = e.message;
     }
@@ -1815,27 +1877,36 @@ async function getDriveToken(force = false, interactive = false) {
 
 const drive = createDriveClient({ getToken: (force) => getDriveToken(force) });
 
-async function drivePull() {
+async function drivePull(pushing = false) {
   healStamps();
-  S.sync.drive.lastCheck = Date.now(); // deneme anı: başarısız yoklama da her uyanışta yinelenmesin
-  const f = await drive.read();
+  const st = S.sync.drive;
+  st.lastCheck = Date.now(); // deneme anı: başarısız yoklama da her uyanışta yinelenmesin
+  let f;
+  try {
+    f = await drive.read();
+  } catch (e) {
+    if (!e.unreadable) throw e;
+    st.fileId = e.fileId; // gönderim aynı dosyanın üzerine yazar
+    return unreadableCopy(st, 'Google Drive', `${e.fileId}@${e.modifiedTime}`, pushing);
+  }
   if (!f) {
-    S.sync.drive.fileId = null; // dosya uzaktan silinmiş: eski kimlik bir daha kullanılmasın
+    st.fileId = null; // dosya uzaktan silinmiş: eski kimlik bir daha kullanılmasın
     return false;
   }
-  S.sync.drive.fileId = f.id;
+  st.fileId = f.id;
   const snap = f.data;
-  if (!snap || snap.device === S.deviceId || snap.ts <= (S.sync.drive.seenTs || 0)) return false;
-  await applyRemote(snap, 'Google Drive');
-  Object.assign(S.sync.drive, { seenTs: snap.ts, lastPull: Date.now() });
+  if (!snap || snap.device === S.deviceId || wasSeen(st, snap)) return false;
+  const id = snapshotId(snap);
+  await takeRemote(st, snap, id, 'Google Drive', pushing);
+  st.seenTs = snap.ts;
   return true;
 }
 
 async function drivePush() {
-  await drivePull();
+  await drivePull(true);
   const snap = buildSnapshot(await localSyncState(), DRIVE_MAX_PROXIES);
   S.sync.drive.fileId = await drive.write(snap, S.sync.drive.fileId);
-  Object.assign(S.sync.drive, { lastPush: Date.now(), seenTs: snap.ts, count: snap.proxies.length, error: null });
+  Object.assign(S.sync.drive, { lastPush: Date.now(), seenTs: snap.ts, sent: snap.ts, seen: seenWith(S.sync.drive), count: snap.proxies.length, error: null, bad: null });
   log('ok', 'log.syncPushed', { target: 'Google Drive', n: snap.proxies.length });
 }
 
@@ -1869,6 +1940,9 @@ async function doSync(kind) {
     ['drive', kind === 'push' ? drivePush : drivePull, 'Google Drive'],
   ];
   let retry = false;
+  let failed = false;
+  let offline = false;
+  const wanted = pushWanted;
   const awake = keepAwake();
   try {
     for (const [key, fn, label] of steps) {
@@ -1877,18 +1951,24 @@ async function doSync(kind) {
         await fn();
         Object.assign(S.sync[key], { error: null, retries: 0 });
       } catch (e) {
+        failed = true;
         S.sync[key].error = e.message;
         log('err', 'log.syncFail', { target: label, err: errParam(e) });
+        if (kind !== 'push' || !netError(e)) continue;
         // Ağ hatasıyla düşen gönderim 10 dakika sonra yeniden denenir (üst üste en çok 3 kez).
-        if (kind === 'push' && netError(e) && (S.sync[key].retries = (S.sync[key].retries || 0) + 1) <= 3) retry = true;
+        offline = true;
+        if ((S.sync[key].retries = (S.sync[key].retries || 0) + 1) <= 3) retry = true;
       }
     }
+    // Ağ hatasıyla düşen ya da sürerken yeni değişiklik gelen gönderim "bekliyor" kalır.
+    if (kind === 'push') S.pushPending = offline || wanted !== pushWanted;
   } finally {
     awake();
     await saveSyncState();
     flush();
   }
   if (retry) chrome.alarms.create('syncPush', { when: Date.now() + 10 * 60000 });
+  else if (kind === 'pull' && !failed) await resumePush();
 }
 
 const syncPushAll = () => runSync('push');
@@ -1909,7 +1989,7 @@ function removeIds(ids) {
       S.active = { ...S.active, enabled: false, id: null };
     }
   }
-  saveActive();
+  stashActive();
   applyProxy();
   scheduleSave();
   scheduleFlush();
@@ -1917,7 +1997,7 @@ function removeIds(ids) {
 }
 
 // Kaynağın cihazda kalan alanları: indirme istatistikleri ve süren indirmenin geçici sayaçları (stat).
-const SOURCE_STATS = ['lastFetch', 'lastCount', 'lastNew', 'lastRemoved', 'error', 'failed', 'stat'];
+const SOURCE_STATS = ['lastFetch', 'lastCount', 'lastNew', 'lastRemoved', 'lastFull', 'listCount', 'error', 'failed', 'stat'];
 // Elden geldiğince yapılan ağ adımı (bağlantı kaldırılırken): en çok ms kadar beklenir, hatası yok sayılır.
 const tryFor = (p, ms) => Promise.race([p.catch(() => {}), sleep(ms)]);
 
@@ -1957,7 +2037,12 @@ const handlers = {
     for (const c of pickBest(tried).slice(0, 4)) {
       tried.add(c.id);
       if (!S.proxies.has(c.id)) continue; // önceki aday denenirken silinmiş
-      const rc = await connect(c.id);
+      // Kaydı yazılamayan geçiş hata fırlatır: aday denemek bırakılır, kullanıcının seçtiği proxy geri konur.
+      const rc = await connect(c.id).catch((e) => (e.unsaved ? { save: e } : Promise.reject(e)));
+      if (rc.save) {
+        log('err', 'log.jobError', { label: 'active', err: errParam(rc.save) });
+        break;
+      }
       if (rc.superseded) return rc;
       if (rc.ok) {
         log('info', 'log.autoSwitch', { from: fmt(S.proxies.get(id) || { host: '?', port: '' }), to: fmt(c) });
@@ -2155,7 +2240,9 @@ const handlers = {
     try {
       token = await getDriveToken(true, true);
     } catch (e) {
-      // Drive izni verilmeden geçildiyse bağlı sayma; kullanıcı yeniden bağlanıp kutuyu işaretlemeli.
+      // Drive izni verilmeden geçildiyse bağlı sayma; kullanıcı yeniden bağlanıp kutuyu işaretlemeli. Kapatılan
+      // pencere (ya da başka bir hata) çalışan bağlantıyı düşürmez.
+      if (S.sync.drive.connected && e.message !== 'e.driveScopeMissing') throw e;
       S.sync.drive = { ...S.sync.drive, connected: false, error: e.message };
       await saveSyncState();
       flush();
@@ -2163,7 +2250,7 @@ const handlers = {
     }
     const email = await fetchEmail(token).catch(() => '');
     // Başka bir Google hesabına geçildiyse önceki hesabın dosya kimliği ve zamanları bu hesap için geçersizdir.
-    const other = email !== (S.sync.drive.email || '') ? { fileId: null, seenTs: 0, lastPush: 0, lastPull: 0 } : {};
+    const other = email !== (S.sync.drive.email || '') ? { fileId: null, seenTs: 0, seen: [], sent: 0, lastPush: 0, lastPull: 0 } : {};
     S.sync.drive = { ...S.sync.drive, ...other, connected: true, email, error: null };
     await saveSyncState();
     log('ok', 'log.driveConnected', { email: email || '?' });

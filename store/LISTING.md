@@ -229,7 +229,7 @@ Network requests: proxy list sites chosen by the user, httpbin.org and *.cloudfl
 
 Optional "privacy" permission: requested only when the user turns on WebRTC protection; while the proxy is on, privacy.network.webRTCIPHandlingPolicy is set to "disable_non_proxied_udp" and cleared again when the proxy is turned off. No remote code, no analytics; extension pages run under a content security policy with script-src 'self'.
 
-Data collection: required "none"; optional "authenticationInfo" is requested only for credential sync, which the user has to turn on (it is off on new installs) — without the permission, usernames, passwords and "My proxies" list addresses are never written to sync.
+Data collection: required "none"; optional "authenticationInfo" is requested only for credential sync, which the user has to turn on (it is off on new installs) — without the permission, usernames, passwords and "My proxies" list addresses are never written to sync, and neither are the proxies those lists download (favorites excepted).
 
 Source code: https://github.com/Halil-KAPLAN/ProxyScout (GPL-3.0)
 ```

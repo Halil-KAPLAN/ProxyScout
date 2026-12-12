@@ -119,7 +119,8 @@ Bir tarayıcıda oluşturduğunuz liste diğer tarayıcılarınızda da görün�
 ve ayarlar taşınır; diğer ölü ve test edilmemiş proxy'ler taşınmaz. Kendi proxy'lerinizin kullanıcı
 adı/şifresi ve **Benim proxy'lerim** liste adresleri yalnızca kimlik bilgisi senkronunu da açarsanız
 taşınır (**Kendi proxy'lerimin kullanıcı adı / şifresini ve Benim proxy'lerim liste adreslerini de
-senkronla**). Bu seçenek cihaza özeldir ve yeni kurulumlarda kapalıdır (seçenek gelmeden önce senkrona
+senkronla**); kapalıyken bu listelerin indirdiği proxy'ler de (favoriler dışında) cihazda kalır. Bu
+seçenek cihaza özeldir ve yeni kurulumlarda kapalıdır (seçenek gelmeden önce senkrona
 yazmış bir kurulumda açık kalır); Firefox ayrıca "kimlik doğrulama bilgisi" veri iznini ister. Seçeneği
 kapatınca bu bilgiler tarayıcının yazdığı bir sonraki kopyaya girmez; daha önce almış olan
 tarayıcılarda kalır. Üç ayar daha cihazda kalır, senkronlanmaz: tarayıcı senkronu anahtarı, WebRTC

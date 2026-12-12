@@ -16,9 +16,10 @@ const CODE_STATUS = { a: 'alive', d: 'dead', n: 'new' };
 
 // Özet başka bir cihazdan / Drive'dan gelir; boyutuna güvenilmez.
 const MAX_ROWS = 10000; // bir özetten işlenen proxy satırı
-const MAX_SOURCES = 1000; // bir özetten işlenen kaynak
+const MAX_SOURCES = 1000; // bir özetten işlenen kaynak; cihazda tutulan kullanıcı kaynağı
 const MAX_TOMBSTONES = 200; // saklanan silme kaydı (en yenileri)
 const MAX_BYTES = 8 * 1024 * 1024; // açılmış özetin boyutu
+const MAX_ACKS = 32; // onay haritasındaki cihaz (en yenileri)
 
 // Gelen her damga en çok bu kadar ileride sayılır (pay: küçük saat farkları ve dakikaya yuvarlama); yoksa saati
 // ileride bir cihazın damgası yerelde kalıcı olur, o tarihe dek hiçbir değişiklik üstün gelemezdi.
@@ -29,6 +30,8 @@ const stamp = (v, max) => (Number.isFinite(v) && v > 0 ? Math.min(v, max) : 0);
 export const clampTs = (ts, now = Date.now()) => stamp(ts, now + FUTURE_MS);
 
 const isObj = (o) => !!o && typeof o === 'object' && !Array.isArray(o);
+// Özetin kimliği (cihaz@an): hangi özetin birleştirildiği bununla hatırlanır. Alanları geçersizse null.
+export const snapshotId = (o) => (isObj(o) && typeof o.device === 'string' && Number.isFinite(o.ts) ? `${o.device.slice(0, 64)}@${o.ts}` : null);
 // Haritadaki damga: yalnızca nesnenin kendi anahtarı sayılır (prototipten gelen "constructor" vb. değil).
 const tsOf = (map, k, max = Infinity) => (Object.hasOwn(map, k) ? stamp(map[k], max) : 0);
 
@@ -41,15 +44,17 @@ export function snapshotCandidates(proxies) {
     .sort((a, b) => priority(a) - priority(b) || score(a) - score(b));
 }
 
-// Proxy → kısa dizi. Zamanlar dakika cinsinden (boyut için).
-// creds = false: kullanıcı adı/şifre yazılmaz.
+// Proxy → kısa dizi. Zamanlar dakika cinsinden (boyut için). Test anı aşağı yuvarlanır: yukarı yuvarlanan eski
+// sonuç başka cihazdaki daha yeni sonucun yerini alırdı. creds = false: kullanıcı adı/şifre yazılmaz.
 function packProxy(p, creds = true) {
-  const min = (t) => (t ? Math.round(t / 60000) : 0);
+  const min = (t) => (t ? Math.floor(t / 60000) : 0);
+  // İşaret damgası kesirli dakikadır (60 ms adım): aynı dakikadaki ikinci değişiklik de ulaşsın.
+  const fine = (t) => (t ? Math.floor(t / 60) / 1000 : 0);
   const row = [
     TYPE_CODE[p.type] || 'h', p.host, p.port, STATUS_CODE[p.status] || 'n', ANON_CODE[p.anon] || '',
     p.ssl === true ? 1 : p.ssl === false ? 0 : -1, p.sslMs ?? -1, p.latency ?? -1,
     p.country || '', p.city || '', min(p.lastCheck), p.ok || 0, p.fail || 0,
-    (p.fav ? 1 : 0) | (p.mine ? 2 : 0), min(p.flagTs), p.source || '',
+    (p.fav ? 1 : 0) | (p.mine ? 2 : 0), fine(p.flagTs), p.source || '',
   ];
   // Kimlik bilgisinin son değiştiği an da gider (değişen şifre eskisinin yerini alabilsin). Yuvarlanmaz: aynı
   // dakikadaki ikinci değişiklik de ulaşsın, yukarı yuvarlanan eski damga yeni şifreyi ezmesin.
@@ -59,6 +64,8 @@ function packProxy(p, creds = true) {
 
 // Senkron verisi başka bir cihazdan / Drive'dan gelir: eklentiye alınmadan önce her alan doğrulanır.
 const num = (v) => (Number.isFinite(v) ? v : -1);
+// İşaret alanı bit dizisidir: geçerli değilse hiçbir işaret yok sayılır (-1'in bütün bitleri açıktır).
+const bits = (v) => (Number.isInteger(v) && v >= 0 ? v : 0);
 const str = (v, max) => (typeof v === 'string' ? v.slice(0, max) : '');
 // Kod → değer. Yalnızca tablonun kendi anahtarı geçerlidir: "constructor" gibi prototipten gelen bir ad da tabloda
 // "var" görünür ve türü metin olmayan bir proxy üretirdi (liste ekranı açılmaz, test işi yarıda kesilirdi).
@@ -71,7 +78,8 @@ function unpackProxy(r, max) {
   const type = code(CODE_TYPE, t);
   if (!type || typeof host !== 'string' || !validProxyHost(host.toLowerCase()) || !Number.isInteger(port) || port < 1 || port > 65535) return null;
   // Kullanıcının eklemediği ve favorilemediği kayıt yalnızca internetten erişilen bir IPv4 adresi olabilir (indirmedeki kural).
-  if (!(num(flags) & 3) && !isPublicIPv4(host)) return null;
+  const fl = bits(flags);
+  if (!(fl & 3) && !isPublicIPv4(host)) return null;
   const p = {
     id: `${type}://${host}:${port}`, type, host, port,
     status: code(CODE_STATUS, st) || 'new', anon: code(CODE_ANON, an),
@@ -80,7 +88,7 @@ function unpackProxy(r, max) {
     country: typeof country === 'string' && /^[A-Z]{2}$/.test(country) ? country : undefined,
     city: str(city, 80) || undefined,
     lastCheck: stamp(num(lc) * 60000, max), ok: Math.max(0, num(ok)), fail: Math.max(0, num(fail)),
-    fav: !!(num(flags) & 1), mine: !!(num(flags) & 2), flagTs: stamp(num(fts) * 60000, max),
+    fav: !!(fl & 1), mine: !!(fl & 2), flagTs: stamp(Math.round(num(fts) * 60000), max),
     source: str(source, 40) || 'sync',
   };
   if (typeof user === 'string' && user) {
@@ -94,7 +102,7 @@ function unpackProxy(r, max) {
 
 // Kaynağın cihaza özgü alanları (indirme istatistikleri, süren indirmenin sayaçları): senkrona girmez,
 // uzaktan gelen kaynak yerelin yerini alırken korunur.
-const SOURCE_STATS = ['lastFetch', 'lastCount', 'lastNew', 'lastRemoved', 'error', 'failed', 'stat'];
+const SOURCE_STATS = ['lastFetch', 'lastCount', 'lastNew', 'lastRemoved', 'lastFull', 'listCount', 'error', 'failed', 'stat'];
 
 const TYPES = ['http', 'socks4', 'socks5', 'auto'];
 // Kimlik, damga haritalarında anahtar olur: harf ya da rakamla başlamalıdır ("__proto__" olamaz).
@@ -151,18 +159,22 @@ const tombList = (m) => [...m].sort((a, b) => b[1] - a[1]).slice(0, MAX_TOMBSTON
 
 // state: { proxies, settings, settingsTs, sources, sourcesTs, device } ve isteğe bağlı keyTs, srcTs, srcDel, creds.
 // creds = false: kullanıcı adı/şifreler ve "Benim proxy'lerim" kaynakları yazılmaz. Eski sürüm yalnızca *Ts'ye bakar.
-export function buildSnapshot({ proxies, settings, settingsTs, sources, sourcesTs, device, keyTs, srcTs, srcDel, creds = true }, maxProxies) {
-  const list = snapshotCandidates(proxies).slice(0, maxProxies);
+export function buildSnapshot({ proxies, settings, settingsTs, sources, sourcesTs, device, keyTs, srcTs, srcDel, acks, creds = true }, maxProxies) {
   const s = { ...settings };
   for (const k of LOCAL_ONLY_SETTINGS) delete s[k];
   // Varsayılan kaynaklar için yalnızca seçimler; kullanıcı kaynakları bilinen alanlarıyla.
   const all = sources.map(cleanSource).filter(Boolean);
   const src = creds ? all : all.filter((x) => !x.mine);
+  // Özete yazılmayan listenin kayıtları da yazılmaz (favoriler dışında): kaynağı gitmeyen kayıt diğer cihazda
+  // sahipsiz kalır, listeden çıktıktan sonra da oradan geri dönerdi.
+  const unsent = new Set(all.filter((x) => !src.includes(x)).map((x) => x.id));
+  const list = snapshotCandidates(proxies).filter((p) => p.fav || !unsent.has(p.source)).slice(0, maxProxies);
   const pick = (map, keys) => Object.fromEntries(keys.filter((k) => tsOf(map, k)).map((k) => [k, map[k]]));
   const kts = isObj(keyTs) ? pick(keyTs, Object.keys(s)) : null;
   const sts = isObj(srcTs) ? pick(srcTs, src.map((x) => x.id)) : null;
   const dels = Array.isArray(srcDel) ? tombList(tombstones(srcDel)) : null;
   const top = (base, ...ts) => Math.max(stamp(base, Infinity), ...ts);
+  const known = mergeAcks(acks, {}, Infinity);
   return {
     v: SNAPSHOT_VERSION,
     ts: Date.now(),
@@ -177,14 +189,31 @@ export function buildSnapshot({ proxies, settings, settingsTs, sources, sourcesT
     sourcesTs: src.length < all.length ? 0 : top(sourcesTs, ...Object.values(sts || {}), ...(dels || []).map((d) => d[1])),
     ...(sts && { srcTs: sts }),
     ...(dels && { srcDel: dels }),
+    ...(Object.keys(known).length && { acks: known }),
     proxies: list.map((p) => packProxy(p, creds)),
   };
 }
 
+// Onay haritası: bu durumda birleştirilmiş özetlerin cihaz başına en yeni anı (dolaylı alınanlar dahil). Özetle
+// gider; alan cihaz, kendi son gönderiminin özeti yazan cihaza ulaşıp ulaşmadığını buradan anlar.
+function mergeAcks(mine, snap, max) {
+  const all = new Map();
+  const put = (k, v) => typeof k === 'string' && SOURCE_ID.test(k) && stamp(v, max) > (all.get(k) || 0) && all.set(k, stamp(v, max));
+  for (const m of [mine, snap.acks]) if (isObj(m)) for (const k of Object.keys(m).slice(0, MAX_ACKS * 2)) put(k, m[k]);
+  put(snap.device, snap.ts);
+  return Object.fromEntries([...all].sort((a, b) => b[1] - a[1]).slice(0, MAX_ACKS));
+}
+
+// Dolu haritada (en yeni MAX_ACKS cihaz) eksik anahtar bir şey söylemez: çok cihazlı hesapta herkes sırayla
+// haritadan düşüp yeniden göndermesin.
+const acked = (acks, device) => (Object.hasOwn(acks, device) || Object.keys(acks).length < MAX_ACKS ? tsOf(acks, device) : Infinity);
+// Özeti yazan cihaz, bu cihazın sent anındaki gönderimini almamış mı? Harita taşımayan (eski sürüm) özette bilinmez.
+export const lacksPush = (snap, device, sent) => sent > 0 && isObj(snap?.acks) && acked(snap.acks, device) < sent;
+
 /**
  * Saati bir süre ileride kalmış cihazın kendi damgalarını şimdiye çeker: yoksa saat düzelince de her birleştirmeyi
  * kazanır, "son gönderim / yoklama" anı ileride kaldığı için senkronu da durur.
- * @param {object} local mergeSnapshot'taki local; isteğe bağlı status: senkron durum nesneleri ({ seenTs, lastPush… }).
+ * @param {object} local mergeSnapshot'taki local; isteğe bağlı status: senkron durum nesneleri ({ seenTs, lastPush… }), acks.
  * @param {number} [now]
  * @returns {{ ids: string[], meta: boolean }} Damgası değişen proxy'ler; başka bir damga değişti mi.
  */
@@ -195,9 +224,11 @@ export function clampLocalStamps(local, now = Date.now()) {
   for (const m of [local.keyTs, local.srcTs]) if (isObj(m)) for (const k of Object.keys(m)) meta = fix(m, k) || meta;
   for (const d of Array.isArray(local.srcDel) ? local.srcDel : []) if (Array.isArray(d)) meta = fix(d, 1) || meta;
   for (const k of ['settingsTs', 'sourcesTs']) meta = fix(local, k) || meta;
+  // İlerideki onay silinir: bu cihazın almadığı bir gönderimi "alındı" gösterip yeniden gönderilmesini engellerdi.
+  if (isObj(local.acks)) for (const k of Object.keys(local.acks)) if (local.acks[k] > max) meta = delete local.acks[k];
   // Görülen özet anı sıfırlanır: ileride kalırsa diğer cihazların özetleri "eski" sayılıp hiç alınmaz.
   for (const s of Array.isArray(local.status) ? local.status : []) {
-    if (isObj(s)) for (const k of ['seenTs', 'lastPush', 'lastPull', 'lastCheck']) meta = fix(s, k, k === 'seenTs' ? 0 : now) || meta;
+    if (isObj(s)) for (const k of ['seenTs', 'lastPush', 'lastPull', 'lastCheck', 'sent', 'healAt']) meta = fix(s, k, k === 'seenTs' ? 0 : now) || meta;
   }
   const ids = [];
   for (const p of local.proxies.values()) {
@@ -212,24 +243,29 @@ const TEST_FIELDS = ['status', 'anon', 'ssl', 'sslMs', 'latency', 'lastCheck', '
 
 /**
  * Uzak özeti yerel duruma uygular; değişen nesneler ve damgalar local üzerinde güncellenir (çağıran geri almalıdır).
- * @param {object} local { proxies: Map, settings, settingsTs, keyTs, sources, sourcesTs, srcTs, srcDel }
+ * @param {object} local { proxies: Map, settings, settingsTs, keyTs, sources, sourcesTs, srcTs, srcDel, acks }
  * @param {object} snap Uzak özet; kendi anı (ts) da yerinde sınırlanır (çağıran onu "görüldü" işareti olarak saklar).
  * @param {{ now?: number, maxProxies?: number }} [opts] now: sınama için saat.
  * @returns {{ added, updated, healed, settings: boolean, sources: boolean }} healed: yalnızca damgası düzeltilen proxy'ler.
  */
 export function mergeSnapshot(local, snap, opts) {
   const res = { added: [], updated: [], healed: [], settings: false, sources: false };
-  if (!snap || snap.v !== SNAPSHOT_VERSION) return res;
+  if (!isObj(snap) || snap.v !== SNAPSHOT_VERSION) return res;
   const now = opts?.now ?? Date.now();
   const max = now + FUTURE_MS;
-  if (snap.ts > max) snap.ts = max;
+  snap.ts = stamp(snap.ts, max);
   res.healed = clampLocalStamps(local, now).ids;
+  const acks = mergeAcks(local.acks, snap, max);
+  if (Object.keys(acks).length) local.acks = acks;
+  // Bu cihazın eksiksiz indirdiği "Benim proxy'lerim" listesinden eski kayıt eklenmez: listede olsaydı burada da
+  // olurdu (diğer cihazın henüz yenilemediği liste, buradan çıkarılan adresleri geri getirirdi).
+  const lists = new Map((Array.isArray(local.sources) ? local.sources : []).filter((s) => s?.custom && s.mine && s.lastFull > 0).map((s) => [s.id, s.lastFull]));
   for (const row of Array.isArray(snap.proxies) ? snap.proxies.slice(0, MAX_ROWS) : []) {
     const r = unpackProxy(row, max);
     if (!r) continue; // geçersiz satır
     const l = local.proxies.get(r.id);
     if (!l) {
-      if (local.proxies.size >= (opts?.maxProxies ?? Infinity)) continue;
+      if ((!r.fav && r.flagTs <= (lists.get(r.source) ?? -1)) || local.proxies.size >= (opts?.maxProxies ?? Infinity)) continue;
       local.proxies.set(r.id, { ...r, added: now, streak: 0 });
       res.added.push(r.id);
       continue;
@@ -303,6 +339,7 @@ function mergeSources(local, snap, max, res) {
   const rdels = tombstones(snap.srcDel, max);
   const list = Array.isArray(local.sources) ? local.sources : [];
   const byId = new Map(list.map((s) => [s.id, s]));
+  const customs = list.filter((s) => s.custom).length;
   const fresh = [];
   const swap = new Map();
   const gone = new Set();
@@ -323,6 +360,7 @@ function mergeSources(local, snap, max, res) {
       if (!ls) {
         // Burada silinmiş kaynak, silindikten sonra değiştirilmediyse geri gelmez.
         if (dels.has(rs.id) && dels.get(rs.id) >= t) continue;
+        if (customs + fresh.length >= MAX_SOURCES) continue; // toplam da sınırlıdır: her özet bin kaynak ekleyemez
         fresh.push(rs);
         if (t) srcTs[rs.id] = t;
         top = Math.max(top, t);

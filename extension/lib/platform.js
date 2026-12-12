@@ -45,19 +45,19 @@ export const authRedirectUrl = () => chrome.identity?.getRedirectURL?.() || `htt
 export const CREDS_PERMISSION = { data_collection: ['authenticationInfo'] };
 
 // Firefox'un veri toplama izinlerini bilip bilmediği (Firefox 140+). Bilmiyorsa (eski sürüm) ya da tarayıcı
-// Chrome/Edge ise şifreler eskisi gibi senkronlanır.
+// Chrome/Edge ise şifreler eskisi gibi senkronlanır. Sorulamadıysa null: izin verilmiş sayılmaz.
 async function supportsDataCollection() {
   if (!IS_FIREFOX) return false;
   try {
     const all = await browser.permissions.getAll();
     return 'data_collection' in all;
   } catch {
-    return false;
+    return null;
   }
 }
 
 export async function credsSyncAllowed() {
-  if (!(await supportsDataCollection())) return true;
+  if ((await supportsDataCollection()) === false) return true;
   try {
     return await browser.permissions.contains(CREDS_PERMISSION);
   } catch {
@@ -69,5 +69,5 @@ export async function credsSyncAllowed() {
 // Firefox izin penceresini yalnızca kullanıcı etkileşimi sürerken açar.
 export function requestCredsSync() {
   if (!IS_FIREFOX) return Promise.resolve(true);
-  return browser.permissions.request(CREDS_PERMISSION).catch(async () => !(await supportsDataCollection()));
+  return browser.permissions.request(CREDS_PERMISSION).catch(async () => (await supportsDataCollection()) === false);
 }

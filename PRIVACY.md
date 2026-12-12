@@ -55,11 +55,14 @@ hiçbir veriye erişmek için kullanılmaz.
   Edge'de Microsoft hesabınız, Firefox'ta Mozilla hesabınız (Firefox Sync). Tarayıcı bu veriyi yalnızca
   hesabınıza giriş yaptıysanız ve kendi senkronu açıksa hesabınıza yükler. Opera'da ve Android için
   Firefox'ta tarayıcı senkronu yoktur. Özet, onu yazan kurulumun rastgele bir kimliğini de taşır
-  (tarayıcı kendi kopyasını başkasınınkinden ayırabilsin diye). Senkronu kapattığınızda senkron
+  (tarayıcı kendi kopyasını başkasınınkinden ayırabilsin diye); ayrıca o kurulumun daha önce aldığı
+  diğer kurulumlarınızın rastgele kimliklerini ve aldığı kopyaların zamanını da taşır (iki tarayıcı
+  aynı anda yazdığında birinin değişikliği kaybolmasın diye). Senkronu kapattığınızda senkron
   alanındaki kopya silinir; senkronu hâlâ açık olan başka bir tarayıcınız kendi kopyasını yeniden yazar.
 - _Kullanıcı adları, şifreler ve liste adresleri_: Kendi eklediğiniz proxy'lerin kullanıcı adı/şifresi
   ve "Benim proxy'lerim" liste adresleri (adres, sağlayıcınızın erişim anahtarını içerebilir) yalnızca
-  kimlik bilgisi senkronunu da açarsanız senkrona yazılır. Bu seçenek cihaza özeldir ve yeni
+  kimlik bilgisi senkronunu da açarsanız senkrona yazılır; kapalıyken bu listelerin indirdiği proxy'ler
+  de (favorileriniz dışında) yazılmaz. Bu seçenek cihaza özeldir ve yeni
   kurulumlarda kapalıdır; bu sürümden önce senkrona yazmış kurulumlarda açık kalır ve Ayarlar'dan
   kapatılabilir. Kapattığınızda bu bilgiler tarayıcının yazdığı bir sonraki kopyaya girmez; daha önce
   almış olan tarayıcılarda kalır. Firefox ayrıca isteğe bağlı "kimlik doğrulama bilgisi" veri iznini
@@ -138,11 +141,14 @@ when the proxy is turned off. The permission is not used to access any other dat
   Chrome, your Microsoft account in Edge, your Mozilla account in Firefox (Firefox Sync). The browser
   uploads it only if you are signed in and the browser's own sync is on. Opera and Firefox for Android
   have no browser sync. The summary also carries a random ID of the installation that wrote it (so
-  that a browser can tell its own copy from another's). Turning sync off deletes the copy in the sync
+  that a browser can tell its own copy from another's), and the random IDs of your other installations
+  whose copies it has already taken in, with the time of each copy (so that a change is not lost when
+  two browsers write at the same moment). Turning sync off deletes the copy in the sync
   storage; another browser of yours that still has sync on writes its own copy again.
 - _Usernames, passwords and list addresses_: the usernames/passwords of proxies you added and the
   addresses of your "My proxies" lists (an address can contain your provider's access key) are written
-  to sync only if you also turn on credential sync. That option is set per device and is off on new
+  to sync only if you also turn on credential sync; while it is off, the proxies those lists download
+  are left out as well (except your favorites). That option is set per device and is off on new
   installs; installs that had already written a synced copy before this version keep it on and can
   turn it off in Settings. After you turn it off, this information is left out of the next copy the
   browser writes; browsers that already received it keep it. Firefox additionally asks for its

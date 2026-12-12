@@ -136,7 +136,9 @@ The returned `b`:
     ifconfig.me, `*.cloudflareaccess.com` (`/cdn-cgi/trace`), www.wikipedia.org; every other address
     answers 200 "ok".
 - **API failures and delays:** `b.apiFail['alarms.create'] = 'message'` (matches by prefix; delete it
-  to heal), `b.apiDelay['storage.local.get'] = 200`.
+  to heal), `b.apiDelay['storage.local.get'] = 200`. A function instead of a message decides per
+  call: `b.apiFail['storage.local.set'] = (keys) => keys === 'active' && 'IO error'` fails only the
+  write of that key (a storage write passes its keys, joined with commas).
 - **Another background file** (for example a copy with a fix undone): the `PROXYSCOUT_BG` environment
   variable or the `background` option gives its path; the `./lib/…` imports of the copy are resolved
   from the real `extension/` folder.
@@ -301,7 +303,9 @@ ranges and no octets written with leading zeros. Records with such addresses tha
 took from a list are removed at start-up (logged); the user's own proxies, favorites and the connected
 proxy stay. A "My proxies" list is read like Import (host names,
 credentials and private addresses are allowed); when it was downloaded completely, proxies that left
-it are removed, except favorites and the connected proxy, and unless the list shrank to less than half.
+it are removed, except favorites and the connected proxy. A list under half the size of its previous
+complete download removes nothing that time (the provider may have answered incompletely); when the
+next download says the same, the shrink is taken as real.
 While connected, downloads go through the active proxy, but the hosts of "My proxies" list addresses
 are requested directly (`direct` in the routing decision) while the lists are being downloaded; the
 rule is removed as soon as the download phase ends. On Chrome, Edge and Opera it is per host and for
@@ -331,40 +335,60 @@ change delivered by browser sync starts a pull.
   `chrome.storage.sync`), Google Drive at most 5,000. For built-in sources only the choices (on/off,
   types) are carried, for custom sources their definition. Usernames/passwords and "My proxies" list
   sources are included only while credential sync (`syncCreds`) is on and, on Firefox, the
-  "authentication information" data permission is granted. `syncCreds` is off for new installs; an
+  "authentication information" data permission is granted. While a list is not sent, the proxies it
+  downloaded are not sent either (favorites excepted): they would arrive without their list and
+  could never be cleaned up there. `syncCreds` is off for new installs; an
   install upgraded from 1.2.7 gets it on if it had already written a synced copy, so that its other
   devices do not lose their credentials, and off otherwise.
 - Four settings are device-local (`LOCAL_ONLY_SETTINGS` in `lib/settings.js`): `syncChrome` (the
   browser-sync switch), `syncCreds`, `webrtcProtect` and `driveClientId`. They are never written to a
   snapshot and never taken from one. The snapshot also carries a random ID of the installation that
-  wrote it, so that a device can skip its own snapshot.
+  wrote it, so that a device can skip its own snapshot, and an ack map (`acks`): for every device
+  whose snapshot the writer has merged, directly or through a third device, the time of the newest
+  one (the 32 newest devices). A device that reads a snapshot which does not acknowledge its own last
+  push (`sent`) knows that the push was overwritten before it was merged (two devices wrote at the
+  same moment) and pushes the merged state once more. Snapshots of older versions carry no map and
+  never cause that; neither does a full map that does not name the device.
 - It is written in one go, about a minute after a job (download or test) finishes or after a manual
-  change, and not earlier than two minutes after the previous write. Newer remote data is fetched and
+  change, and not earlier than two minutes after the previous write. That a change is waiting is
+  saved with the sync status (`pending`): if the alarm is lost (Firefox drops alarms when it closes;
+  the three retries after a network error are used up), it is created again at start-up and after
+  the next pull that succeeds. Newer remote data is fetched and
   merged first, "last writer wins" item by item: a proxy's test result, its favorite / My proxies flags
   and its credentials each have their own timestamp; every setting has its own; a built-in source has
   one for its choices; custom sources are merged as a union, each with its own timestamp, and a
   deleted one leaves a tombstone (the 200 newest are kept) so that another device does not bring it
-  back, unless it was edited there after the deletion. Deletions of proxies are not synced. What
+  back, unless it was edited there after the deletion. Deletions of proxies are not synced, with one
+  exception: a "My proxies" row older than this device's last complete download of its list
+  (`lastFull` of the source) is not added back, so an address the provider removed does not return
+  from another device (a favorite still is added). What
   arrives is validated before it is used: settings pass the same checks as the settings form
   (`sanitizeSettings` / `cleanSetting` in `lib/settings.js`), sources are reduced to their known fields
-  (`cleanSource`), malformed proxy rows are dropped.
+  (`cleanSource`), malformed proxy rows are dropped. Test times travel as whole minutes, rounded
+  down, so a copy never looks newer than the result it came from; flag times keep a resolution of
+  60 ms, so two changes within a minute keep their order.
 - A timestamp from the future (a device with a wrong clock) is counted as at most five minutes ahead of
   the receiving device's clock, at every merge. That keeps a far-future timestamp from being stored on
   the other devices; the device with the wrong clock keeps winning for as long as its clock is ahead.
   Once its clock is right again, its own timestamps that lie more than five minutes ahead are pulled
   back to the present (`clampLocalStamps`: at start, before every pull and in every merge), together
   with the "last push / last check / seen" marks of the sync status, which would otherwise stop its
-  pushes and pulls until that date.
+  pushes and pulls until that date. Acks from the future are dropped.
 - Other devices pick up changes when their background script starts (only if the last check is more
   than 14 minutes old, because a Manifest V3 worker starts often), when browser sync delivers a change
   and with the `syncPull` alarm. Pushes and pulls run one after another on a single promise chain, so a
-  push is never dropped because a pull is running.
+  push is never dropped because a pull is running. A snapshot that was already merged is recognised
+  by its identity (device ID and time, the last eight per target in `seen`), not by its time alone: a
+  snapshot from a device whose clock runs behind is still merged, once. A copy that cannot be read
+  (damaged, mixed from two writes, larger than 8 MB) is not an error: it is logged once and the next
+  push writes over it; a device that only reads it writes its own copy, at most once in six hours.
 - Browser sync uses `chrome.storage.sync` (Chrome: Google account, Edge: Microsoft account, Firefox:
   Mozilla account; Opera and Firefox for Android have none) and is on by default; turning it off
   removes the snapshot from the sync storage. Google Drive uses the `drive.appdata` scope; access tokens
   last one hour and are renewed silently for the chosen account (`lib/drive.js`); disconnecting deletes
   the file (up to five files of that name) and revokes the token. Both steps are best effort: a failed
-  deletion is logged. A device that still syncs writes its own copy again at its next push (to Drive
+  deletion is logged. Every Drive request, its body included, is cut off after 25 seconds and then
+  counts as a network error, so one request without an answer cannot hold the queue. A device that still syncs writes its own copy again at its next push (to Drive
   as long as its sign-in is still valid).
 
 ## Configuring Google sign-in

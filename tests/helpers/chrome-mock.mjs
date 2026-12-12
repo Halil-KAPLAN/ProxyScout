@@ -260,8 +260,10 @@ function createBrowser(opts) {
       later(() => {
         let out, err;
         try {
+          // Hata metni ya da çağrının ayrıntısına bakan işlev (storage.*.set için yazılan anahtarlar).
           const f = hit(b.apiFail, label);
-          if (f) throw new Error(f);
+          const msg = typeof f === 'function' ? f(detail) : f;
+          if (msg) throw new Error(msg);
           out = effect();
         } catch (e) {
           err = e;
