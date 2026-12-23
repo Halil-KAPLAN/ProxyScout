@@ -18,6 +18,7 @@ const OWN_BG = `moz-extension://${EXT_ID}/_generated_background_page.html`;
 // Her başlatma taze bir modül ağacı ister (lib dosyaları durum tutar): background.js "?psmock=N" ile içe aktarılır
 // ve bu kanca aynı eki onun içe aktardığı her dosyaya taşır.
 const TAG = /[?&]psmock=(\d+)/;
+const sharedLibs = new Set(); // yalnızca background.js'i yeniden yüklenen örnekler (opts.sharedLibs)
 registerHooks({
   resolve(specifier, context, nextResolve) {
     const parent = context.parentURL || '';
@@ -26,7 +27,7 @@ registerHooks({
     // Kopya arka plan dosyasının göreli içe aktarmaları gerçek extension/ klasöründen çözülür.
     const moved = TAG.test(parent) && !parent.startsWith(EXT_URL) && /^\.{1,2}\//.test(specifier);
     const r = nextResolve(moved ? new URL(specifier, REAL_BG).href : specifier, context);
-    if (!r.url.startsWith('file:')) return r;
+    if (!r.url.startsWith('file:') || (sharedLibs.has(tag[1]) && !TAG.test(specifier))) return r;
     return { ...r, url: TAG.test(r.url) ? r.url : r.url + (r.url.includes('?') ? '&' : '?') + 'psmock=' + tag[1], format: 'module' };
   },
 });
@@ -358,6 +359,7 @@ function createBrowser(opts) {
     b.alarms.set(name, a);
     b.alarmLog.push({ t: clock.now, op: old ? 'replace' : 'create', name, at: when, gen: b.gen });
   };
+  for (const a of opts.alarms || []) b.alarms.set(a.name, { ...a, timer: later(() => alarmFire(a.name), a.scheduledTime - clock.now) });
   const alarmView = (a) => a && { name: a.name, scheduledTime: a.scheduledTime, ...(a.periodInMinutes && { periodInMinutes: a.periodInMinutes }) };
 
   // ---- proxy ayarı ve yönlendirme
@@ -531,6 +533,7 @@ function createBrowser(opts) {
     b.boots.push({ gen: b.gen, t: clock.now, reason });
     clock.busy++;
     try {
+      if (opts.sharedLibs) sharedLibs.add(String(instance + 1));
       await import(`${b.background}?psmock=${++instance}`);
     } finally {
       clock.busy--;

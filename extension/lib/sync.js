@@ -32,6 +32,8 @@ export const clampTs = (ts, now = Date.now()) => stamp(ts, now + FUTURE_MS);
 const isObj = (o) => !!o && typeof o === 'object' && !Array.isArray(o);
 // Özetin kimliği (cihaz@an): hangi özetin birleştirildiği bununla hatırlanır. Alanları geçersizse null.
 export const snapshotId = (o) => (isObj(o) && typeof o.device === 'string' && Number.isFinite(o.ts) ? `${o.device.slice(0, 64)}@${o.ts}` : null);
+// Bu sürümün okuyabildiği bir özet mi? Hesaptaki kopya bozuk ya da başka bir biçimde olabilir.
+export const isSnapshot = (o) => isObj(o) && o.v === SNAPSHOT_VERSION && snapshotId(o) !== null;
 // Haritadaki damga: yalnızca nesnenin kendi anahtarı sayılır (prototipten gelen "constructor" vb. değil).
 const tsOf = (map, k, max = Infinity) => (Object.hasOwn(map, k) ? stamp(map[k], max) : 0);
 
@@ -174,7 +176,8 @@ export function buildSnapshot({ proxies, settings, settingsTs, sources, sourcesT
   const sts = isObj(srcTs) ? pick(srcTs, src.map((x) => x.id)) : null;
   const dels = Array.isArray(srcDel) ? tombList(tombstones(srcDel)) : null;
   const top = (base, ...ts) => Math.max(stamp(base, Infinity), ...ts);
-  const known = mergeAcks(acks, {}, Infinity);
+  // Şifre ya da liste adresi dışarıda kaldıysa özet bunu söyler: onları paylaşan bir cihaz yeniden yazar.
+  const partial = !creds && (src.length < all.length || list.some((p) => p.user));
   return {
     v: SNAPSHOT_VERSION,
     ts: Date.now(),
@@ -189,7 +192,9 @@ export function buildSnapshot({ proxies, settings, settingsTs, sources, sourcesT
     sourcesTs: src.length < all.length ? 0 : top(sourcesTs, ...Object.values(sts || {}), ...(dels || []).map((d) => d[1])),
     ...(sts && { srcTs: sts }),
     ...(dels && { srcDel: dels }),
-    ...(Object.keys(known).length && { acks: known }),
+    ...(partial && { partial }),
+    // Boş harita da gider: haritası olmayan özet eski sürümdendir ve hiçbir şey söylemez (bkz. lacksPush).
+    acks: mergeAcks(acks, {}, Infinity),
     proxies: list.map((p) => packProxy(p, creds)),
   };
 }
@@ -228,7 +233,7 @@ export function clampLocalStamps(local, now = Date.now()) {
   if (isObj(local.acks)) for (const k of Object.keys(local.acks)) if (local.acks[k] > max) meta = delete local.acks[k];
   // Görülen özet anı sıfırlanır: ileride kalırsa diğer cihazların özetleri "eski" sayılıp hiç alınmaz.
   for (const s of Array.isArray(local.status) ? local.status : []) {
-    if (isObj(s)) for (const k of ['seenTs', 'lastPush', 'lastPull', 'lastCheck', 'sent', 'healAt']) meta = fix(s, k, k === 'seenTs' ? 0 : now) || meta;
+    if (isObj(s)) for (const k of ['seenTs', 'lastPush', 'lastPull', 'lastCheck', 'sent', 'healAt', 'failedAt']) meta = fix(s, k, k === 'seenTs' ? 0 : now) || meta;
   }
   const ids = [];
   for (const p of local.proxies.values()) {
@@ -544,5 +549,7 @@ export async function unpackFromChromeSync(all) {
     if (typeof part !== 'string') return null; // yazım yarıda kalmış olabilir
     data += part;
   }
-  return decompress(data);
+  const snap = await decompress(data);
+  if (!isSnapshot(snap)) throw new Error('not a snapshot');
+  return snap;
 }

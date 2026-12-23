@@ -57,7 +57,8 @@ hiçbir veriye erişmek için kullanılmaz.
   Firefox'ta tarayıcı senkronu yoktur. Özet, onu yazan kurulumun rastgele bir kimliğini de taşır
   (tarayıcı kendi kopyasını başkasınınkinden ayırabilsin diye); ayrıca o kurulumun daha önce aldığı
   diğer kurulumlarınızın rastgele kimliklerini ve aldığı kopyaların zamanını da taşır (iki tarayıcı
-  aynı anda yazdığında birinin değişikliği kaybolmasın diye). Senkronu kapattığınızda senkron
+  aynı anda yazdığında birinin değişikliği kaybolmasın diye). Şifre ya da liste adresi dışarıda
+  bırakıldıysa özet bunu da belirtir (bilgilerin kendisi yazılmaz). Senkronu kapattığınızda senkron
   alanındaki kopya silinir; senkronu hâlâ açık olan başka bir tarayıcınız kendi kopyasını yeniden yazar.
 - _Kullanıcı adları, şifreler ve liste adresleri_: Kendi eklediğiniz proxy'lerin kullanıcı adı/şifresi
   ve "Benim proxy'lerim" liste adresleri (adres, sağlayıcınızın erişim anahtarını içerebilir) yalnızca
@@ -143,7 +144,8 @@ when the proxy is turned off. The permission is not used to access any other dat
   have no browser sync. The summary also carries a random ID of the installation that wrote it (so
   that a browser can tell its own copy from another's), and the random IDs of your other installations
   whose copies it has already taken in, with the time of each copy (so that a change is not lost when
-  two browsers write at the same moment). Turning sync off deletes the copy in the sync
+  two browsers write at the same moment). If passwords or list addresses were left out, the summary
+  says so (the information itself is not written). Turning sync off deletes the copy in the sync
   storage; another browser of yours that still has sync on writes its own copy again.
 - _Usernames, passwords and list addresses_: the usernames/passwords of proxies you added and the
   addresses of your "My proxies" lists (an address can contain your provider's access key) are written

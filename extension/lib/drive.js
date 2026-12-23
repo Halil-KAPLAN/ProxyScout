@@ -47,30 +47,41 @@ export function parseAuthRedirect(url) {
   return { token, exp: Date.now() + (+h.get('expires_in') || 3600) * 1000 };
 }
 
-// Bir isteğin yanıtı ve gövdesi için süre sınırı: yanıtsız kalan istek senkron sırasını süresiz tutmasın.
+// Bir adımın (anahtar alma; bir isteğin yanıtı ve gövdesi) süre sınırı: yanıtsız kalan adım senkron sırasını tutmasın.
+// Süresi dolan adım ağ hatası sayılır.
 const CALL_MS = 25000;
+const timedOut = () => new DOMException('err.timeout', 'AbortError');
 
 export function createDriveClient({ getToken, fetchImpl = fetch }) {
-  // take: yanıtı süre sınırı içinde okuyan işlev (gövde okuması da sınıra dahildir).
-  async function call(url, opts = {}, take = (res) => res, retry = true) {
-    const token = await getToken();
+  const token = (renew) =>
+    new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(timedOut()), CALL_MS);
+      getToken(renew).then(resolve, reject).finally(() => clearTimeout(timer));
+    });
+
+  async function send(url, opts, take, bearer) {
     const ctl = new AbortController();
     let late = false;
     const timer = setTimeout(() => ((late = true), ctl.abort()), CALL_MS);
     try {
-      const res = await fetchImpl(url, { ...opts, signal: ctl.signal, headers: { ...(opts.headers || {}), Authorization: `Bearer ${token}` } });
-      if (res.status === 401 && retry) {
-        await getToken(true); // anahtar süresi dolmuş: yenile ve bir kez daha dene
-        return await call(url, opts, take, false);
-      }
+      const res = await fetchImpl(url, { ...opts, signal: ctl.signal, headers: { ...(opts.headers || {}), Authorization: `Bearer ${bearer}` } });
       if (res.status === 403 && /insufficient/i.test(await res.clone().text())) throw new Error('e.driveScopeMissing');
       if (!res.ok) throw new Error(`drive:http_${res.status}`);
       return await take(res);
     } catch (e) {
-      // Süre dolduysa hata ağ hatası sayılır (gönderim sonra yeniden denenir).
-      throw late ? new DOMException('err.timeout', 'AbortError') : e;
+      throw late ? timedOut() : e;
     } finally {
       clearTimeout(timer);
+    }
+  }
+
+  // take: yanıtı süre sınırı içinde okuyan işlev (gövde okuması da sınıra dahildir).
+  async function call(url, opts = {}, take = (res) => res) {
+    try {
+      return await send(url, opts, take, await token());
+    } catch (e) {
+      if (e.message !== 'drive:http_401') throw e;
+      return send(url, opts, take, await token(true)); // anahtar süresi dolmuş: yenile ve bir kez daha dene
     }
   }
 

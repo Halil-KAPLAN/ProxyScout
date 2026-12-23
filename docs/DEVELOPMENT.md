@@ -62,6 +62,14 @@ exists, that every guard test SECURITY.md names exists, that every `K` test has 
 table, that the `test` script of `package.json` lists every `tests/*.test.mjs` file, and that
 `background.js` writes its state only through `save()`.
 
+`tests/sync-world.test.mjs` plays random sequences on three devices that share one account
+(`tests/helpers/world.mjs`: each device is the real `background.js` in its own mock browser, woken only by
+its events; one virtual clock, one browser-sync store, one Google Drive), with outages and workers that
+are killed half-way. At the end every device must show the last value of everything that was changed,
+and nothing may be written any more. `npm test` plays a few fixed seeds; after a change to sync run
+`node tests/sync-world.test.mjs 1-20` (about a minute). The seed in a failure message replays it:
+`node tests/sync-world.test.mjs 14`.
+
 ### The mock browser
 
 `tests/helpers/chrome-mock.mjs` runs the **real** `extension/background.js` in Node, with a fake
@@ -90,6 +98,7 @@ Options of `mockBrowser(t, options)`:
 | `boot: false` | the worker is not started (the test wakes it with an event) |
 | `idleKill` | like Manifest V3: the worker is killed after 30 s without an event or API call and started again by the next event |
 | `tabs`, `incognito`, `uiLang`, `dataCollection`, `ipcMs`, `seed`, `settle`, `background` | open tabs, private-window permission, interface language, Firefox data permissions, message delay, random seed, settling time, another background file |
+| `start`, `alarms`, `sharedLibs` | to go on where another mock browser stopped (`world.mjs`): the time, the alarms left behind; `sharedLibs` loads only `background.js` anew (faster) |
 
 The returned `b`:
 
@@ -329,7 +338,7 @@ already exists restarts its countdown, and a Manifest V3 worker restarts so ofte
 alarms would never fire. `syncPush` is different on purpose: every change sets
 it again, a minute ahead and not earlier than two minutes after the last write, so the write happens
 once changes have stopped; after a write that failed with a network error it is set 10 minutes ahead,
-at most three times in a row. Outside the alarms, a proxy error reported by the browser starts a check
+at most three times in a row, and then once an hour as long as pulls succeed. Outside the alarms, a proxy error reported by the browser starts a check
 of the connected proxy 5 seconds later (not while a check runs or within a minute after one), and a
 change delivered by browser sync starts a pull.
 
@@ -353,14 +362,20 @@ change delivered by browser sync starts a pull.
   whose snapshot the writer has merged, directly or through a third device, the time of the newest
   one (the 32 newest devices). A device that reads a snapshot which does not acknowledge its own last
   push (`sent`) knows that the push was overwritten before it was merged (two devices wrote at the
-  same moment) and pushes the merged state once more. Snapshots of older versions carry no map and
-  never cause that; neither does a full map that does not name the device.
-- It is written in one go, about a minute after a job (download or test) finishes or after a manual
-  change, and not earlier than two minutes after the previous write. That a change is waiting is
-  saved with the sync status (`pending`): if the alarm is lost (Firefox drops alarms when it closes;
-  the three retries after a network error are used up), it is created again at start-up and after
-  the next pull that succeeds. Newer remote data is fetched and
-  merged first, "last writer wins" item by item: a proxy's test result, its favorite / My proxies flags
+  same moment) and pushes the merged state once more. The map is written even when it is empty (a
+  device that has merged nobody yet). Snapshots of older versions carry no map and never cause that;
+  neither does a full map that does not name the device. A snapshot that left credentials or list
+  addresses out says so (`partial`); a device that shares them pushes the full state once more after
+  merging it, so that a third device can still get them from the account.
+- It is written in one go, about a minute after a job (download or test) that changed something or
+  after a manual change, and not earlier than two minutes after the previous write. Browser sync and
+  Google Drive each have a mark of their own (`due`) that a change is waiting for them. It is saved in
+  one write with the change, and only a push to that target that succeeded removes it; a push writes
+  only to the targets that wait. The status also holds the last failed push (`failedAt`, `tries`,
+  `pushError`): a network error is retried three times at 10 minutes, after that, and after any
+  other error, at most once an hour. If the alarm is lost (Firefox drops alarms when it closes; the
+  retries are used up), it is created again at start-up and after the next pull that succeeds.
+  Newer remote data is fetched and merged first, "last writer wins" item by item: a proxy's test result, its favorite / My proxies flags
   and its credentials each have their own timestamp; every setting has its own; a built-in source has
   one for its choices; custom sources are merged as a union, each with its own timestamp, and a
   deleted one leaves a tombstone (the 200 newest are kept) so that another device does not bring it
@@ -380,22 +395,25 @@ change delivered by browser sync starts a pull.
   back to the present (`clampLocalStamps`: at start, before every pull and in every merge), together
   with the "last push / last check / seen" marks of the sync status, which would otherwise stop its
   pushes and pulls until that date. Acks from the future are dropped.
+- What a merge changed, its timestamps and the "seen" mark are saved in one write: a worker that stops in
+  between must not keep the new timestamps without the values.
 - Other devices pick up changes when their background script starts (only if the last check is more
   than 14 minutes old, because a Manifest V3 worker starts often), when browser sync delivers a change
   and with the `syncPull` alarm. Pushes and pulls run one after another on a single promise chain, so a
   push is never dropped because a pull is running. A snapshot that was already merged is recognised
   by its identity (device ID and time, the last eight per target in `seen`), not by its time alone: a
   snapshot from a device whose clock runs behind is still merged, once. A copy that cannot be read
-  (damaged, mixed from two writes, larger than 8 MB) is not an error: it is logged once and the next
-  push writes over it; a device that only reads it writes its own copy, at most once in six hours.
+  (damaged, mixed from two writes, larger than 8 MB, not a snapshot of this format) is not an error: it
+  is logged once and the next push writes over it; a device that only reads it writes its own copy, at most once in six hours.
 - Browser sync uses `chrome.storage.sync` (Chrome: Google account, Edge: Microsoft account, Firefox:
   Mozilla account; Opera and Firefox for Android have none) and is on by default; turning it off
   removes the snapshot from the sync storage. Google Drive uses the `drive.appdata` scope; access tokens
   last one hour and are renewed silently for the chosen account (`lib/drive.js`); disconnecting deletes
   the file (up to five files of that name) and revokes the token. Both steps are best effort: a failed
-  deletion is logged. Every Drive request, its body included, is cut off after 25 seconds and then
-  counts as a network error, so one request without an answer cannot hold the queue. A device that still syncs writes its own copy again at its next push (to Drive
-  as long as its sign-in is still valid).
+  deletion is logged. Every Drive request, its body included, and every silent token renewal is cut off
+  after 25 seconds and then counts as a network error, so one step without an answer cannot hold the
+  queue. A device that still syncs writes its own copy again at its next push (to Drive as long as
+  its sign-in is still valid).
 
 ## Configuring Google sign-in
 
@@ -564,6 +582,8 @@ tests/
   mutants.mjs            mutation check of the audited fixes (npm run mutants)
   i18n.test.mjs          translation keys and source structure
   sync.test.mjs          sync snapshot, merge, quota, input validation, Drive client
+  background-sync.test.mjs  sync in the real background script: when it pushes and pulls, failures, two devices
+  sync-world.test.mjs    random sequences on three devices with outages and killed workers (helpers/world.mjs)
   firefox.test.mjs       Firefox: PAC/JS decision parity, ProxyInfo, generated manifest
   android.test.mjs       Firefox for Android: manifest, platform detection, sync options
   opera.test.mjs         Opera: generated manifest, JSON country database

@@ -1,7 +1,7 @@
 // Senkronizasyon testleri: node --test tests/sync.test.mjs
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { lacksPush, buildSnapshot, mergeSnapshot, packForChromeSync, unpackFromChromeSync, compress, decompress, SYNC_TOTAL_BYTES, SYNC_ITEM_BYTES, LOCAL_ONLY_SETTINGS, cleanSource, validSource, stampSettings, stampSources, initSyncMeta, clampTs, clampLocalStamps, snapshotCandidates } from '../extension/lib/sync.js';
+import { lacksPush, isSnapshot, buildSnapshot, mergeSnapshot, packForChromeSync, unpackFromChromeSync, compress, decompress, SYNC_TOTAL_BYTES, SYNC_ITEM_BYTES, LOCAL_ONLY_SETTINGS, cleanSource, validSource, stampSettings, stampSources, initSyncMeta, clampTs, clampLocalStamps, snapshotCandidates } from '../extension/lib/sync.js';
 import { createDriveClient, parseAuthRedirect, authUrl } from '../extension/lib/drive.js';
 import { DEFAULT_SETTINGS, LOCAL_ONLY_SETTINGS as LOCAL_ONLY, sanitizeSettings } from '../extension/lib/settings.js';
 import { DEFAULT_SOURCES } from '../extension/lib/sources.js';
@@ -1275,10 +1275,10 @@ test('özet: bozuk yerel kaynak girmez; damga haritaları yalnızca özetteki ay
     const s = buildSnapshot({ ...st, settingsTs: bad, sourcesTs: bad, keyTs: {}, srcTs: {}, srcDel: [] }, 10);
     assert.deepEqual([s.settingsTs, s.sourcesTs], [0, 0], String(bad));
   }
-  // Damga haritası olmayan (ya da nesne olmayan) durumun özeti eski sürümün biçimindedir: alıcı tek damgaya bakar.
+  // Damga haritası olmayan (ya da nesne olmayan) durumun özetinde de harita yoktur: alıcı tek damgaya bakar.
   for (const [maps, dels] of [[undefined, undefined], [null, null], [[], {}], ['x', 'x'], [7, 7]]) {
     const s = buildSnapshot({ ...st, keyTs: maps, srcTs: maps, srcDel: dels }, 10);
-    assert.deepEqual(Object.keys(s), ['v', 'ts', 'device', 'settings', 'settingsTs', 'sources', 'sourcesTs', 'proxies'], String(maps));
+    assert.deepEqual(Object.keys(s), ['v', 'ts', 'device', 'settings', 'settingsTs', 'sources', 'sourcesTs', 'acks', 'proxies'], String(maps));
     assert.deepEqual([s.settingsTs, s.sourcesTs], [10, 10]);
   }
 });
@@ -1627,7 +1627,6 @@ test('K69: özet, birleştirilmiş özetlerin onayını taşır; onay dolaylı d
   const [A, B, C] = ['dev-A', 'dev-B', 'dev-C'].map(mk);
   const push = (d, ts) => ({ ...wire(buildSnapshot({ ...d, proxies: [...d.proxies.values()] }, 100)), ts });
   const a1 = push(A, T0 + 1000);
-  assert.equal('acks' in a1, false); // hiçbir özet birleştirmemiş cihaz harita göndermez
   mergeSnapshot(B, a1, { now: NOW });
   const b1 = push(B, T0 + 2000);
   assert.deepEqual(b1.acks, { 'dev-A': T0 + 1000 });
@@ -1639,7 +1638,8 @@ test('K69: özet, birleştirilmiş özetlerin onayını taşır; onay dolaylı d
   assert.deepEqual(c1.acks, { 'dev-B': T0 + 2000, 'dev-A': T0 + 1000 });
   assert.equal(lacksPush(c1, 'dev-A', T0 + 1000), false);
   // Harita taşımayan (eski sürüm) özet ve hiç gönderim yapmamış cihaz için "almamış" denmez.
-  assert.deepEqual([lacksPush(a1, 'dev-B', T0), lacksPush(b1, 'dev-C', 0), lacksPush(b1, 'dev-C', undefined)], [false, false, false]);
+  const { acks, ...old } = a1;
+  assert.deepEqual([lacksPush(old, 'dev-B', T0), lacksPush(b1, 'dev-C', 0), lacksPush(b1, 'dev-C', undefined)], [false, false, false]);
   // Harita doluysa (32 cihaz) içinde olmayan cihaz haritadan düşmüş olabilir: "almamış" denmez, yeniden gönderim zinciri başlamaz.
   const others = (n) => ({ acks: Object.fromEntries(Array.from({ length: n }, (_, i) => ['dev-' + i, T0 + i])) });
   assert.deepEqual([lacksPush(others(31), 'dev-A', T0), lacksPush(others(32), 'dev-A', T0)], [true, false]);
@@ -1715,4 +1715,68 @@ test('K73: özetlerden toplanan kaynak sayısı sınırlıdır: biner kaynaklı 
   const known = local.sources.find((s) => s.custom);
   const r = mergeSnapshot(local, wire({ v: 1, ts: NOW, device: 'X', sources: [{ ...known, name: 'yeni ad' }], sourcesTs: NOW + 1, srcTs: { [known.id]: NOW + 1 }, proxies: [] }), { now: NOW });
   assert.deepEqual([r.sources, local.sources.find((s) => s.id === known.id).name, customs()], [true, 'yeni ad', 1000]);
+});
+
+test('K91: yalnızca bu sürümün biçimindeki özet (biçim numarası, yazan cihaz, an) okunabilir sayılır', () => {
+  const snap = wire(buildSnapshot({ proxies: [], settings: {}, settingsTs: 0, sources: [], sourcesTs: 0, device: 'A' }, 10));
+  assert.equal(isSnapshot(snap), true);
+  const bad = [null, undefined, 7, 'metin', [], [snap], {}, { ...snap, v: 2 }, { ...snap, v: '1' }, { ...snap, v: undefined }, { ...snap, device: 5 }, { ...snap, device: undefined }, { ...snap, ts: '5' }, { ...snap, ts: null }, { ...snap, ts: NaN }];
+  for (const o of bad) assert.equal(isSnapshot(o), false, JSON.stringify(o));
+});
+
+test('K92: henüz hiçbir özet birleştirmemiş cihazın özeti bunu söyler (boş onay haritası); haritası olmayan eski sürümden ayırt edilir', () => {
+  const snap = wire(buildSnapshot({ proxies: [], settings: {}, settingsTs: 0, sources: [], sourcesTs: 0, device: 'A' }, 10));
+  const { acks, ...old } = snap;
+  assert.deepEqual([acks, lacksPush(snap, 'dev-B', NOW), lacksPush(old, 'dev-B', NOW)], [{}, true, false]);
+});
+
+test('K98: özet, şifre ya da liste adresi dışarıda bırakıldıysa bunu söyler; dışarıda kalan yoksa söylemez', () => {
+  const own = px({ host: '45.1.0.1', mine: true, source: 'manual', user: 'u', pass: 'p' });
+  const list = custom('custom-prov', { mine: true });
+  const partial = (st) => buildSnapshot({ proxies: [], settings: {}, settingsTs: 0, sources: defaults(), sourcesTs: 0, device: 'A', creds: false, ...st }, 100).partial;
+  assert.deepEqual([partial({ proxies: [own] }), partial({ sources: [list] })], [true, true]);
+  // Şifreler gidiyorsa, gidecek şifre yoksa ya da şifreli kayıt zaten özete girmiyorsa (ölü, favori değil) eksik yoktur.
+  const dead = px({ host: '45.1.0.2', status: 'dead', user: 'u', pass: 'p' });
+  for (const st of [{ proxies: [own], sources: [list], creds: true }, {}, { proxies: [px({ host: '45.1.0.3', fav: true }), dead], sources: [custom('custom-plain')] }]) assert.equal(partial(st), undefined);
+});
+
+// Yanıtları süreye bağlı sahte ağ: plan sırayla tüketilir ({ after: ms, status, body }; hang: yanıt gelmez).
+function timedDrive(t, plan, getToken = async (renew) => (renew ? 'yeni' : 'eski')) {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const log = [];
+  const fetchImpl = (url, { method = 'GET', signal, headers }) =>
+    new Promise((resolve, reject) => {
+      const r = plan.shift();
+      log.push(`${method} ${new URL(url).pathname.replace('/drive/v3', '')} ${headers.Authorization}`);
+      signal.addEventListener('abort', () => reject(new DOMException('kesildi', 'AbortError')));
+      if (!r.hang) setTimeout(() => resolve(new Response(r.body ?? '{}', { status: r.status || 200 })), r.after || 0);
+    });
+  const run = async (promise, ms) => {
+    let out = null;
+    promise.then((value) => (out = { value }), (e) => (out = { error: `${e.name}: ${e.message}` }));
+    for (let i = 0; i <= ms; i += 1000) {
+      for (let k = 0; k < 20; k++) await new Promise((r) => setImmediate(r));
+      if (!out) t.mock.timers.tick(1000);
+    }
+    return out;
+  };
+  return { log, run, client: createDriveClient({ fetchImpl, getToken }) };
+}
+
+test('K96: anahtarı yenilenen isteğin kendi süresi vardır: geç gelen "dosya yok" yanıtı zaman aşımı sayılmaz, dosya yeniden oluşturulur', async (t) => {
+  const d = timedDrive(t, [{ status: 401, after: 20000 }, { status: 404, after: 6000 }, { body: '{"id":"YENI"}' }]);
+  assert.deepEqual(await d.run(d.client.write({ v: 1 }, 'F1'), 40000), { value: 'YENI' });
+  assert.deepEqual(d.log, ['PATCH /upload/files/F1 Bearer eski', 'PATCH /upload/files/F1 Bearer yeni', 'POST /upload/files Bearer eski']);
+});
+
+test('K96: anahtar alma adımı da yanıtsız istek gibi 25 saniyede ağ hatası sayılır; ikinci deneme 401 alırsa bir daha denenmez', async (t) => {
+  const stuck = timedDrive(t, [], () => new Promise(() => {}));
+  assert.deepEqual([await stuck.run(stuck.client.find(), 24000), await stuck.run(stuck.client.find(), 27000)], [null, { error: 'AbortError: err.timeout' }]);
+  t.mock.timers.reset();
+  const hang = timedDrive(t, [{ hang: true }]);
+  assert.deepEqual(await hang.run(hang.client.find(), 27000), { error: 'AbortError: err.timeout' });
+  t.mock.timers.reset();
+  const denied = timedDrive(t, [{ status: 401 }, { status: 401 }, {}]);
+  assert.deepEqual(await denied.run(denied.client.find(), 5000), { error: 'Error: drive:http_401' });
+  assert.equal(denied.log.length, 2);
 });

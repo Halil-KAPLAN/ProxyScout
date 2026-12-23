@@ -44,6 +44,11 @@ async function remoteItems({ at = START, device = 'dev-B', ...state } = {}) {
     Date.now = now;
   }
 }
+// Onay haritası taşımayan (1.2.7'nin yazdığı gibi) özetin parçalı hâli.
+async function legacyItems(opts) {
+  const { acks, partial, ...snap } = remoteSnap(opts);
+  return { pxs_meta: { ts: snap.ts, device: snap.device, parts: 1, count: snap.proxies.length }, pxs_0: await compress(snap) };
+}
 // Başka cihazın yazması: özet hesaba düşer ve tarayıcı bu cihaza haber verir (chrome.storage.onChanged).
 async function arrive(b, items) {
   Object.assign(b.sync, items);
@@ -64,7 +69,7 @@ function fakeDrive(b, files = {}) {
   b.net.on('oauth2.googleapis.com', (q) => (d.revoked.push(q.u.searchParams.get('token')), { json: {} }));
   b.net.on('www.googleapis.com', (q) => {
     const { u, method, body } = q;
-    if (u.pathname.endsWith('/userinfo')) return d.email === null ? { error: 'offline' } : { json: { email: d.email } };
+    if (u.pathname.endsWith('/userinfo')) return d.email === undefined ? { hang: true } : d.email === null ? { error: 'offline' } : { json: { email: d.email } };
     d.settle();
     const id = (/\/files\/([^/]+)/.exec(u.pathname) || [])[1];
     const bearer = q.headers.authorization.slice(7);
@@ -658,7 +663,7 @@ test('senkron: ağ hatasıyla düşen gönderim 10 dakika sonra yeniden denenir,
   await b.cmd('fav', { ids: [P1], value: false });
   await b.advance(MIN + 1000);
   const st = await b.state();
-  assert.deepEqual([st.sync.drive.error, b.local.sync.drive.error, armed()], ['Failed to fetch', 'Failed to fetch', 2]);
+  assert.deepEqual([st.sync.drive.error, b.local.sync.drive.pushError, armed()], ['Failed to fetch', 'Failed to fetch', 2]);
   assert.equal(count(logsOf(st), 'log.syncFail {"target":"Google Drive","err":"Failed to fetch"}'), 1);
   // Yeniden deneme, düşen gönderimden 10 dakika sonraya kurulur.
   const due = b.alarms.get('syncPush').scheduledTime;
@@ -673,7 +678,7 @@ test('senkron: ağ hatasıyla düşen gönderim 10 dakika sonra yeniden denenir,
   b.net.up = true;
   await b.cmd('fav', { ids: [P1], value: true });
   await b.advance(MIN + 1000);
-  assert.deepEqual([(await b.state()).sync.drive.error, b.local.sync.drive.error, drv.files.F1.proxies.length], [null, null, 1]);
+  assert.deepEqual([(await b.state()).sync.drive.error, b.local.sync.drive.pushError, drv.files.F1.proxies.length], [null, null, 1]);
   // Sayaç sıfırlandı: sonraki ağ hatası yine yeniden denenir.
   b.net.up = false;
   await b.cmd('fav', { ids: [P1], value: false });
@@ -864,7 +869,7 @@ test('K68: başka cihazın hiç alınmamış özeti, tarihi bu cihazın son gön
   await b.cmd('syncNow');
   await b.advance(10000);
   // dev-B'nin saati 30 sn geride: özeti bu cihazın gönderiminden sonra gelir ama tarihi daha eskidir.
-  await arrive(b, await remoteItems({ at: b.now - 30000, proxies: [fav('31.9.9.9')] }));
+  await arrive(b, await remoteItems({ at: b.now - 30000, proxies: [fav('31.9.9.9')], acks: { 'dev-A': b.sync.pxs_meta.ts } }));
   await b.advance(76 * MIN);
   assert.deepEqual([b.sync.pxs_meta.device, hosts(await b.state())], ['dev-B', ['31.1.0.1', '31.9.9.9']]);
   // Kullanıcı gelen kaydı siler: aynı özet sonraki yoklamalarda yeniden işlenip kaydı geri getirmez.
@@ -879,7 +884,7 @@ test('K68: Google Drive\'daki başka cihaz özeti de tarihi son gönderimden esk
   const drv = fakeDrive(b);
   await b.cmd('syncNow');
   await b.advance(10000);
-  drv.files.N1 = remoteSnap({ at: b.now - 30000, proxies: [fav('31.9.9.9')] });
+  drv.files.N1 = remoteSnap({ at: b.now - 30000, proxies: [fav('31.9.9.9')], acks: { 'dev-A': drv.files.N1.ts } });
   await b.advance(76 * MIN);
   assert.deepEqual([drv.files.N1.device, hosts(await b.state())], ['dev-B', ['31.1.0.1', '31.9.9.9']]);
 });
@@ -924,8 +929,8 @@ test('K69: başka cihaz bu cihazın son gönderimini almadan yazdıysa, bu cihaz
   const snap = b.syncSnapshot();
   assert.deepEqual([snap.device, snap.proxies.map((r) => r[1]).sort(), snap.acks['dev-B'] > 0], ['dev-A', ['31.1.0.1', '31.9.9.9'], true]);
   // Gönderimi almış cihazın özeti ve onay taşımayan (eski sürüm) özet yeniden göndertmez.
-  for (const acks of [{ 'dev-A': snap.ts }, null]) {
-    await arrive(b, await remoteItems({ at: b.now, device: 'dev-C', proxies: [fav('31.9.9.8')], ...(acks && { acks }) }));
+  for (const items of [remoteItems, legacyItems]) {
+    await arrive(b, await items({ at: b.now, device: 'dev-C', proxies: [fav('31.9.9.8')], acks: { 'dev-A': snap.ts } }));
     await b.advance(20 * MIN);
     assert.equal(b.sync.pxs_meta.device, 'dev-C');
   }
@@ -1095,4 +1100,356 @@ test('K77: çalışan Drive bağlantısı varken açılan Google penceresi kapat
   assert.deepEqual(await b.call('driveConnect'), { ok: false, error: 'e.driveScopeMissing' });
   st = await b.state();
   assert.deepEqual([st.sync.drive.connected, st.sync.drive.error], [false, 'e.driveScopeMissing']);
+});
+
+// ---------------------------------------------------------------- K91: özet olmayan kopya
+
+const HOUR = 60 * MIN;
+const NOT_A_SNAPSHOT = [
+  ['boş nesne', {}],
+  ['metin', 'merhaba'],
+  ['sayı', 7],
+  ['dizi', [1, 2, 3]],
+  ['null', null],
+  ['başka bir biçim', { v: 2, device: 'dev-B', ts: START, proxies: [] }],
+  ['tarihi olmayan', { v: 1, device: 'dev-B', proxies: [] }],
+  ['tarihi dev bir metin', { v: 1, device: 'dev-B', ts: 'x'.repeat(100000), proxies: [] }],
+  ['cihazı olmayan', { v: 1, ts: START, proxies: [] }],
+];
+for (const [what, data] of NOT_A_SNAPSHOT) {
+  test(`K91: Google Drive'daki dosya senkron özeti değilse (${what}) "alındı" sayılmaz: bildirilir ve bu cihazın kopyasıyla değiştirilir`, async (t) => {
+    const b = await mockBrowser(t, { session: SESSION, local: driveLocal() });
+    const drv = fakeDrive(b, { F1: data });
+    await b.advance(16 * MIN);
+    const st = await b.state();
+    assert.deepEqual([st.sync.drive.lastPull, st.sync.drive.error ?? null, count(logsOf(st), 'log.syncUnreadable {"target":"Google Drive"}')], [undefined, null, 1]);
+    assert.ok(JSON.stringify(b.local.sync).length < 5000); // dosyadaki değer senkron durumuna kopyalanmaz
+    await b.advance(3 * MIN);
+    assert.equal(drv.files.F1?.device, 'dev-A');
+  });
+  test(`K91: hesaptaki kopya senkron özeti değilse (${what}) "alındı" sayılmaz: bildirilir ve bu cihazın kopyasıyla değiştirilir`, async (t) => {
+    const b = await mockBrowser(t, { local: local({ proxies: [fav('31.1.0.1')], sync: syncState() }) });
+    await arrive(b, { ...(await remoteItems({ at: b.now })), pxs_0: await compress(data) });
+    await b.advance(500);
+    const st = await b.state();
+    assert.deepEqual([st.sync.chrome.lastPull, st.sync.chrome.error ?? null, count(logsOf(st), 'log.syncUnreadable {"target":"Chrome"}')], [undefined, null, 1]);
+    await b.advance(3 * MIN);
+    assert.equal(b.sync.pxs_meta.device, 'dev-A');
+  });
+}
+
+// ---------------------------------------------------------------- K92: ilk eşitleme
+
+test('K92: ilk kez eşitlenen cihaz bu cihazın gönderimini almadan üzerine yazdıysa gönderim yeniden yapılır', async (t) => {
+  const b = await mockBrowser(t, { local: local({ proxies: [fav('31.1.0.1')], sync: syncState() }) });
+  await b.cmd('syncNow');
+  await b.advance(10000);
+  await arrive(b, await remoteItems({ at: b.now, proxies: [fav('31.9.9.9')] })); // dev-B henüz hiçbir özet birleştirmemiş
+  await b.advance(3 * MIN);
+  const snap = b.syncSnapshot();
+  assert.deepEqual([snap.device, snap.proxies.map((r) => r[1]).sort()], ['dev-A', ['31.1.0.1', '31.9.9.9']]);
+  // dev-B onu alıp yeniden yazınca karşılıklı yazışma sürmez.
+  await arrive(b, await remoteItems({ at: b.now, proxies: [fav('31.1.0.1'), fav('31.9.9.9')], acks: { 'dev-A': snap.ts } }));
+  await b.advance(HOUR);
+  assert.equal(b.sync.pxs_meta.device, 'dev-B');
+});
+
+// ---------------------------------------------------------------- K93: gönderilemeyen değişiklik
+
+const EXPIRED = { driveToken: { token: 'tok', exp: START - MIN } }; // erişim anahtarının bir saatlik süresi dolmuş
+const favFlag = (snap) => snap?.proxies.find((r) => r[1] === '31.1.0.1')?.[13] & 1;
+for (const [what, block, unblock] of [
+  ['tarayıcı senkronunun kotası dolu', (b) => (b.apiFail['storage.sync.set'] = 'QUOTA_BYTES quota exceeded'), (b) => delete b.apiFail['storage.sync.set']],
+  ['Drive yüklemeyi reddediyor', (b, drv) => (drv.fail = (method) => method === 'PATCH' && { status: 403 }), (b, drv) => (drv.fail = null)],
+  ['ağ yok, Google oturumunun da yenilenmesi gerekiyor', (b, drv) => ((drv.fail = () => ({ error: 'offline' })), (b.oauth = null)), (b, drv) => ((drv.fail = null), (b.oauth = grant('tok2')))],
+]) {
+  test(`K93: gönderilemeyen değişiklik unutulmaz, engel kalkınca kendiliğinden gönderilir (${what})`, async (t) => {
+    const b = await mockBrowser(t, { session: EXPIRED, local: driveLocal({}, { settings: QUIET }) });
+    b.oauth = grant('tok1');
+    const drv = fakeDrive(b, { F1: remoteSnap({ device: 'dev-A', at: START - HOUR }) });
+    await b.cmd('syncNow');
+    b.session.driveToken.exp = START - MIN;
+    await b.restart();
+    assert.deepEqual([favFlag(b.syncSnapshot()), favFlag(drv.files.F1)], [1, 1]);
+    block(b, drv);
+    await b.cmd('fav', { ids: [P1], value: false });
+    await b.advance(2 * HOUR);
+    assert.equal([b.syncSnapshot(), drv.files.F1].filter(favFlag).length, 1); // yalnızca engelli hedef eski kaldı
+    unblock(b, drv);
+    await b.advance(80 * MIN);
+    const st = await b.state();
+    assert.deepEqual([favFlag(b.syncSnapshot()), favFlag(drv.files.F1), st.sync.chrome.error ?? null, st.sync.drive.error ?? null], [0, 0, null, null]);
+  });
+}
+
+test("K93: Google Drive'a yükleme sürerken yapılan değişiklik de bekleyen sayılır: kendiliğinden gönderilir", async (t) => {
+  const b = await mockBrowser(t, { session: SESSION, local: driveLocal({}, { settings: QUIET }) });
+  const drv = fakeDrive(b, { F1: remoteSnap({ device: 'dev-A', at: START - HOUR }) });
+  drv.uploadMs = 3000;
+  const push = b.send({ cmd: 'syncNow' });
+  assert.ok(await b.until(() => drv.log.some((l) => l.startsWith('PATCH')), 5000), drv.log.join());
+  await b.cmd('fav', { ids: [P1], value: false }); // özet kurulduktan sonra: bu yüklemede yok
+  await b.advance(5000);
+  assert.deepEqual([(await push).ok, favFlag(drv.settle().F1)], [true, 1]);
+  await b.advance(3 * MIN);
+  assert.equal(favFlag(drv.settle().F1), 0);
+});
+
+test('K93: uzun bir kesintiden sonra ağ gelince bekleyen değişiklik ilk yoklamanın hemen ardından gönderilir (saatlik yinelemeyi beklemez)', async (t) => {
+  const b = await mockBrowser(t, { session: SESSION, local: driveLocal({}, { settings: QUIET }) });
+  const drv = fakeDrive(b, { F1: remoteSnap({ device: 'dev-A', at: START - HOUR, proxies: [fav('31.1.0.1')] }) });
+  drv.fail = () => ({ error: 'offline' });
+  await b.cmd('fav', { ids: [P1], value: false });
+  await b.advance(HOUR); // ilk gönderim ve üç yineleme düştü
+  assert.equal(favFlag(drv.files.F1), 1);
+  drv.fail = null;
+  await b.advance(17 * MIN); // en geç 15 dakikada bir yoklama, bir dakika sonra gönderim
+  assert.equal(favFlag(drv.files.F1), 0);
+});
+
+// ---------------------------------------------------------------- K94: durumda görünen hata
+
+test('K94: gönderilemeyen değişikliğin hatası, araya giren başarılı almalarla durumdan silinmez; gönderilince silinir', async (t) => {
+  const b = await mockBrowser(t, { local: local({ proxies: [fav('31.1.0.1')], sync: syncState() }) });
+  b.apiFail['storage.sync.set'] = 'QUOTA_BYTES quota exceeded';
+  await b.cmd('fav', { ids: [P1], value: false });
+  await b.advance(2 * MIN);
+  const shown = async () => (await b.state()).sync.chrome.error ?? null;
+  assert.equal(await shown(), 'QUOTA_BYTES quota exceeded');
+  const reads = syncReads(b);
+  await b.advance(40 * MIN);
+  assert.deepEqual([await shown(), syncReads(b) > reads], ['QUOTA_BYTES quota exceeded', true]);
+  await b.restart();
+  assert.equal(await shown(), 'QUOTA_BYTES quota exceeded');
+  delete b.apiFail['storage.sync.set'];
+  await b.cmd('syncNow');
+  assert.equal(await shown(), null);
+});
+
+test('K94: ağ yokken yenilenemeyen Google oturumu "süresi doldu, yeniden bağlanın" diye gösterilmez', async (t) => {
+  const b = await mockBrowser(t, { session: EXPIRED, local: driveLocal() });
+  fakeDrive(b, { F1: remoteSnap({ device: 'dev-A', at: START - HOUR }) });
+  const shown = async () => (await b.state()).sync.drive.error ?? null;
+  b.oauth = () => {
+    throw new Error('Authorization page could not be loaded.');
+  };
+  await b.advance(16 * MIN);
+  assert.ok(![null, 'e.driveReauth'].includes(await shown()), String(await shown()));
+  b.oauth = null; // ağ var, Google oturumu gerçekten kapalı
+  await b.advance(15 * MIN);
+  assert.equal(await shown(), 'e.driveReauth');
+});
+
+// ---------------------------------------------------------------- K95: yinelenen yazmalar
+
+test('K95: uyuyan çalışanı gönderim alarmı uyandırsa da bir değişiklik bir kez yazılır', async (t) => {
+  const b = await mockBrowser(t, { idleKill: true, local: local({ proxies: [fav('31.1.0.1')], sync: syncState() }) });
+  await b.advance(5 * MIN + 37000); // gönderim anı başka bir alarmla çakışmasın
+  await b.cmd('fav', { ids: [P1], value: false });
+  await b.advance(30 * MIN);
+  assert.deepEqual([syncWrites(b), favFlag(b.syncSnapshot()), b.alarmLog.some((l) => l.name === 'syncPush' && l.op === 'fire' && l.woke)], [1, 0, true]);
+});
+
+test('K95: "Şimdi senkronize et" bekleyen gönderimin de yerine geçer: aynı değişiklik az sonra bir daha yazılmaz', async (t) => {
+  const b = await mockBrowser(t, { local: local({ proxies: [fav('31.1.0.1')], sync: syncState() }) });
+  await b.cmd('fav', { ids: [P1], value: false });
+  await b.advance(10000);
+  await b.cmd('syncNow');
+  await b.advance(30 * MIN);
+  assert.deepEqual([syncWrites(b), favFlag(b.syncSnapshot())], [1, 0]);
+});
+
+for (const idleKill of [false, true]) {
+  for (const [what, fail] of [['okunabiliyor ama yazılamıyor', (method) => method !== 'GET' && { status: 503 }], ['yanıt vermiyor', () => ({ error: 'offline' })]]) {
+    test(`K95: Google Drive ${what}ken gönderim dakikada bir yinelenmez ve tarayıcı senkronuna yeniden yazılmaz${idleKill ? ' (uyuyan çalışan)' : ''}`, async (t) => {
+      const b = await mockBrowser(t, { idleKill, session: SESSION, local: driveLocal({}, { settings: QUIET }) });
+      const drv = fakeDrive(b, { F1: remoteSnap({ device: 'dev-A', at: START - HOUR }) });
+      drv.fail = fail;
+      await b.advance(5 * MIN + 37000);
+      await b.cmd('fav', { ids: [P1], value: false });
+      await b.advance(6 * HOUR);
+      const runs = b.alarmLog.filter((l) => l.name === 'syncPush' && l.op === 'fire').length;
+      // İlk deneme, 10 dakika arayla üç yineleme, sonra en çok saatte bir.
+      assert.ok(runs >= 4 && runs <= 10, String(runs));
+      assert.deepEqual([syncWrites(b), favFlag(b.syncSnapshot())], [1, 0]);
+    });
+  }
+}
+
+test('K95: kaldırılan Drive bağlantısının bekleyen gönderimi tarayıcı senkronuna yeniden yazdırmaz', async (t) => {
+  const b = await mockBrowser(t, { session: SESSION, local: driveLocal({}, { settings: QUIET }) });
+  const drv = fakeDrive(b, { F1: remoteSnap({ device: 'dev-A', at: START - HOUR }) });
+  drv.fail = () => ({ status: 503 });
+  await b.cmd('fav', { ids: [P1], value: false });
+  await b.advance(5 * MIN);
+  assert.deepEqual([syncWrites(b), b.alarms.has('syncPush')], [1, true]); // Drive için yeniden denenecek
+  await b.call('driveDisconnect', {}, { max: 2 * MIN });
+  await b.advance(2 * HOUR);
+  assert.equal(syncWrites(b), 1);
+});
+
+// ---------------------------------------------------------------- K96: yanıtsız Google adımları
+
+test('K96: Google oturumunun sessiz yenilenmesi yanıtsız kalırsa senkron kilitlenmez: sonraki değişiklik tarayıcı senkronuna yazılır, "Bağlantıyı kaldır" tamamlanır', async (t) => {
+  const b = await mockBrowser(t, { session: EXPIRED, local: driveLocal({}, { settings: QUIET }) });
+  fakeDrive(b, { F1: remoteSnap({ device: 'dev-A', at: START - HOUR }) });
+  b.oauth = grant('tok2');
+  b.apiDelay['identity.launchWebAuthFlow'] = 10 * HOUR;
+  await b.cmd('fav', { ids: [P1], value: false });
+  await b.advance(2 * MIN);
+  await b.cmd('fav', { ids: [P1], value: true });
+  await b.advance(5 * MIN);
+  assert.equal(favFlag(b.syncSnapshot()), 1);
+  assert.equal((await b.state()).sync.drive.error, 'err.timeout');
+  const r = await b.call('driveDisconnect', {}, { max: 2 * MIN });
+  assert.deepEqual([r.ok, (await b.state()).sync.drive.connected ?? false], [true, false]);
+});
+
+test('K96: Google hesap adresini hiç yanıtlamasa da Drive bağlantısı kurulur', async (t) => {
+  const b = await mockBrowser(t, { local: driveLocal({ connected: false, email: '' }) });
+  const drv = fakeDrive(b);
+  drv.email = undefined;
+  b.oauth = grant('tok1');
+  const r = await b.call('driveConnect', {}, { max: 2 * MIN });
+  assert.deepEqual([r.ok, (await b.state()).sync.drive.connected, drv.files.N1?.device], [true, true, 'dev-A']);
+});
+
+// ---------------------------------------------------------------- K97: değişiklik yoksa gönderim de yok
+
+test('K97: hiçbir şey değiştirmeyen saatlik liste yenilemesi senkrona yazmaz; listedeki değişiklik yazılır', async (t) => {
+  const b = await mockBrowser(t, { local: listLocal() });
+  let body = '45.1.1.1:8000:u1:p1\n45.1.1.2:8000:u2:p2\n';
+  b.net.on('provider.example', () => body);
+  await b.advance(70 * MIN);
+  assert.equal(b.syncSnapshot().proxies.length, 2);
+  const t0 = b.now;
+  await b.advance(5 * HOUR);
+  assert.ok((await b.state()).sources.find((s) => s.id === MINE.id).lastFetch > t0 + 3 * HOUR); // liste yenilenmeyi sürdürdü
+  assert.equal(syncWrites(b, t0), 0);
+  for (const next of ['45.1.1.1:8000:u1:p1\n45.1.1.2:8000:u2:YENI\n', '45.1.1.1:8000:u1:p1\n', '45.1.1.1:8000:u1:p1\n45.1.1.4:8000:u4:p4\n']) {
+    body = next;
+    const t1 = b.now;
+    await b.advance(65 * MIN);
+    assert.equal(syncWrites(b, t1), 1, next);
+    assert.deepEqual(b.syncSnapshot().proxies.map((r) => `${r[1]}:${r[2]}:${r[16]}:${r[17]}\n`).sort().join(''), next);
+  }
+});
+
+// ---------------------------------------------------------------- K98: şifre senkronu kapalı cihazın kopyası
+
+const OWN = px({ host: '31.1.0.5', mine: true, source: 'manual', user: 'u1', pass: 'GIZLI-SIFRE', credTs: START - MIN, flagTs: START - MIN });
+const carries = (b) => {
+  const text = JSON.stringify(b.syncSnapshot());
+  return [b.sync.pxs_meta.device, text.includes('GIZLI-SIFRE'), text.includes('SECRET')];
+};
+
+test('K98: şifre senkronu kapalı bir cihaz, aldığı şifre ve liste adreslerini taşımayan kopya yazarsa onları gönderen cihaz yeniden gönderir; karşılıklı yazışma başlamaz', async (t) => {
+  const b = await mockBrowser(t, { local: listLocal({ sources: [MINE], proxies: [OWN] }) });
+  await b.cmd('syncNow');
+  assert.deepEqual(carries(b), ['dev-A', true, true]);
+  for (let i = 0; i < 2; i++) {
+    await b.advance(10000);
+    // dev-B bu cihazın gönderimini aldı ve kendi favorisiyle yazdı: üçüncü bir cihaz şifreleri artık göremezdi.
+    await arrive(b, await remoteItems({ at: b.now, sources: [MINE], proxies: [OWN, fav(`31.9.9.${i}`)], acks: { 'dev-A': b.sync.pxs_meta.ts } }));
+    assert.deepEqual(carries(b), ['dev-B', false, false]);
+    const t0 = b.now;
+    await b.advance(3 * HOUR);
+    assert.deepEqual([...carries(b), syncWrites(b, t0)], ['dev-A', true, true, 1]);
+  }
+});
+
+for (const [what, extra, firefox] of [
+  ['şifre senkronu kapalı', { settings: { ...QUIET, syncCreds: false } }],
+  ['paylaşacak şifresi ve listesi olmayan', { sources: [], proxies: [fav('31.1.0.1')] }],
+  ["veri izni verilmemiş (Firefox)", {}, true],
+]) {
+  test(`K98: eksik kopyaya ${what} cihaz yanıt vermez`, async (t) => {
+    const b = await mockBrowser(t, { firefox, local: listLocal({ sources: [MINE], proxies: [OWN], ...extra }) });
+    await b.cmd('syncNow');
+    await b.advance(10000);
+    await arrive(b, await remoteItems({ at: b.now, proxies: [{ ...OWN, host: '31.1.0.6', id: 'http://31.1.0.6:8080', user: '' }, px({ host: '31.1.0.7', mine: true, user: 'u', pass: 'p' })], acks: { 'dev-A': b.sync.pxs_meta.ts } }));
+    const t0 = b.now;
+    await b.advance(3 * HOUR);
+    assert.deepEqual([syncWrites(b, t0), b.sync.pxs_meta.device], [0, 'dev-B']);
+  });
+}
+
+// ---------------------------------------------------------------- K99: tek yazma
+
+test('K99: başka cihazdan alınanlar, damgaları ve "alındı" işaretiyle tek yazmada saklanır: arada sonlanan çalışan onları yitirmez', async (t) => {
+  const b = await mockBrowser(t, { local: local({ proxies: [fav('31.1.0.1')], sync: syncState() }) });
+  const at = b.now - MIN;
+  const items = await remoteItems({ at: b.now, settings: { timeout: 5000 }, keyTs: { timeout: at }, settingsTs: at, sources: [PLAIN], srcTs: { [PLAIN.id]: at }, sourcesTs: at, proxies: [fav('31.9.9.9')] });
+  b.apiDelay['storage.local.set'] = 1000;
+  const from = b.apiLog.length;
+  arrive(b, items);
+  assert.ok(await b.until(() => b.apiLog.slice(from).some((a) => a.api === 'storage.local.set'), 5000));
+  b.kill(); // başlamış yazma tamamlanır, sonrakiler hiç başlamaz
+  await b.advance(1010);
+  const d = b.local;
+  assert.deepEqual(
+    [d.settings.timeout, !!d.sources?.some((s) => s.id === PLAIN.id), d.proxies.map((p) => p.host).sort(), d.proxies.find((p) => p.id === X)?.country, d.sync.keyTs.timeout, d.sync.srcTs[PLAIN.id], d.sync.chrome.seen?.length],
+    [5000, true, ['31.1.0.1', '31.9.9.9'], 'DE', at, at, 1],
+  );
+});
+
+test('K99: listesi başka cihazda silinen proxy\'lerin yeni sahibi de aynı yazmada saklanır (yeniden başlayan eklentide sahipsiz kalmazlar)', async (t) => {
+  const own = px({ host: '31.1.0.8', mine: true, source: MINE.id, flagTs: START - HOUR });
+  const b = await mockBrowser(t, { local: listLocal({ sources: [MINE], proxies: [own] }) });
+  const items = await remoteItems({ at: b.now, sources: [], srcDel: [[MINE.id, b.now - MIN]], sourcesTs: b.now - MIN });
+  const from = b.storageLog.length;
+  await arrive(b, items);
+  await b.advance(100);
+  const [first] = b.storageLog.slice(from).filter((l) => l.area === 'local' && l.op === 'set');
+  assert.deepEqual([first.value.sources?.some((s) => s.id === MINE.id), first.value.proxies?.[0].source, first.value.sync?.srcDel.length], [false, 'manual', 1]);
+});
+
+for (const [what, msg, sent] of [
+  ['ayar', { cmd: 'saveSettings', settings: { timeout: 5000 } }, (s) => s?.settings.timeout === 5000],
+  ['kaynak', { cmd: 'saveSources', sources: [PLAIN] }, (s) => !!s?.sources.some((x) => x.id === PLAIN.id)],
+]) {
+  test(`K99: değişiklik (${what}) "gönderilecek" işaretiyle tek yazmada saklanır: arada sonlanan çalışan onu göndermeyi unutmaz`, async (t) => {
+    const b = await mockBrowser(t, { firefox: true, local: local({ proxies: [fav('31.1.0.1')], sync: syncState() }) });
+    b.apiDelay['storage.local.set'] = 1000;
+    b.send(msg);
+    await b.advance(1010); // ilk yazma bitti
+    b.kill('tarayıcı kapandı');
+    for (const a of b.alarms.values()) b.clock.clear(a.timer);
+    b.alarms.clear();
+    delete b.apiDelay['storage.local.set'];
+    await b.emit('startup');
+    await b.advance(5 * MIN);
+    assert.equal(sent(b.syncSnapshot()), true);
+  });
+}
+
+test('K99: biten testin sonuçları "gönderilecek" işaretinden önce saklanmaz: o sırada sonlanan çalışan onları göndermeyi unutmaz', async (t) => {
+  const b = await mockBrowser(t, { firefox: true, local: local({ settings: { ...QUIET, sslTest: false }, proxies: [px({ host: '31.1.0.1', status: 'new' })], sync: syncState() }) });
+  b.net.proxies['31.1.0.1:8080'] = { exit: '203.0.113.7' };
+  await b.cmd('test', { ids: [P1] });
+  b.apiDelay['storage.local.set'] = 1000;
+  assert.ok(await b.until(() => b.apiLog.some((a) => a.detail?.startsWith('proxies')), 60000));
+  b.kill('tarayıcı kapandı'); // başlamış yazma tamamlanır
+  for (const a of b.alarms.values()) b.clock.clear(a.timer);
+  b.alarms.clear();
+  delete b.apiDelay['storage.local.set'];
+  await b.advance(2000);
+  assert.equal(b.local.proxies[0].status, 'alive');
+  await b.emit('startup');
+  await b.advance(5 * MIN);
+  assert.equal(b.syncSnapshot()?.proxies.length, 1);
+});
+
+// ---------------------------------------------------------------- K100: açık sayfa
+
+test('K100: başka cihazdan gelen kaynak, kaydı sürerken de açık sayfaya ulaşır: o sırada yapılan bir kaynak seçimi onu silmez', async (t) => {
+  const b = await mockBrowser(t, { local: local({ proxies: [fav('31.1.0.1')], sync: syncState() }) });
+  const page = await b.openPort();
+  b.apiDelay['storage.local.set'] = 3000; // yavaş disk
+  arrive(b, await remoteItems({ at: b.now, sources: [PLAIN], srcTs: { [PLAIN.id]: b.now - MIN }, sourcesTs: b.now - MIN }));
+  await b.advance(500);
+  const { sources } = page.messages.filter((m) => m.type === 'full').at(-1).state; // sayfanın listesi: kaydederken tümü gönderilir
+  await b.cmd('saveSources', { sources: sources.map((s) => (s.id === 'spys' ? { ...s, enabled: !s.enabled } : s)) });
+  assert.equal((await b.state()).sources.some((s) => s.id === PLAIN.id), true);
+  assert.deepEqual(b.local.sync.srcDel, []);
 });

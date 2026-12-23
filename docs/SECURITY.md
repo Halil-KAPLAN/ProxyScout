@@ -5,7 +5,7 @@ rarely shows up as a crash. It shows up as a request that quietly leaves from th
 password that reaches the wrong server, or a list that calls dead proxies alive.
 
 This file records the rules the code keeps, why each one exists and which tests enforce it. It was
-written after the code audit of version 1.2.7; the findings (K1 to K90) are listed at the end.
+written after the code audit of version 1.2.7; the findings (K1 to K100) are listed at the end.
 [DEVELOPMENT.md](DEVELOPMENT.md) explains how things work; this file says what must not break.
 
 **Read it before changing anything under `extension/`, `tools/` or `.github/`.**
@@ -358,19 +358,27 @@ throws) counts as not granted. Guards: `bg` K25, `tests/sync.test.mjs` K25, `tes
 `driveClientId` are neither written to nor taken from a snapshot. Guard: `tests/sync.test.mjs`
 ("cihazda kalan ayarlar…").
 
-**Y5. One sync step at a time.** Every pull, push and clean-up runs on one chain (`chainSync`);
-state is assigned before the first `await` of a merge. A settings save does not wait behind it.
-Guards: `bg` K11, K50.
+**Y5. One sync step at a time, and a merge is one step.** Every pull, push and clean-up runs on one
+chain (`chainSync`); a settings save does not wait behind it. Everything a merge waits for
+(`loadGeo`, the data permission) is awaited before it starts; from `mergeSnapshot` to the save there
+is no `await`, and the values, their stamps and the "seen" mark are saved in one write (C6). Written
+one after the other, a worker that stopped in between kept the old value under the new stamp, and
+then no device sent the change again. An open page gets the merged state before the save has
+finished: it sends the whole source list back, and a choice made with the old list would delete what
+had just arrived. Guards: `bg` K11, K50, `tests/background-sync.test.mjs` K99, K100.
 
 **Y6. Switching sync off removes the copy.** Guard: `bg` K25.
 
 **Y7. A remote Drive file that disappeared is created again.** Guard: `tests/sync.test.mjs` K23.
 
 **Y8. A copy that cannot be read is neither an error nor merged.** A damaged copy, one mixed from
-two writes or one larger than 8 MB is logged once and overwritten by the next push (`unreadableCopy`).
+two writes, one larger than 8 MB or one that is not a snapshot of this format (`isSnapshot`: format
+number, device ID, time) is logged once and overwritten by the next push (`unreadableCopy`). It is
+never marked as merged: the change that another device had put there would be lost without a word.
 A device that only reads it writes its own copy, at most once in six hours (`HEAL_GAP`), so that
 devices that cannot read each other do not write in turns. A transport error still stops the push:
-a newer copy that could not be fetched must not be overwritten blindly. Guard: `tests/background-sync.test.mjs` K67.
+a newer copy that could not be fetched must not be overwritten blindly.
+Guards: `tests/background-sync.test.mjs` K67, K91, `tests/sync.test.mjs` K91.
 
 **Y9. "Seen" is the identity of a snapshot, not its time.** A copy is skipped when its device ID and
 time (`snapshotId`) are in the target's `seen` list. Comparing times skipped every snapshot of a
@@ -383,9 +391,13 @@ device, the time of the newest snapshot its writer has merged, directly or throu
 A device that reads a snapshot which does not acknowledge its own last push (`lacksPush`, `sent`)
 pushes the merged state once more. The map is untrusted input (keys checked like source IDs, times
 clamped, the 32 newest devices kept); a stored ack that lies in the future is dropped when the
-clock is right again (`clampLocalStamps`). A snapshot without a map (an older version), and a full
-map that does not name this device, say nothing and trigger no push. The merge itself still runs
-inside the queue (Y5). Guards: `tests/background-sync.test.mjs` K69, `tests/sync.test.mjs` K69.
+clock is right again (`clampLocalStamps`). The map is always written, empty too: an empty one says
+"I have merged nobody", the first push of a new device. A snapshot without a map (an older version),
+and a full map that does not name this device, say nothing and trigger no push. The same answer goes
+to a copy that left passwords or list addresses out (`partial`): a device that shares them writes the
+full state once more, because a third device could not get them from that copy. A device that does
+not share them, or has none, stays silent. The merge itself still runs inside the queue (Y5).
+Guards: `tests/background-sync.test.mjs` K69, K92, K98, `tests/sync.test.mjs` K69, K92, K98.
 
 **Y11. A "My proxies" list and its rows travel together.** While the list is not sent (Y3) its rows
 are not sent either, favourites excepted: they would arrive without the list and be kept for good.
@@ -395,22 +407,38 @@ measured against its previous complete download (`listCount`), not against the r
 list under half that size removes nothing once, and is believed when the next download agrees.
 Guards: `tests/sync.test.mjs` K70, `tests/background-sync.test.mjs` K70.
 
-**Y12. A change that waits to be sent survives a lost alarm.** The wait is saved with the sync
-status (`pending`); the alarm is created again, only when it is missing (W2), at start-up and after
-every pull that succeeded. A push ends the wait unless it failed on the network or a new change
-arrived while it ran. The cap of three retries in a row stays. Guard: `tests/background-sync.test.mjs` K71.
+**Y12. A change waits until its target has it.** Each target keeps its own mark (`due`), saved in the
+same write as the change itself (a job: before its results); only a push to that target that
+succeeded, with no newer change since, removes it. A push writes only to targets that wait, so an
+outage of Google Drive does not rewrite browser sync. A failed push is tried again after 10 minutes,
+three times, and after that at most once an hour (`armPush`), and then only when a pull succeeded or
+the extension starts: without a network no alarm keeps waking the worker. Any other failure (quota,
+sign-in) goes straight to the hourly pace. A pull that succeeds after one that failed ends the wait
+at once. The alarm is created again when it is missing (W2), and removed when nothing waits any more.
+Guards: `tests/background-sync.test.mjs` K71, K93, K95, K99.
 
 **Y13. A stamp never gains time on the way.** Test times travel as whole minutes, rounded down;
 flag times keep a resolution of 60 ms. Rounding to the nearest minute let an older result from
 another device replace a newer local one, and undid a favourite removed within the same minute.
 Guard: `tests/sync.test.mjs` K72.
 
-**Y14. A Drive request ends.** Every request, its body included, is cut off after 25 s (`CALL_MS`)
-and then counts as a network error: the queue moves on and the push is retried. Guard: `tests/background-sync.test.mjs` K76.
+**Y14. A Drive step ends.** Every request, its body included, and every silent renewal of the token
+is cut off after 25 s (`CALL_MS`) and then counts as a network error: the queue moves on and the push
+is retried. The second attempt with a renewed token has a time of its own. Reading the account's
+e-mail address while connecting ends after 10 s and is not needed for the connection.
+Guards: `tests/background-sync.test.mjs` K76, K96, `tests/sync.test.mjs` K96.
 
-**Y15. The sync status says what is true now.** A pull that succeeded clears an earlier error. A
-Google window that was closed while reconnecting leaves a working Drive connection as it was; only
-a missing Drive permission drops it. Guards: `tests/background-sync.test.mjs` K75, K77.
+**Y15. The sync status says what is true now.** A pull that succeeded clears an earlier pull error;
+the error of a push (`pushError`) stays until a push succeeds. Without a network a Google sign-in that
+cannot be renewed is a network error, not "expired, connect again". A Google window that was closed
+while reconnecting leaves a working Drive connection as it was; only a missing Drive permission
+drops it. Guards: `tests/background-sync.test.mjs` K75, K77, K94.
+
+**Y16. No change, no push.** Work that runs by itself asks for a push only when it changed something:
+a job counts the rows it touched (`rowsRev`), a download touches a known row only when a field
+differs. Every push that is not needed is a chance to overwrite another device's change, and the
+browser limits the writes.
+Guard: `tests/background-sync.test.mjs` K97.
 
 ### Pages
 
@@ -482,6 +510,10 @@ denetimi…").
   including sync and data stored by an older version (I5)?
 
 **Sync**
+- **Run the several-device test with more seeds: `node tests/sync-world.test.mjs 1-20`** (about a
+  minute). Three devices change things at nearly the same moment, with outages and workers that stop
+  half-way; every device must end with the last value of everything, and the writing must stop. A
+  sync change that looks right in a test with two devices often fails here.
 - Is the new field validated in `unpackProxy` / `validSource` / `cleanSetting` (Y1)?
 - Should it leave the device at all (Y3, Y4)?
 - Does the work run inside `chainSync` (Y5)?
@@ -491,6 +523,9 @@ denetimi…").
   skipped for good (Y8, Y9)?
 - If the push fails, is interrupted or is overwritten by another device, is the change sent later
   (Y10, Y12)? Can two devices end up answering each other without end?
+- Is there an `await` between taking something from a snapshot and saving it, or between a change and
+  its `markDue` (Y5, Y12)? What is left if the worker stops there?
+- Does it push when nothing changed (Y16), or write to a target that was not waiting (Y12)?
 - Does a new stamp or status field pass `clampLocalStamps`, and is it reset with `seenTs`?
 - What happens to rows whose source is not sent (Y11)?
 
@@ -604,6 +639,16 @@ denetimi…").
 | K88 | Results were written although control of the setting was lost while the test waited for proof | `bg` K88 |
 | K89 | The site results of the connected proxy, refreshed after connecting, could come from another route: a take-over, a job's site map, a bypassed site, an outage | `bg` K89 |
 | K90 | Connecting during a "My proxies" download sent the redirected list request (with the customer key) through the connected proxy, and so did every list request when the direct rule could not be installed | `bg` K90 |
+| K91 | A copy in the account that was not a sync snapshot (another format, a damaged Drive file) was marked as merged: it was neither reported nor replaced | `tests/background-sync.test.mjs` K91, `tests/sync.test.mjs` K91 |
+| K92 | The first push of a new device named nobody it had merged, which read as "an older version": a push it had overwritten was not sent again | `tests/background-sync.test.mjs` K92, `tests/sync.test.mjs` K92 |
+| K93 | A change that could not be sent was forgotten after an error other than a network error, when the retries were used up and when it was made during an upload to Drive | `tests/background-sync.test.mjs` K93 |
+| K94 | The error of a push that failed disappeared from the sync status at the next pull; without a network, Google Drive was shown as "expired, connect again" | `tests/background-sync.test.mjs` K94 |
+| K95 | One change was written twice (a worker woken by the alarm, "Sync now"); while Drive was down the push was repeated without end and rewrote browser sync every time | `tests/background-sync.test.mjs` K95 |
+| K96 | A silent Google sign-in that never answered held the sync queue; the second attempt of a request had only the rest of the first one's time | `tests/background-sync.test.mjs` K96, `tests/sync.test.mjs` K96 |
+| K97 | The hourly "My proxies" download wrote to sync although nothing had changed | `tests/background-sync.test.mjs` K97 |
+| K98 | A device without password sync replaced the copy that carried passwords and list addresses: a device that connected later never got them | `tests/background-sync.test.mjs` K98, `tests/sync.test.mjs` K98 |
+| K99 | A worker that stopped during a merge kept the new stamps without the values, or a change without its "to be sent" mark: the change was lost on that device, or never sent | `tests/background-sync.test.mjs` K99 |
+| K100 | An open page got what sync had brought only after it was saved: switching a source in that moment deleted the custom source that had just arrived, on every device | `tests/background-sync.test.mjs` K100 |
 
 ## Known limits
 
@@ -636,9 +681,15 @@ trade-off.
   snapshots by their time (Y9). A copy left in the account is not removed when sync was switched
   off under 1.2.7, or when the Google token had already expired at the moment Drive was
   disconnected.
+- **A copy written by a later version in another format** counts as unreadable here (Y8): this version
+  overwrites it, at most once in six hours unless it has changes of its own. A change of
+  `SNAPSHOT_VERSION` therefore needs a plan for devices that are not updated yet.
+- **Two accounts are two circles.** What arrives through Google Drive is not passed on to browser sync
+  by itself, and the other way round; it goes along with this device's next push there.
 - **Proxy deletions are not synced**, removing a favourite from a proxy that is not working does not
-  reach other devices, and a favourite from another device is silently not added when the list is
-  full. Y11 covers one case only: a device that cannot download a "My proxies" list itself (the
+  reach other devices, nor does removing it from a "My proxies" row on a device without password
+  sync (the row is no longer in its copy), and a favourite from another device is silently not added
+  when the list is full. Y11 covers one case only: a device that cannot download a "My proxies" list itself (the
   provider allows another device's address only) keeps the addresses the list has dropped, and rows
   that an older version already relabelled "added by hand" stay.
 - **A device whose clock runs far ahead** answers every snapshot of another device with one more
