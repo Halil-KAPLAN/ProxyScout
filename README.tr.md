@@ -48,11 +48,12 @@ sayfasında **Geliştirici modu**nu açın ve **Paketlenmemiş öğe yükle** �
     da proxy IP adresiyle değil alan adıyla verilmiştir).
 
   Yalnızca HTTP testini geçenler ayrı bir **Yalnız HTTP** grubunda listelenir: HTTPS siteleri açamadıkları
-  için çalışan sayılmazlar. Çalışan bir proxy tek bir bağlantı hatası, zaman aşımı ya da sunucu hatasıyla
-  (HTTP 5xx) **Ölüler**e taşınmaz: hemen bir kez daha denenir, o da başarısız olursa taşınır (yönlendirme
-  ya da değiştirilmiş içerik gibi başka bir yanlış yanıt ise ilk seferde sayılır). Bir proxy ancak test
-  sunucusunun yanıt verdiği biliniyorken (doğrudan ya da başka bir proxy üzerinden) başarısız sayılır: ağ
-  ya da sunucu kesintisinde proxy'ler toplu hâlde **Ölüler**e taşınmaz, durumlarını korur.
+  için çalışan sayılmazlar. Bir proxy ancak test sunucusunun yanıt verdiği biliniyorken (doğrudan ya da
+  başka bir proxy üzerinden) başarısız sayılır: ağ ya da sunucu kesintisinde proxy'ler toplu hâlde
+  **Ölüler**e taşınmaz, durumlarını korur. Çalışan bir proxy tek bir bağlantı hatası, zaman aşımı ya da
+  sunucu hatasıyla da (HTTP 5xx) **Ölüler**e taşınmaz: test sunucusunun yanıt verdiği görülünce ikinci kez
+  denenir, o da başarısız olursa taşınır (yönlendirme ya da değiştirilmiş içerik gibi başka bir yanlış
+  yanıt ise ilk seferde sayılır).
 - **Site testi:** en iyi 30 çalışan proxy seçtiğiniz siteleri de açmayı dener (varsayılan olarak YouTube,
   Discord, Google, Instagram ve X; **Ayarlar → Site testi**'nden site ekleyip çıkarabilirsiniz). Her satırda
   hangi sitelerin ne kadar sürede açıldığı görünür, ör. `YT 320 · DC —`; **YouTube açılanlar** filtresi
@@ -123,8 +124,9 @@ senkronla**); kapalıyken bu listelerin indirdiği proxy'ler de (favoriler dış
 seçenek cihaza özeldir ve yeni kurulumlarda kapalıdır (seçenek gelmeden önce senkrona
 yazmış bir kurulumda açık kalır); Firefox ayrıca "kimlik doğrulama bilgisi" veri iznini ister. Seçeneği
 kapatınca bu bilgiler tarayıcının yazdığı bir sonraki kopyaya girmez; daha önce almış olan
-tarayıcılarda kalır. Üç ayar daha cihazda kalır, senkronlanmaz: tarayıcı senkronu anahtarı, WebRTC
-koruması ve kendi Google istemci kimliğiniz.
+tarayıcılarda kalır. Bu bilgileri almayan tarayıcıda böyle bir proxy **Şifre gerekli** olarak görünür:
+orada şifresiyle içe aktarın ya da seçeneği iki tarayıcıda da açın. Üç ayar daha cihazda kalır,
+senkronlanmaz: tarayıcı senkronu anahtarı, WebRTC koruması ve kendi Google istemci kimliğiniz.
 
 - **Tarayıcı senkronu** (kurulum gerektirmez, varsayılan olarak açıktır): tarayıcıya giriş yaptığınız
   hesapla çalışır (Chrome: Google, Edge: Microsoft, Firefox: Mozilla), yalnızca aynı tarayıcılar arasında
@@ -145,6 +147,15 @@ Kendi Google istemcinizi kullanmak için (ör. bir çatalda):
 - Ücretsiz/açık proxy'ler güvenilir değildir: şifresiz (`http://`) trafiğinizi görebilir veya
   değiştirebilirler. Şifre girdiğiniz ya da hassas işlem yaptığınız sitelerde kullanmayın. HTTPS siteler
   uçtan uca şifreli kalır.
+- Windows: bir proxy, kullanıcı adı ve şifre yerine Windows oturumunuzu (NTLM ya da Negotiate)
+  isteyebilir. Chrome, Edge ve Opera buna size sormadan kendiliğinden yanıt verir: proxy, Windows hesap
+  adınızı ve şifrenizden hesaplanan bir yanıt alır; zayıf bir şifre bu yanıttan tahmin edilebilir. Bu,
+  böyle bir proxy yalnızca test edilirken de olabilir ve ProxyScout bunu bu tarayıcılarda engelleyemez.
+  Tarayıcının `AuthSchemes` ilkesi `basic,digest` yapılırsa kapanır
+  ([Chrome](https://chromeenterprise.google/policies/auth-schemes/),
+  [Edge](https://learn.microsoft.com/deployedge/microsoft-edge-browser-policies/authschemes));
+  Windows oturumuyla açılan kurum siteleri ve proxy'leri o zaman bu tarayıcıda çalışmaz. Firefox'ta
+  ProxyScout bu yanıtı keser; bu yüzden Windows oturumu isteyen bir proxy orada çalışmaz.
 - Gizli pencereler, eklentiye orada izin vermedikçe proxy'den geçmez: Chrome ve Opera'da eklentinin
   ayrıntılar sayfasındaki **Gizli modda izin ver** (Allow in Incognito; Edge'de InPrivate), Firefox'ta
   **Gizli pencerelerde çalıştır** (Run in Private Windows) seçeneği. İzin verilene kadar bu pencereler

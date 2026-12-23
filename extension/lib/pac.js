@@ -154,7 +154,7 @@ function pxDecide(cfg, url, host, now) {
   i = url.lastIndexOf('__pxc=');
   if (i !== -1) {
     m = /^__pxc=([0-9a-z]{1,8})~(PROXY|SOCKS5?)~([0-9A-Za-z.-]{1,253})~([0-9]{1,5})~([0-9a-f]{16})(?:[&#]|$)/.exec(url.substring(i, i + 300));
-    if (m && pxValid(key, now, m[1], 'c|' + m[1] + '|' + m[2] + '~' + m[3] + '~' + m[4], m[5])) return pxVia(m[2], m[3], m[4]);
+    if (m && pxValid(key, now, m[1], 'c|' + m[1] + '|' + host + '|' + m[2] + '~' + m[3] + '~' + m[4], m[5])) return pxVia(m[2], m[3], m[4]);
   }
   if (host.substring(0, 3) === 'pxs') {
     m = /^pxs([0-9a-z]{1,8})-([h45])-([0-9]{1,3})-([0-9]{1,3})-([0-9]{1,3})-([0-9]{1,3})-([0-9]{1,5})-([0-9a-z]{1,16})-([0-9a-f]{12})\.cloudflareaccess\.com$/.exec(host);
@@ -199,19 +199,25 @@ const exp36 = (now) => (Math.floor(now / 1000) + MARKER_TTL).toString(36);
 
 const DIR_TOKEN = { http: 'PROXY', socks4: 'SOCKS', socks5: 'SOCKS5' };
 
-export function checkMarker(token, p, now = Date.now()) {
-  const e = exp36(now);
-  const body = `${DIR_TOKEN[p.type] || 'PROXY'}~${p.host}~${p.port}`;
-  return `__pxc=${e}~${body}~${pxMac(token, `c|${e}|${body}`, 16)}`;
+// URL işaretleri isteğin gittiği alan adına bağlıdır: görülen bir işaret başka bir adrese giden isteği (modem, yerel ağ,
+// başka bir site) saptırmak için kullanılamaz. Alan adı PAC'in gördüğü biçime (küçük harf, köşeli parantezsiz) çevrilir.
+function pacHost(host) {
+  // Alan adsız işaret hiçbir isteğe uymaz: istek sessizce sıradan yoldan gideceğine hata verilir.
+  if (typeof host !== 'string' || !host) throw new TypeError('işaret: host gerekli');
+  return host.toLowerCase().replace(/^\[(.*)\]$/, '$1');
 }
 
-// Doğrudan gidecek isteğin işareti. Alan adına bağlıdır: görülen bir işaret başka bir siteye giden isteği
-// doğrudan çıkarmak için kullanılamaz. host, PAC'in gördüğü biçime (küçük harf, köşeli parantezsiz) çevrilir.
-export function directMarker(token, host, now = Date.now()) {
-  // Alan adsız işaret hiçbir isteğe uymaz; istek sessizce proxy'den geçeceğine (eski çağrı: directMarker(token)) hata verilir.
-  if (typeof host !== 'string' || !host) throw new TypeError('directMarker: host gerekli');
+// host adresine giden isteği p üzerinden geçiren işaret (HTTP testi).
+export function checkMarker(token, p, host, now = Date.now()) {
   const e = exp36(now);
-  return `__pxd=${e}~${pxMac(token, `d|${e}|${host.toLowerCase().replace(/^\[(.*)\]$/, '$1')}`, 16)}`;
+  const body = `${DIR_TOKEN[p.type] || 'PROXY'}~${p.host}~${p.port}`;
+  return `__pxc=${e}~${body}~${pxMac(token, `c|${e}|${pacHost(host)}|${body}`, 16)}`;
+}
+
+// host adresine doğrudan gidecek isteğin işareti.
+export function directMarker(token, host, now = Date.now()) {
+  const e = exp36(now);
+  return `__pxd=${e}~${pxMac(token, `d|${e}|${pacHost(host)}`, 16)}`;
 }
 
 // Adresi doğrudan gidecek biçimde işaretler (işaret, adresin alan adına bağlanır).

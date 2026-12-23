@@ -70,11 +70,31 @@ export function applyI18n(root = document) {
 }
 
 // Arayüz sayfaları için: kayıtlı dil ayarını okuyup uygula.
+const known = (l) => (LANGS.includes(l) ? l : 'auto');
+
 export async function initLang() {
-  let setting = 'auto';
+  let setting;
   try {
-    setting = (await chrome.storage.local.get('settings')).settings?.lang || 'auto';
+    setting = sessionStorage.getItem('lang');
+    sessionStorage.removeItem('lang');
   } catch {}
+  try {
+    setting ||= (await chrome.storage.local.get('settings')).settings?.lang;
+  } catch {}
+  setting = known(setting);
   setLang(resolveLang(setting));
   return setting;
+}
+
+// Dil sayfa açılırken seçilir: arka planınki farklıysa sayfa yenilenir. İstenen dil yenilenen sayfaya bırakılır,
+// depodan okunsaydı kaydedilemeyen bir dil değişikliği sayfayı durmadan yeniletirdi.
+export function reloadForLang(wanted, used) {
+  if (known(wanted) === used) return false;
+  try {
+    sessionStorage.setItem('lang', known(wanted));
+  } catch {
+    return false;
+  }
+  location.reload();
+  return true;
 }

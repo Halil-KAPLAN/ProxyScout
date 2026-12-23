@@ -3,7 +3,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
 import { MESSAGES } from '../extension/lib/messages.js';
-import { t, has, setLang, errorText, num } from '../extension/lib/i18n.js';
+import { t, has, setLang, errorText, num, initLang, reloadForLang } from '../extension/lib/i18n.js';
+import { DEFAULT_SETTINGS, routeScope } from '../extension/lib/settings.js';
 import { DEFAULT_SOURCES, sourceTypes, enabledTypes, sourceHome } from '../extension/lib/sources.js';
 import { esc, flag, countryName, failText, typeName, createStore } from '../extension/lib/ui.js';
 
@@ -252,6 +253,51 @@ test('Kaynaklar sayfası: indirme sürerken Durdur düğmesi ve HTTPS açıklama
   assert.match(js, /\$\('#srcStop'\)\.hidden = !j;/);
 });
 
+test('K120: açma/kapama komutu hata verirse anahtar bilinen durumdan çizilir (kapatma, kaydı yazılamasa da yürürlüktedir)', () => {
+  for (const [file, draw] of [['manager.js', 'renderHeader();'], ['popup.js', 'render();']]) {
+    const [, handler] = /send\('setEnabled', \{ enabled: on \}\);([\s\S]*?)\n\}\);/.exec(read(file).replace(/\r\n/g, '\n'));
+    assert.ok(handler.includes(`catch (err) {\n    ${draw}`), file);
+    assert.doesNotMatch(handler, /\.checked = /, file);
+  }
+});
+
+test("K124: popup ve yönetici, bağlantının yanında proxy'den geçmeyenleri de yazar", () => {
+  for (const f of ['popup.js', 'manager.js']) assert.match(read(f), /const scope = routeScope\(store\.settings\);[\s\S]{0,120}\[a\.failed && failText\(a\.failed\), scope && t\(\.\.\.scope\),/, f);
+  const bypass = [...DEFAULT_SETTINGS.bypass];
+  assert.deepEqual([{}, DEFAULT_SETTINGS, { bypass, routeOnly: true, onlySites: [] }, { bypass, routeOnly: false, onlySites: ['a.com'] }].map(routeScope), [null, null, null, null]);
+  assert.deepEqual(routeScope({ bypass: [...bypass, 'a.com'], routeOnly: true, onlySites: ['b.com', 'c.com'] }), ['conn.onlySites', { n: 2 }]);
+  assert.deepEqual(routeScope({ bypass: [...bypass, 'a.com', '*.b.com'] }), ['conn.bypass', { n: 2 }]);
+});
+
+test('K125: kayıtlı dil bilinmiyorsa ya da yeni dil kaydedilemediyse sayfa durmadan yenilenmez', async (t) => {
+  const names = ['chrome', 'location', 'sessionStorage'];
+  const old = names.map((k) => Object.getOwnPropertyDescriptor(globalThis, k));
+  t.after(() => names.forEach((k, i) => (old[i] ? Object.defineProperty(globalThis, k, old[i]) : delete globalThis[k])));
+  const put = (k, value) => Object.defineProperty(globalThis, k, { configurable: true, writable: true, value });
+  // saved: depodaki dil; background: arka planın (denetlenmiş) dili. Sayfa yenilenmeyi bırakana dek açılır.
+  const open = async (saved, background, keeps = true) => {
+    const tab = new Map();
+    let loads = 0;
+    let again = true;
+    put('chrome', { storage: { local: { get: async () => ({ settings: { lang: saved } }) } }, i18n: { getUILanguage: () => 'tr' } });
+    put('sessionStorage', { getItem: (k) => tab.get(k) ?? null, removeItem: (k) => tab.delete(k), setItem: (k, v) => { if (!keeps) throw new Error('kapalı'); tab.set(k, v); } });
+    put('location', { reload: () => (again = true) });
+    let used;
+    while (again && loads < 10) {
+      again = false;
+      loads++;
+      used = await initLang();
+      reloadForLang(background, used);
+    }
+    return [loads, used];
+  };
+  assert.deepEqual([await open('tr', 'tr'), await open(undefined, undefined)], [[1, 'tr'], [1, 'auto']]);
+  assert.deepEqual(await open('de', 'auto'), [1, 'auto']); // 1.2.7'nin bir kopyadan aldığı bilinmeyen dil
+  assert.deepEqual(await open('tr', 'en'), [2, 'en']); // yeni dil kaydedilemedi: sayfa yine de yeni dilde açılır
+  assert.deepEqual(await open('tr', 'en', false), [1, 'tr']);
+  for (const f of ['popup.js', 'manager.js']) assert.match(read(f), /if \(full && reloadForLang\(store\.settings\.lang, langSetting\)\) return;/, f);
+});
+
 test('manifest yerelleştirmesi', () => {
   const m = JSON.parse(read('manifest.json'));
   for (const l of ['en', 'tr']) {
@@ -278,3 +324,109 @@ test('çalışanların alt kategorileri çakışmaz, toplamı çalışanlara eş
   assert.deepEqual(subs.filter((c) => c.test(best, {})).map((c) => c.id), ['eliteSsl']);
   assert.equal(cat('httpOnly').parent, undefined, 'Yalnız HTTP, Çalışanlar grubunun altında değil');
 });
+
+// ---------------------------------------------------------------- K6: sayfaların HTML olarak yazdığı veri
+
+const MARKUP = `<"'&>`; // bu karakterler yan yana yalnızca kaçışlanmadan yazılan veride kalır
+const evil = (name) => name + MARKUP;
+// Verilmeyen her alanı kötü niyetli bir metin olan kayıt: sonradan gösterilmeye başlanan bir alan da denenmiş olur.
+const evilRecord = (fields) => new Proxy(fields, { get: (o, k) => (k in o || typeof k === 'symbol' ? o[k] : evil(k)) });
+
+// Eklenti sayfasını sahte bir belgede gerçekten çalıştırır. html: HTML olarak, text: düz metin olarak yazılan her şey.
+async function runPage(t, file, { stored = {}, answers = [] }) {
+  const [html, text, els, listeners] = [[], [], new Map(), []];
+  const find = (sel) => els.get(sel) || els.set(sel, element()).get(sel);
+  function element() {
+    const on = {};
+    const own = {
+      then: undefined, children: [], dataset: {}, style: { setProperty() {} }, classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
+      scrollTop: 0, scrollLeft: 0, scrollHeight: 0, scrollWidth: 0, clientHeight: 0, clientWidth: 0, childElementCount: 0, getBoundingClientRect: () => ({ width: 100 }),
+      elements: new Proxy({}, { get: (_, k) => find('alan ' + String(k)) }), querySelector: find, closest: find, querySelectorAll: () => [],
+      addEventListener: (type, f) => (on[type] ||= []).push(f),
+      click: () => on.click.forEach((f) => f({ target: element(), preventDefault() {}, stopPropagation() {} })),
+    };
+    // Tanınmayan üye bir şey yapmayan işlevdir; insertAdjacentHTML gibi HTML alan bir işlevin aldığı metin de kaydedilir.
+    return new Proxy(own, {
+      get: (o, k) => (k in o ? o[k] : (...args) => void (/html/i.test(String(k)) && html.push(...args.map(String)))),
+      set: (o, k, v) => ((/html$/i.test(String(k)) ? html : text).push(String(v)), (o[k] = v), true),
+    });
+  }
+  const fakes = {
+    document: Object.assign(element(), { body: element(), documentElement: element(), createElement: element, getElementById: (id) => find('#' + id) }),
+    window: element(),
+    location: { hash: '', reload: () => assert.fail('sayfa yeniden yüklendi') },
+    localStorage: { getItem: (k) => stored[k] ?? null, setItem() {} },
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    ResizeObserver: class { observe() {} },
+    requestAnimationFrame: (f) => void f(),
+    cancelAnimationFrame() {},
+    // Tek bir STUN adayı bildirir: adresi uzaktaki sunucunun yanıtıdır.
+    RTCPeerConnection: class {
+      createDataChannel() {}
+      createOffer() {}
+      setLocalDescription() {
+        for (const candidate of [{ candidate: `candidate:1 1 udp 1 ${evil('stun')} 9 typ srflx` }, null]) this.onicecandidate({ candidate });
+      }
+      close() {}
+    },
+    chrome: {
+      runtime: {
+        connect: () => ({ onMessage: { addListener: (f) => listeners.push(f) }, onDisconnect: { addListener() {} }, disconnect() {} }),
+        sendMessage: async () => answers.shift(),
+        getManifest: () => ({ version: '1.0.0' }),
+      },
+      storage: { local: { get: async () => ({}) } },
+      commands: { getAll: async () => [{ name: 'toggle-proxy', shortcut: evil('kısayol') }] },
+    },
+  };
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  for (const [k, value] of Object.entries(fakes)) {
+    const old = Object.getOwnPropertyDescriptor(globalThis, k);
+    Object.defineProperty(globalThis, k, { value, configurable: true, writable: true });
+    t.after(() => (old ? Object.defineProperty(globalThis, k, old) : delete globalThis[k]));
+  }
+  t.after(() => setLang('en'));
+  await import(`../extension/${file}?k6`);
+  const settled = async () => { for (let i = 0; i < 20; i++) await new Promise(setImmediate); };
+  return { html, text, tell: (msg) => (listeners.forEach((f) => f(msg)), settled()), click: (sel) => (find(sel).click(), settled()) };
+}
+
+// Arka planın sayfalara gönderdiği durum: her tür satır, kaynak, kayıt satırı ve senkron durumu bir kez geçer.
+function evilState() {
+  const site = `https://"'&site.example/${evil('yol')}`; // kısa adı da özel karakterlerden oluşur
+  const row = (n, o) => evilRecord({ id: evil('id' + n), checking: false, fav: true, mine: true, user: '', needsAuth: false, status: 'alive', ssl: true, sites: { [site]: evilRecord({ ok: n === 1 }) }, ...o });
+  const source = (n, o) => evilRecord({ id: evil('kaynak' + n), custom: true, mine: false, enabled: true, feeds: ['http', evil('tür')].map((type) => ({ type, url: `https://"'&home.example/${evil('liste')}` })), types: null, error: '', ...o });
+  return {
+    proxies: [row(1), row(2, { ssl: false, error: '' }), row(3, { status: 'dead' }), row(4, { status: evil('durum') }), row(5, { source: evil('kaynak1') }), row(6, { needsAuth: true })],
+    settings: { ...DEFAULT_SETTINGS, lang: 'auto', siteTest: true, sites: [site] },
+    sources: [source(1), source(2, { mine: true, error: evil('kaynakHatası') })],
+    logs: [evilRecord({ t: 1, key: '' }), evilRecord({ t: 1, key: 'log.dlFail', params: evilRecord({}) })],
+    active: { enabled: true, id: evil('id1'), failed: null, since: 1 },
+    sync: { chrome: evilRecord({ enabled: true, available: true, error: evil('senkronHatası') }), drive: evilRecord({ available: true, connected: true, configured: true, error: null }) },
+    connecting: null, job: null, control: '', realIp: evil('gerçekIp'),
+  };
+}
+// Ardından gelen güncelleme: yeni kayıt satırları, süren bağlanma.
+const evilPatch = () => ({ ...evilState(), type: 'patch', removed: [], connecting: evil('id2') });
+
+for (const [file, stored, fields, use] of [
+  ['manager.js', {}, ['host', 'type', 'city', 'error', 'source', 'name', 'msg', 'email', 'ip', 'ipHatası'], async (page) => {
+    await page.click('#btnLog');
+    await page.tell(evilPatch());
+    await page.click('#btnMyIp');
+    await page.click('#leakAgain');
+  }],
+  ['popup.js', { popupTab: 'fav' }, ['host', 'type', 'city', 'error'], (page) => page.tell(evilPatch())],
+]) {
+  test(`K6: listeden, senkrondan ya da bir sunucudan gelen metin sayfaya HTML olarak giremez (${file})`, async (t) => {
+    const answers = [{ ok: true, data: evilRecord({ countryCode: 'DE' }) }, { ok: false, error: evil('ipHatası') }]; // iki IP sorgusunun yanıtı
+    const page = await runPage(t, file, { stored, answers });
+    await page.tell({ type: 'full', state: evilState() });
+    await use(page);
+    const raw = page.html.flatMap((h) => h.match(/.{0,60}(?:<"|"'|'&|&>).{0,20}/g) || []);
+    assert.deepEqual(raw, [], file + ': HTML olarak kaçışlanmadan yazılan veri; esc(), num() ya da flag() kullanın');
+    // Deneme boşa çalışmadı: bu alanlar sayfada gerçekten göründü.
+    const shown = [...page.text, ...page.html].join('\n').replaceAll('&lt;&quot;&#39;&amp;&gt;', MARKUP).toLowerCase();
+    assert.deepEqual(fields.filter((f) => !shown.includes(evil(f).toLowerCase())), [], file + ': sayfada görünmeyen alan');
+  });
+}

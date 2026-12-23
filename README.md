@@ -50,12 +50,12 @@ off again.
     the proxy is given by a host name instead of an IP address).
 
   Proxies that pass only the HTTP test are listed separately under **HTTP only**: they cannot open HTTPS
-  sites, so they are not counted as working. A working proxy is not moved to **Dead** by a single
-  connection error, timeout or server error (HTTP 5xx): it is tried again at once and moved only if
-  that fails too (any other wrong answer, such as a redirect or changed content, counts at once). A
-  proxy is marked as failed only while the test server is known to answer, directly or through another
-  proxy: during a network or server outage the proxies keep their state instead of all moving to
-  **Dead**.
+  sites, so they are not counted as working. A proxy is marked as failed only while the test server is
+  known to answer, directly or through another proxy: during a network or server outage the proxies
+  keep their state instead of all moving to **Dead**. A working proxy is not moved to **Dead** by a
+  single connection error, timeout or server error (HTTP 5xx) either: once the test server is seen to
+  answer it is tried a second time, and it is moved only if that fails too (any other wrong answer,
+  such as a redirect or changed content, counts at once).
 - **Site test:** the 30 best working proxies also try to open the sites you pick (YouTube, Discord,
   Google, Instagram and X by default; add or remove sites under **Settings → Site test**). Each row shows
   which sites opened and how fast, e.g. `YT 320 · DC —`, and the **Opens YouTube** filter lists only the
@@ -127,8 +127,9 @@ off, the proxies those lists download stay on the device as well (favorites exce
 set per device and is off on new installs (an install that had already synced before the option existed
 keeps it on); Firefox additionally asks for its "authentication information" data permission. Turning
 it off leaves them out of the next copy this browser writes; browsers that already received them keep
-them. Three more settings stay on the device and are not synced: the browser-sync switch, WebRTC
-protection and a Google client ID of your own.
+them. In a browser that did not get them, such a proxy is shown as **Password needed**: import it there
+with its password, or turn the option on in both browsers. Three more settings stay on the device and
+are not synced: the browser-sync switch, WebRTC protection and a Google client ID of your own.
 
 - **Browser sync** (no setup, on by default): uses the account you are signed in to the browser with
   (Chrome: Google, Edge: Microsoft, Firefox: Mozilla), and works only between the same browser
@@ -148,6 +149,15 @@ To use your own Google client (for example in a fork), see
 
 - Free/public proxies are not trustworthy: they can see or modify unencrypted (`http://`) traffic.
   Do not use them for logins or sensitive tasks. HTTPS sites stay end-to-end encrypted.
+- Windows: a proxy can ask for your Windows sign-in (NTLM or Negotiate) instead of a user name and
+  password. Chrome, Edge and Opera answer that by themselves, without asking you: the proxy receives
+  your Windows account name and an answer computed from your password, from which a weak password can
+  be guessed. This can happen even while such a proxy is only being tested, and ProxyScout cannot
+  prevent it in these browsers. The browser policy `AuthSchemes`, set to `basic,digest`, switches it
+  off ([Chrome](https://chromeenterprise.google/policies/auth-schemes/),
+  [Edge](https://learn.microsoft.com/deployedge/microsoft-edge-browser-policies/authschemes)); company
+  sites and proxies that rely on the Windows sign-in then stop working in that browser. In Firefox
+  ProxyScout stops the answer, so a proxy that asks for a Windows sign-in does not work there.
 - Private windows are not routed through the proxy unless you allow the extension there: **Allow in
   Incognito** in Chrome and Opera (Edge: **Allow in InPrivate**) on the extension's details page,
   **Run in Private Windows** in Firefox. Until then those windows connect directly, with your real IP;

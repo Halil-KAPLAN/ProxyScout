@@ -98,6 +98,7 @@ Options of `mockBrowser(t, options)`:
 | `boot: false` | the worker is not started (the test wakes it with an event) |
 | `idleKill` | like Manifest V3: the worker is killed after 30 s without an event or API call and started again by the next event |
 | `tabs`, `incognito`, `uiLang`, `dataCollection`, `ipcMs`, `seed`, `settle`, `background` | open tabs, private-window permission, interface language, Firefox data permissions, message delay, random seed, settling time, another background file |
+| `privacy: true` | the optional "privacy" permission is given (`chrome.privacy` exists); `b.privacy = true` with `b.emit('permAdded', { permissions: ['privacy'] })` gives it later |
 | `start`, `alarms`, `sharedLibs` | to go on where another mock browser stopped (`world.mjs`): the time, the alarms left behind; `sharedLibs` loads only `background.js` anew (faster) |
 
 The returned `b`:
@@ -115,9 +116,12 @@ The returned `b`:
   - `b.state()`, `b.logs()`: the state; the log lines as `"key {params}"`.
   - `b.fireAlarm(name)`: `chrome.alarms.onAlarm` without waiting for its time.
   - `b.emit(event, …)`: `installed`, `startup`, `connect`, `message`, `alarm`, `proxyError`,
-    `proxyChange`, `authRequired`, `storageChanged`, `command`.
+    `proxyChange`, `authRequired`, `storageChanged`, `command`, `permAdded`, `permRemoved`.
   - `b.auth({ host, port })`: `webRequest.onAuthRequired`, returns a promise of the answer;
-    `b.authAnswer(…)` moves the clock until it is answered.
+    `b.authAnswer(…)` moves the clock until it is answered. `b.headers(details)`:
+    `webRequest.onHeadersReceived` (Firefox). `b.ffSignIn({ host, port, pass })` plays the whole
+    sign-in of one request as Firefox does it, with a password from its cache that is repeated without
+    asking, and returns how often the proxy was asked.
   - `b.otherExtension(fn)`: another extension takes the proxy setting (`fn`: URL → directive; `null`
     gives it back). `b.policy(fn)`: a company policy does.
   - `b.openPort()`: `runtime.connect('ui')` → `{ messages, postMessage, disconnect }`.
@@ -127,7 +131,8 @@ The returned `b`:
     is loaded: keep the promise, move the clock, then await it (awaiting it first hangs the test).
   - `b.pageFetch(url, { tabId, originUrl })`: a request that is not the extension's, through the same
     fake network and routing.
-- **Clock:** `b.advance(ms)`, `b.until(condition, maxMs)`, `b.now`.
+- **Clock:** `b.advance(ms)`, `b.until(condition, maxMs)`, `b.now`. `b.clockShift = ms` moves the system
+  clock (`Date.now()`) but not `performance.now()`, as a corrected clock does.
 - **Reading what was written:**
   - `b.local`, `b.sync`, `b.session`: the stores as they are now (live objects; a test may change them).
   - `b.syncSnapshot()`: the snapshot the extension wrote to `chrome.storage.sync`, unpacked.
@@ -136,11 +141,15 @@ The returned `b`:
   - `b.proxy.value`, `b.pac()`, `b.route(url)`, `b.proxyLog`: the proxy setting that was written, the
     PAC configuration, the route of a URL.
   - `b.alarms`, `b.alarmLog`, `b.apiLog`, `b.storageLog`, `b.badge`, `b.createdTabs`, `b.authFlows`.
+  - `b.webrtc`: the WebRTC setting in force; `b.signedIn`: the proxies the browser sent a Windows
+    sign-in to.
   - `b.errors`: errors the background code threw in an event listener or a timer (`close()` fails the
     test with them).
 - **Fake network (`b.net`):**
   - `up`, `realIp`, `latency`.
-  - `proxies['host:port'] = { exit, anon: 'elite' | 'anonymous' | 'transparent', dead, hang, https: false, delay, failNext, type }`.
+  - `proxies['host:port'] = { exit, anon, dead, hang, https, delay, failNext, type, signIn }`: `anon` is
+    `'elite'`, `'anonymous'` or `'transparent'`, `https: false` a proxy without HTTPS, `signIn: 'NTLM'`
+    one that asks for a Windows sign-in.
   - `on(match, answer)`: `match` is a host name (subdomains included), a URL prefix, a RegExp or a
     function; `answer` is text, a `Response`,
     `{ status, headers, body | json | chunks, hang, delay, error, redirect: target }` or a function
@@ -155,7 +164,8 @@ The returned `b`:
 - **API failures and delays:** `b.apiFail['alarms.create'] = 'message'` (matches by prefix; delete it
   to heal), `b.apiDelay['storage.local.get'] = 200`. A function instead of a message decides per
   call: `b.apiFail['storage.local.set'] = (keys) => keys === 'active' && 'IO error'` fails only the
-  write of that key (a storage write passes its keys, joined with commas).
+  write of that key (a storage write passes its keys, joined with commas). `b.messageLimit` is the size
+  from which a message to a page is refused, `b.packMs` the time compressing a snapshot takes.
 - **Another background file** (for example a copy with a fix undone): the `PROXYSCOUT_BG` environment
   variable or the `background` option gives its path; the `./lib/…` imports of the copy are resolved
   from the real `extension/` folder.
@@ -213,19 +223,21 @@ script routes only that request through that proxy:
 
 | Marker | Where | The request goes |
 | --- | --- | --- |
-| `__pxc=<expiry>~<TYPE>~<host>~<port>~<mac>` | URL of an HTTP request (HTTP test) | through the named proxy |
+| `__pxc=<expiry>~<TYPE>~<host>~<port>~<mac>` | URL of an HTTP request (HTTP test) | through the named proxy; valid only for the host it was made for |
 | `pxs<expiry>-<type>-<a>-<b>-<c>-<d>-<port>-<nonce>-<mac>.cloudflareaccess.com` | host name of an HTTPS request (HTTPS test) | through the named proxy |
 | `__pxd=<expiry>~<mac>` | URL (real-IP and country lookups, reachability check of the test server) | direct; valid only for the host it was made for |
-| `pxa<expiry>-<nonce>-<mac>.cloudflareaccess.com` | host name (connection check) | through the connected proxy, also when only chosen sites use it |
+| `pxa<expiry>-<nonce>-<mac>.cloudflareaccess.com` | host name (verifying and watching the connection) | through the connected proxy, also when only chosen sites use it |
 
 `<TYPE>` is `PROXY`, `SOCKS` or `SOCKS5`, `<type>` is `h`, `4` or `5`, and `<a>`–`<d>` are the four
 parts of the proxy's IPv4 address. Markers are signed so that web pages cannot make their own. The key
 (16 random bytes, `markKey` in local storage, never synced) is created at install time and never
-leaves the device; the key of 1.2.7, which had been sent inside URLs, is deleted at the upgrade: a marker carries only its expiry time
-(`<expiry>`: seconds in base 36, 60 seconds after it was made) and the first 16 (URL markers) or 12
-(host names) hex digits of SHA-256(key + "\n" + content) as `<mac>`. A marker seen by a test server or a tested proxy is useless a
-minute later, and a missing, expired or forged marker, or one in the format of 1.2.7 and earlier
-(which carried the key itself), is ignored: the request is routed like any other.
+leaves the device; the key of 1.2.7, which had been sent inside URLs, is deleted at the upgrade. A
+marker carries only its expiry time (`<expiry>`: seconds in base 36, 60 seconds after it was made) and
+the first 16 (URL markers) or 12 (host names) hex digits of SHA-256(key + "\n" + content) as `<mac>`;
+the content of both URL markers includes the host of the request. A marker seen by a test server or a
+tested proxy is useless for any other host and, a minute later, altogether. A missing, expired or
+forged marker, or one in the format of 1.2.7 and earlier (which carried the key itself), is ignored:
+the request is routed like any other.
 
 The routing decision exists once, in the `px…` functions of `lib/pac.js`: `buildPac()` puts their source
 text into the PAC script and `findProxy()` calls the same functions for Firefox's `proxy.onRequest`, so
@@ -237,55 +249,73 @@ proxies" lists while a download job runs), site-test map (`hostMap`), no proxy c
 connection-check name, bypass list, "only these sites" list, connected proxy.
 
 1. **HTTP test** – `http://httpbin.org/get` (the test address in Settings; it must be `http://`) is
-   requested through the proxy. The returned IP and headers give whether it works, its anonymity level
-   and its latency. Proxies that modify content are rejected.
-   What is really requested is `/anything/<random>` on the same server, which answers like `/get`:
-   Chromium stops sending an extension's requests to an address that answered 500, 503 or 509 three
-   times (`lib/throttle.js` has the details), and many proxies give such answers themselves. For another
-   test address that ends in `/get`, the direct request at the start of a test finds out whether its
-   server does the same. For any other address the checks wait until the browser sends again, at most
-   a minute; the results of the proxies that could not be asked are not written.
-   A failed result is written only while the test server is known to answer: something must have
-   shown, after the attempt started, that the network and the server work. That is a proxy that
-   answered, the test address requested directly, or one of up to three other proxies (those that
-   answered in this run, otherwise the best known ones). The direct request comes first; the other
+   requested through the proxy. The returned IP and headers give whether it works, its anonymity
+   level and its latency. Proxies that modify content are rejected. What is really requested is
+   `/anything/<random>` on the same server, which answers like `/get`: Chromium stops sending an
+   extension's requests to an address that answered 500, 503 or 509 three times (`lib/throttle.js`
+   has the details), and many proxies give such answers themselves. For another test address that
+   ends in `/get`, the direct request at the start of a test finds out whether its server does the
+   same. For any other address the checks wait until the browser sends again, at most a minute; the
+   results of the proxies that could not be asked are not written. A failed result is written only
+   while the test server is known to answer: something must have shown, after the request was sent,
+   that the network and the server work. That is a proxy that answered, the test address requested
+   directly, or one of up to three other proxies (the last ones that answered, then others at
+   random, and those that stayed silent at the end). The direct request comes first; the other
    proxies are asked when it fails or takes longer than 1.5 seconds. This is asked at most once a
-   second, a "no" needs at least 2 seconds (a proxy answering in that time counts) and is kept for 10
-   seconds unless a proxy answers. For a proxy that was working, the evidence must come after its
-   failure. Without evidence the proxy keeps its state (the number is logged), and after 400 such
-   results in a row the test stops and the remaining proxies keep theirs. If the direct request fails
-   when a test starts, the test still runs, because only the direct path may be blocked; this is
-   logged. The HTTPS and site steps follow the same rule: an HTTPS failure or a run in which every
-   site failed is not stored without evidence. The check of the connected proxy asks the direct
-   address and other working proxies in the same way before it marks that proxy dead or switches; an
-   outage is logged once. A proxy that was working and now fails with a connection error, a
-   timeout or an HTTP 5xx answer is tried a second time at once and marked dead only if that fails too;
-   every other failure (another HTTP error, a redirect, a login request, changed content) counts at
-   once, as does any failure of a proxy that was not working before.
-2. **HTTPS test** – every proxy that passed (SOCKS included) opens **two separate** HTTPS connections to
-   Cloudflare; both must answer, and not with your real IP. Then it must carry a page load: the first
-   256 KB of a large cached file on the same host must arrive within the HTTPS timeout (otherwise "too
-   slow"; the step is skipped if the file cannot be found). The test host carries the proxy, the expiry
-   time and the signature in its name (the `pxs…` marker above), so all proxies are tested at once
-   without changing the PAC script. That name has room for an IPv4 address only: a proxy given by host
-   name is not HTTPS-tested and stays "HTTPS not tested". With the HTTPS test turned off in Settings,
-   SOCKS proxies are counted as HTTPS-capable without a test and HTTP proxies stay "HTTPS not tested".
-   On connect, the proxy is verified again: the exit IP is read (ipify / icanhazip) **and** a real site
-   (Wikipedia) must open; some proxies only allow a few addresses. While only chosen sites go through
-   the proxy, those requests would go direct, so the exit IP is read through the `pxa…` name instead and
-   the site check is left out. If the browser rejects the proxy setting, or another extension or a
-   policy controls it (`levelOfControl` is `controlled_by_other_extensions` or `not_controllable`),
-   connecting fails with `apply` / `control` instead of reporting success, and a test does not start;
+   second, a "no" needs at least 2 seconds (a proxy answering in that time counts) and is kept for
+   10 seconds unless a proxy answers. For a proxy that was working, the evidence must come after its
+   failure. A 5xx answer is not held against a proxy for a minute after the server gave one to the
+   direct request itself. Without evidence the proxy keeps its state (the number is logged), and
+   after 400 such results in a row the test stops and the remaining proxies keep theirs. If the
+   direct request fails when a test starts, the test still runs, because only the direct path may be
+   blocked; this is logged. The HTTPS and site steps follow the same rule: an HTTPS failure or a run
+   in which every site failed is not stored without evidence. A proxy that was working and now fails
+   with a connection error, a timeout or an HTTP 5xx answer is tried a second time, once the
+   evidence is there, and marked dead only if that fails too. If its HTTPS had worked, that is tried
+   again as well: a proxy that still carries HTTPS is working, whatever became of the plain-HTTP
+   test (the evidence may come from a proxy that writes the answer itself). Every other failure
+   (another HTTP error, a redirect, a login request, changed content) needs no second try, nor does
+   any failure of a proxy that was not working before. The anonymity level compares what the server
+   saw with your own address, which is read directly at the start of every test and again with every
+   direct request to the test server. If it cannot be read, a level can get worse but not better,
+   and a foreign address the proxy passes on counts as yours. A proxy whose password was left out on
+   another device (see [Sync internals](#sync-internals)) keeps its state when it refuses the
+   request; the log says how many there were.
+2. **HTTPS test** – every proxy that passed (SOCKS included) opens **two separate** HTTPS
+   connections to Cloudflare; both must answer, and not with your real IP. Then it must carry a page
+   load: the first 256 KB of a large cached file on the same host must arrive within the HTTPS
+   timeout (otherwise "too slow"; the step is skipped if the file cannot be found). All these
+   downloads share your own line: only as many run at a time as the line has been seen to carry
+   (`lineGate`; about ten until it is known), and each one's time starts when it does. The exit
+   address comes from this step, not from the plain-HTTP answer, which a proxy can write itself. The
+   test host carries the proxy, the expiry time and the signature in its name (the `pxs…` marker
+   above), so all proxies are tested at once without changing the PAC script. That name has room for
+   an IPv4 address only: a proxy given by host name is not HTTPS-tested and stays "HTTPS not
+   tested". With the HTTPS test turned off in Settings, SOCKS proxies are counted as HTTPS-capable
+   without a test and HTTP proxies stay "HTTPS not tested". On connect, the proxy is verified again:
+   the exit IP is read (ipify / icanhazip, an IPv6 address only when there is no IPv4 one) **and** a
+   real site (Wikipedia) must answer; some proxies only allow a few addresses. An error of the site
+   itself (5xx) counts as an answer. An address that does not go through the connected proxy,
+   because of the bypass list, "only these sites" or a running site test (`viaProxy`), proves
+   nothing: the exit IP is then read through the `pxa…` name instead. If the browser rejects the
+   proxy setting, or another extension or a policy controls it (`levelOfControl` is
+   `controlled_by_other_extensions` or `not_controllable`), connecting fails with `apply` /
+   `control` instead of reporting success, and a test does not start;
    `chrome.proxy.settings.onChange` keeps that state current while connected: when control is lost
    the connection is shown as failed and a running test stops without writing further results, and
    when control returns the route is verified again before it is shown as working. (Firefox has no
-   such setting to lose: the decision is made per request in `proxy.onRequest`.)
-   **Auto switch** connects to a candidate through the same verification. If none of the candidates
-   passes, the proxy the user chose stays selected and is shown as failed. A failure found by this
-   verification is cleared only by the same verification, not by the plain HTTP check.
-   Measured on 2026-10-29 (Firefox and Chrome, Wikipedia + GitHub opened in the browser): of the proxies
-   ProxyScout reported as connected, 71% opened both sites (39% before the load test and the site check).
-   HTTP-only proxies (no HTTPS) opened none.
+   such setting to lose: the decision is made per request in `proxy.onRequest`.) **Auto switch**
+   connects to a candidate through the same verification. If none of the candidates passes, the
+   proxy the user chose stays selected and is shown as failed. A failure found by this verification
+   is cleared only by the same verification, not by the plain HTTP check. **The connected proxy is
+   checked** every two minutes, also while a test runs: the plain-HTTP test and an HTTPS request
+   through the `pxa…` name. If HTTPS works, the proxy works; if it does not, the verification above
+   decides. Before the proxy is marked dead or replaced, the direct address and other proxies must
+   show that the network works, as in a test; with the test server down for everybody, the HTTPS
+   answer of another proxy shows it. An outage is logged once. Measured on 2026-10-29 (Firefox and
+   Chrome, Wikipedia + GitHub opened in the browser): of the proxies ProxyScout reported as
+   connected, 71% opened both sites (39% before the load test and the site check). HTTP-only proxies
+   (no HTTPS) opened none.
 3. **Site test** (optional, on by default) – the 30 best usable proxies open each site in Settings →
    Site test (`settings.sites`, built-ins in `lib/sites.js`). Chrome's PAC script sees only the host of
    an HTTPS request, so the site hosts are routed through one proxy at a time with `hostMap`, all sites
@@ -321,84 +351,119 @@ setting for as long as a test runs (it is installed when the test phase starts, 
 alone): with no proxy connected, all other traffic goes direct during the test, even if the system has
 its own proxy configured.
 
-**Downloads.** A list is fetched without cookies and read up to 16 MB (a longer one is cut at its last
-complete line); the whole list holds at most 200,000 proxies, whether they come from a download, an
-import or sync. Both limits are logged when they are hit.
-From public lists only public IPv4 addresses are accepted: no private, loopback, link-local or reserved
-ranges and no octets written with leading zeros. Records with such addresses that an older version
-took from a list are removed at start-up (logged); the user's own proxies, favorites and the connected
-proxy stay. A "My proxies" list is read like Import (host names,
-credentials and private addresses are allowed); when it was downloaded completely, proxies that left
-it are removed, except favorites and the connected proxy. A list under half the size of its previous
-complete download removes nothing that time (the provider may have answered incompletely); when the
-next download says the same, the shrink is taken as real.
-While connected, downloads go through the active proxy, but the hosts of "My proxies" list addresses
-are requested directly (`direct` in the routing decision) while the lists are being downloaded; the
-rule is removed as soon as the download phase ends. On Chrome, Edge and Opera it is per host and for
-the whole browser, tabs included; in Firefox it applies to the extension's own requests only. It does
-not cover a redirect to another host, so while a proxy is connected the redirect of a "My proxies"
-list address is not followed (`redirect: 'manual'`): the download fails with `listRedirect`.
+**Proxy sign-in.** A proxy that asks for a user name and password (407) gets the stored ones once per
+request through `webRequest.onAuthRequired`; a second question for the same request cancels it. Firefox
+also needs `onHeadersReceived` (`authLoop`), for two things it does without asking the add-on: it
+repeats a password from its cache as long as the proxy refuses it (cancelled after four refusals in a
+row), and it answers a proxy that wants a Windows sign-in (NTLM, Negotiate) with the user's Windows
+account (the request is cancelled and the proxy counts as "login required"). In Chrome, Edge and Opera
+an extension cannot see or stop the second one; see the known limits in [SECURITY.md](SECURITY.md).
 
-**Background schedule.** Periodic work runs from `chrome.alarms`: `watch` (every 2 minutes by default:
-checks the connected proxy), `recheck` (optional re-test of working proxies, at least 5 minutes apart),
-`syncPull` (every 15 minutes), `mineRefresh` (every hour: downloads the enabled "My proxies" lists; new
-proxies are tested only while a proxy is connected) and the one-shot `syncPush`. A periodic alarm is
-created only when it is missing, its period has changed or it is scheduled more than one period ahead
-(the system clock was set back), and not at every start of the service worker: creating an alarm that
-already exists restarts its countdown, and a Manifest V3 worker restarts so often that the longer
-alarms would never fire. `syncPush` is different on purpose: every change sets
-it again, a minute ahead and not earlier than two minutes after the last write, so the write happens
-once changes have stopped; after a write that failed with a network error it is set 10 minutes ahead,
-at most three times in a row, and then once an hour as long as pulls succeed. Outside the alarms, a proxy error reported by the browser starts a check
-of the connected proxy 5 seconds later (not while a check runs or within a minute after one), and a
-change delivered by browser sync starts a pull.
+**Downloads.** A list is fetched without cookies and read up to 16 MB (a longer one is cut at its
+last complete line); the whole list holds at most 200,000 proxies, whether they come from a
+download, an import or sync. Both limits are logged when they are hit. From public lists only public
+IPv4 addresses are accepted: no private, loopback, link-local or reserved ranges and no octets
+written with leading zeros. A list adds at most 50 ports of one address (`PORTS_MAX`), so that it
+cannot aim the test at a single server. Records with such addresses that an older version took from
+a list are removed at start-up (logged); the user's own proxies, favorites and the connected proxy
+stay. A "My proxies" list is read like Import (host names, credentials and private addresses are
+allowed); when it was downloaded completely, proxies that left it are removed, except favorites and
+the connected proxy. A list is complete only when every one of its addresses answered with proxies:
+an empty answer or an error text of one address removes nothing. A list under half the size of its
+previous complete download removes nothing that time (the provider may have answered incompletely);
+when the next download says the same, the shrink is taken as real. While connected, downloads go
+through the active proxy, but the hosts of "My proxies" list addresses are requested directly
+(`direct` in the routing decision) while the lists are being downloaded; the rule is removed as soon
+as the download phase ends. On Chrome, Edge and Opera it is per host and for the whole browser, tabs
+included; in Firefox it applies to the extension's own requests only. It does not cover a redirect
+to another host, so while a proxy is connected the redirect of a "My proxies" list address is not
+followed (`redirect: 'manual'`): the download fails with `listRedirect`.
+
+**Background schedule.** Periodic work runs from `chrome.alarms`: `watch` (every 2 minutes by
+default: checks the connected proxy), `recheck` (optional re-test of working proxies, at least 5
+minutes apart), `syncPull` (every 15 minutes; it also finishes a clean-up that was cut short),
+`mineRefresh` (every hour: downloads the enabled "My proxies" lists; new proxies are tested only
+while a proxy is connected) and the one-shot `syncPush`. A periodic alarm is created only when it is
+missing, its period has changed or it is scheduled more than one period ahead (the system clock was
+set back), and not at every start of the service worker: creating an alarm that already exists
+restarts its countdown, and a Manifest V3 worker restarts so often that the longer alarms would
+never fire. `syncPush` is different on purpose: every change sets it again, a minute ahead and not
+earlier than two minutes after the last write, so the write happens once changes have stopped; after
+a write that failed with a network error it is set 10 minutes ahead, at most three times in a row,
+and then once an hour as long as pulls succeed. Outside the alarms, a proxy error reported by the
+browser starts a check of the connected proxy 5 seconds later (not while a check runs or within a
+minute after one), and a change delivered by browser sync starts a pull.
+
+**Saving.** What must survive a restart is a record in `RECORDS` and is written only with `save`,
+`trySave` or `scheduleSave` (`npm test` fails on a direct `storage.local.set` of the state). A write
+that fails is repeated after 1, 2, 4 … seconds, at most a minute apart, until it succeeds. Records
+that belong together are named in one call and are written, and repeated, in one write (`tied`): a
+value and its timestamp, a change and its "to be sent" mark. A change the user makes to the list is
+written after 100 ms, the results of a job every few seconds, and "off" at once and alone.
+
+**The pages** get the state over a port: once in full, then only what changed. Browsers refuse a message
+over 64 MiB, so proxies are sent 5,000 at a time (`postRows`).
+
+**Time.** Waits, time limits and "how long ago" use `performance.now()`; `Date.now()` is only for
+timestamps that are stored or sent to other devices, because the system clock can be changed at any
+moment.
 
 ## Sync internals
 
 - The snapshot (`lib/sync.js`) holds working proxies, favorites and user-added proxies (these two in
-  any state), sources and settings, compressed; other dead/untested proxies are left out. Browser sync
-  takes at most 2,000 proxies (about 60 KB; fewer if that is needed to stay inside the 100 KB of
-  `chrome.storage.sync`), Google Drive at most 5,000. For built-in sources only the choices (on/off,
-  types) are carried, for custom sources their definition. Usernames/passwords and "My proxies" list
-  sources are included only while credential sync (`syncCreds`) is on and, on Firefox, the
-  "authentication information" data permission is granted. While a list is not sent, the proxies it
-  downloaded are not sent either (favorites excepted): they would arrive without their list and
-  could never be cleaned up there. `syncCreds` is off for new installs; an
-  install upgraded from 1.2.7 gets it on if it had already written a synced copy, so that its other
-  devices do not lose their credentials, and off otherwise.
+  any state), proxies whose star was removed, sources and settings, compressed; other dead/untested
+  proxies are left out. Browser sync takes at most 2,000 proxies (about 60 KB; fewer if that is
+  needed to stay inside the 100 KB of `chrome.storage.sync`), Google Drive at most 5,000; when there
+  are more, favorites are kept first. For built-in sources only the choices (on/off, types) are
+  carried, for custom sources their definition. Usernames/passwords and "My proxies" list sources
+  are included only while credential sync (`syncCreds`) is on and, on Firefox, the "authentication
+  information" data permission is granted. While a list is not sent, the proxies it downloaded are
+  not sent either (favorites excepted): they would arrive without their list and could never be
+  cleaned up there. The same goes for what is left of a deleted list (`fromList`). A proxy whose
+  password is left out carries a flag for that; the receiving device shows it as "needs a password",
+  does not pick it by itself and does not mark it dead (`needsAuth`). `syncCreds` is off for new
+  installs; an install upgraded from 1.2.7 gets it on if it had already written a synced copy, so
+  that its other devices do not lose their credentials, and off otherwise.
 - Four settings are device-local (`LOCAL_ONLY_SETTINGS` in `lib/settings.js`): `syncChrome` (the
-  browser-sync switch), `syncCreds`, `webrtcProtect` and `driveClientId`. They are never written to a
-  snapshot and never taken from one. The snapshot also carries a random ID of the installation that
-  wrote it, so that a device can skip its own snapshot, and an ack map (`acks`): for every device
-  whose snapshot the writer has merged, directly or through a third device, the time of the newest
-  one (the 32 newest devices). A device that reads a snapshot which does not acknowledge its own last
-  push (`sent`) knows that the push was overwritten before it was merged (two devices wrote at the
-  same moment) and pushes the merged state once more. The map is written even when it is empty (a
-  device that has merged nobody yet). Snapshots of older versions carry no map and never cause that;
-  neither does a full map that does not name the device. A snapshot that left credentials or list
-  addresses out says so (`partial`); a device that shares them pushes the full state once more after
-  merging it, so that a third device can still get them from the account.
+  browser-sync switch), `syncCreds`, `webrtcProtect` and `driveClientId`. They are never written to
+  a snapshot and never taken from one. The snapshot also carries a random ID of the installation
+  that wrote it, so that a device can skip its own snapshot (a snapshot with its own ID that it did
+  not write comes from a copied profile: it is merged and the device takes a new ID), and an ack map
+  (`acks`): for every device whose snapshot the writer has merged, directly or through a third
+  device, the time of the newest one (the 32 newest devices). A device that reads a snapshot which
+  does not acknowledge its own last push (`sent`) knows that the push was overwritten before it was
+  merged (two devices wrote at the same moment) and pushes the merged state once more. The map is
+  written even when it is empty (a device that has merged nobody yet). Snapshots of older versions
+  carry no map and never cause that; neither does a full map that does not name the device. A
+  snapshot that left credentials or list addresses out says so (`partial`); a device that shares
+  them pushes the full state once more after merging it, so that a third device can still get them
+  from the account.
 - It is written in one go, about a minute after a job (download or test) that changed something or
   after a manual change, and not earlier than two minutes after the previous write. Browser sync and
-  Google Drive each have a mark of their own (`due`) that a change is waiting for them. It is saved in
-  one write with the change, and only a push to that target that succeeded removes it; a push writes
-  only to the targets that wait. The status also holds the last failed push (`failedAt`, `tries`,
-  `pushError`): a network error is retried three times at 10 minutes, after that, and after any
-  other error, at most once an hour. If the alarm is lost (Firefox drops alarms when it closes; the
-  retries are used up), it is created again at start-up and after the next pull that succeeds.
-  Newer remote data is fetched and merged first, "last writer wins" item by item: a proxy's test result, its favorite / My proxies flags
-  and its credentials each have their own timestamp; every setting has its own; a built-in source has
-  one for its choices; custom sources are merged as a union, each with its own timestamp, and a
-  deleted one leaves a tombstone (the 200 newest are kept) so that another device does not bring it
-  back, unless it was edited there after the deletion. Deletions of proxies are not synced, with one
-  exception: a "My proxies" row older than this device's last complete download of its list
-  (`lastFull` of the source) is not added back, so an address the provider removed does not return
-  from another device (a favorite still is added). What
-  arrives is validated before it is used: settings pass the same checks as the settings form
-  (`sanitizeSettings` / `cleanSetting` in `lib/settings.js`), sources are reduced to their known fields
-  (`cleanSource`), malformed proxy rows are dropped. Test times travel as whole minutes, rounded
-  down, so a copy never looks newer than the result it came from; flag times keep a resolution of
-  60 ms, so two changes within a minute keep their order.
+  Google Drive each have a mark of their own (`due`) that a change is waiting for them. It is saved
+  in one write with the change, and only a push to that target that succeeded removes it; a push
+  writes only to the targets that wait. The status also holds the last failed push (`failedAt`,
+  `tries`, `pushError`): a network error is retried three times at 10 minutes, after that, and after
+  any other error, at most once an hour. If the alarm is lost (Firefox drops alarms when it closes;
+  the retries are used up), it is created again at start-up and after the next pull that succeeds.
+  Newer remote data is fetched and merged first, "last writer wins" item by item: a proxy's test
+  result, its favorite flag (`favTs`), its My proxies flag (`flagTs`) and its credentials (`credTs`)
+  each have their own timestamp; every setting has its own; a built-in source has one for its
+  choices; custom sources are merged as a union, each with its own timestamp, and a deleted one
+  leaves a tombstone (the 200 newest are kept) so that another device does not bring it back, unless
+  it was edited there after the deletion. Deletions of proxies are not synced, with one exception: a
+  "My proxies" row older than this device's last complete download of its list (`lastFull` of the
+  source) is not added back, so an address the provider removed does not return from another device
+  (a favorite still is added). What arrives is validated before it is used: settings pass the same
+  checks as the settings form (`sanitizeSettings` / `cleanSetting` in `lib/settings.js`), sources
+  are reduced to their known fields (`cleanSource`), malformed proxy rows are dropped. Times travel
+  in steps of 60 ms, rounded down: a copy never looks newer than the result it came from, and two
+  changes within a minute keep their order. A new timestamp is never lower than the one it replaces
+  (`later`), so a change also counts on a device whose clock runs behind.
+- A proxy is one array in the snapshot (`packProxy` / `unpackProxy`): type, host, port, status,
+  anonymity, HTTPS, HTTPS ms, latency, country, city, last check, successes, failures, flags (1
+  favorite, 2 mine, 4 password left out), `flagTs`, source, user name, password, `credTs`, `favTs`.
+  New fields go to the end and keep their place: 1.2.7 ignores what it does not know.
 - A timestamp from the future (a device with a wrong clock) is counted as at most five minutes ahead of
   the receiving device's clock, at every merge. That keeps a far-future timestamp from being stored on
   the other devices; the device with the wrong clock keeps winning for as long as its clock is ahead.
@@ -412,19 +477,27 @@ change delivered by browser sync starts a pull.
   than 14 minutes old, because a Manifest V3 worker starts often), when browser sync delivers a change
   and with the `syncPull` alarm. Pushes and pulls run one after another on a single promise chain, so a
   push is never dropped because a pull is running. A snapshot that was already merged is recognised
-  by its identity (device ID and time, the last eight per target in `seen`), not by its time alone: a
-  snapshot from a device whose clock runs behind is still merged, once. A copy that cannot be read
-  (damaged, mixed from two writes, larger than 8 MB, not a snapshot of this format) is not an error: it
-  is logged once and the next push writes over it; a device that only reads it writes its own copy, at most once in six hours.
+  by its identity (device ID and time, the last 16 per target in `seen`; a device adds its own before
+  it writes), not by its time alone: a snapshot from a device whose clock runs behind is still merged,
+  once. A copy that cannot be read (damaged, mixed from two writes, larger than 8 MB, not a snapshot of
+  this format, or still incomplete after four minutes) is not an error: it is logged once and the next
+  push writes over it; a device that only reads it writes its own copy, at most once in six hours.
+- A changed bypass list, "only these sites" list or test server address that arrives from another device
+  is written to the log; while connected, the icon's tooltip and the popup name the exceptions.
 - Browser sync uses `chrome.storage.sync` (Chrome: Google account, Edge: Microsoft account, Firefox:
   Mozilla account; Opera and Firefox for Android have none) and is on by default; turning it off
-  removes the snapshot from the sync storage. Google Drive uses the `drive.appdata` scope; access tokens
-  last one hour and are renewed silently for the chosen account (`lib/drive.js`); disconnecting deletes
-  the file (up to five files of that name) and revokes the token. Both steps are best effort: a failed
-  deletion is logged. Every Drive request, its body included, and every silent token renewal is cut off
-  after 25 seconds and then counts as a network error, so one step without an answer cannot hold the
-  queue. A device that still syncs writes its own copy again at its next push (to Drive as long as
-  its sign-in is still valid).
+  removes the snapshot from the sync storage. Google Drive uses the `drive.appdata` scope; access
+  tokens last one hour and are renewed silently for the chosen account (`lib/drive.js`);
+  disconnecting deletes the file (up to five files of that name) and revokes the token. Either
+  switch is saved at once, together with a mark (`wipe`) that the copy still has to be removed: if
+  the browser closes first, that is done at the next start or poll (Drive: with one silent sign-in
+  if the token has expired). A Drive file that cannot be deleted, because there is no network at the
+  click or because Google asks for the user later, is left, and the log says so. Every Drive
+  request, its body included, and every silent token renewal is cut off after 25 seconds and then
+  counts as a network error, so one step without an answer cannot hold the queue. When the copy is
+  gone because another device switched sync off, a device that still syncs writes its own again (to
+  Drive as long as its sign-in is still valid). On Firefox a changed "authentication information"
+  permission has the copy written again, with or without passwords.
 
 ## Configuring Google sign-in
 

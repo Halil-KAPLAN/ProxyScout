@@ -230,7 +230,7 @@ test('K44: tarayıcının IPv4 diye okuyup ayrıştıramadığı adresler (sıf�
       }
       // Böyle bir kaydın testi de (imzası geçerli işaret) doğrudan çıkmaz: çıksaydı proxy "çalışıyor" görünürdü.
       const p = { type: 'socks5', host, port: 1080 };
-      assert.equal(D(`http://httpbin.org/get?${checkMarker(T, p)}&_=x`), ok ? `SOCKS5 ${host}:1080` : 'PROXY 0.0.0.0:9', host);
+      assert.equal(D(`http://httpbin.org/get?${checkMarker(T, p, 'httpbin.org')}&_=x`), ok ? `SOCKS5 ${host}:1080` : 'PROXY 0.0.0.0:9', host);
     }
   }
   // HTTPS test adı: sekizli taşıyan dört sayı. Sıfır dolgulu ya da 255'i aşan sayı da kara deliğe gider.
@@ -239,7 +239,7 @@ test('K44: tarayıcının IPv4 diye okuyup ayrıştıramadığı adresler (sıf�
     assert.equal(D(`https://${h}/cdn-cgi/trace`), ok ? `PROXY ${host}:80` : 'PROXY 0.0.0.0:9', host);
   }
   // Port da denetlenir.
-  for (const port of [0, 65536, 99999]) assert.equal(D(`http://httpbin.org/get?${checkMarker(T, { type: 'http', host: '6.6.6.6', port })}`), 'PROXY 0.0.0.0:9', String(port));
+  for (const port of [0, 65536, 99999]) assert.equal(D(`http://httpbin.org/get?${checkMarker(T, { type: 'http', host: '6.6.6.6', port }, 'httpbin.org')}`), 'PROXY 0.0.0.0:9', String(port));
 });
 
 test('K4: liste girişleri temizlenir (cleanSiteEntry / cleanBypassEntry): tek biçim, yalnızca güvenli karakterler', () => {
@@ -383,7 +383,7 @@ test('K4: PAC çıplak bir ES5 ortamında çalışır: yalnızca px işlevleri, 
   assert.equal(vm.runInContext('typeof Map + typeof Symbol + typeof Promise + typeof URL + typeof "".includes + typeof [].find + typeof Object.assign + typeof globalThis', ctx), 'undefined'.repeat(8));
   vm.runInContext(text, ctx);
   const urls = [
-    `http://httpbin.org/get?${checkMarker(T, P5)}&_=x`, `http://httpbin.org/get?${checkMarker(OTHER, P5)}`, `http://httpbin.org/get?${checkMarker(T, P5, PAST())}`,
+    `http://httpbin.org/get?${checkMarker(T, P5, 'httpbin.org')}&_=x`, `http://httpbin.org/get?${checkMarker(OTHER, P5, 'httpbin.org')}`, `http://httpbin.org/get?${checkMarker(T, P5, 'httpbin.org', PAST())}`,
     markDirect(T, 'http://httpbin.org/ip'), markDirect(OTHER, 'http://httpbin.org/ip'), `https://${httpsCheckHost(T, P4, 'ab12cd34')}/cdn-cgi/trace`, `https://${httpsCheckHost(OTHER, P4, 'ab12cd34')}/`,
     `https://${activeCheckHost(T, 'ab12cd34')}/cdn-cgi/trace`, `https://${activeCheckHost(OTHER, 'ab12cd34')}/`, 'https://api.ipify.org/', 'https://oauth2.googleapis.com/token',
     'https://www.youtube.com/', 'https://tr.wikipedia.org/', 'https://example.com/', 'https://www.cloudflare.com/', 'http://router/', 'http://192.168.1.1/', 'http://10.1.2.3/', 'http://8.8.8.8/',
@@ -404,8 +404,9 @@ test('K4: PAC ile findProxy geniş bir adres × yapılandırma matrisinde aynı 
   const far = Date.now() + 20 * 60 * 1000; // 10 dakikadan ileri: geçersiz
   const named = { type: 'http', host: 'Vekil.Example.com', port: 3128 };
   const marks = [
-    checkMarker(T, P5), checkMarker(T, P4), checkMarker(T, PH), checkMarker(T, named), checkMarker(OTHER, P5), checkMarker(T, P5, past), checkMarker(T, P5, far),
-    checkMarker(T, P5).replace('5.6.7.8', '5.6.7.9'), `__pxc${T}=PROXY~6.6.6.6~80`, '__pxc=PROXY~6.6.6.6~80', '__pxc=BOZUK', '__pxc=',
+    checkMarker(T, P5, 'httpbin.org'), checkMarker(T, P4, 'httpbin.org'), checkMarker(T, PH, 'httpbin.org'), checkMarker(T, named, 'httpbin.org'), checkMarker(OTHER, P5, 'httpbin.org'), checkMarker(T, P5, 'httpbin.org', past), checkMarker(T, P5, 'httpbin.org', far),
+    checkMarker(T, P5, 'router'), checkMarker(T, P4, '2001:db8::1'), checkMarker(T, PH, 'api.ipify.org'),
+    checkMarker(T, P5, 'httpbin.org').replace('5.6.7.8', '5.6.7.9'), `__pxc${T}=PROXY~6.6.6.6~80`, '__pxc=PROXY~6.6.6.6~80', '__pxc=BOZUK', '__pxc=',
   ];
   const urls = [
     ...marks.flatMap((m) => [`http://httpbin.org/get?${m}`, `http://httpbin.org/get?${m}&_=x1`, `http://router/get?a=1&${m}`, `http://[2001:db8::1]/?${m}`, `http://api.ipify.org/?${m}#x`]),
@@ -530,9 +531,9 @@ test('K2: işaret biçimleri: son geçerlilik anı + kısaltılmış imza; anaht
   assert.equal(MARKER_TTL, 60);
   assert.equal(HTTPS_CHECK_DOMAIN, 'cloudflareaccess.com');
   const all = [
-    [checkMarker(T, P5, now), `__pxc=${e}~SOCKS5~5.6.7.8~1080~${mac(T, `c|${e}|SOCKS5~5.6.7.8~1080`, 16)}`],
-    [checkMarker(T, P4, now), `__pxc=${e}~SOCKS~9.9.9.9~4145~${mac(T, `c|${e}|SOCKS~9.9.9.9~4145`, 16)}`],
-    [checkMarker(T, PH, now), `__pxc=${e}~PROXY~6.6.6.6~80~${mac(T, `c|${e}|PROXY~6.6.6.6~80`, 16)}`],
+    [checkMarker(T, P5, 'httpbin.org', now), `__pxc=${e}~SOCKS5~5.6.7.8~1080~${mac(T, `c|${e}|httpbin.org|SOCKS5~5.6.7.8~1080`, 16)}`],
+    [checkMarker(T, P4, 'httpbin.org', now), `__pxc=${e}~SOCKS~9.9.9.9~4145~${mac(T, `c|${e}|httpbin.org|SOCKS~9.9.9.9~4145`, 16)}`],
+    [checkMarker(T, PH, 'httpbin.org', now), `__pxc=${e}~PROXY~6.6.6.6~80~${mac(T, `c|${e}|httpbin.org|PROXY~6.6.6.6~80`, 16)}`],
     [directMarker(T, 'HttpBin.org', now), `__pxd=${e}~${mac(T, `d|${e}|httpbin.org`, 16)}`],
     [directMarker(T, '[2001:DB8::1]', now), `__pxd=${e}~${mac(T, `d|${e}|2001:db8::1`, 16)}`],
     [markDirect(T, 'http://httpbin.org/ip', now), `http://httpbin.org/ip?__pxd=${e}~${mac(T, `d|${e}|httpbin.org`, 16)}`],
@@ -547,11 +548,11 @@ test('K2: işaret biçimleri: son geçerlilik anı + kısaltılmış imza; anaht
     for (let i = 0; i + 8 <= T.length; i++) assert.ok(!got.includes(T.slice(i, i + 8)), 'anahtar parçası işarette: ' + got);
   }
   // İmza başka anahtarla, başka içerikle ya da başka sürede başka çıkar.
-  assert.notEqual(checkMarker(T, P5, now), checkMarker(OTHER, P5, now));
-  assert.notEqual(checkMarker(T, P5, now).slice(-16), checkMarker(T, P5, now + 1000).slice(-16));
+  assert.notEqual(checkMarker(T, P5, 'httpbin.org', now), checkMarker(OTHER, P5, 'httpbin.org', now));
+  assert.notEqual(checkMarker(T, P5, 'httpbin.org', now).slice(-16), checkMarker(T, P5, 'httpbin.org', now + 1000).slice(-16));
   assert.notEqual(directMarker(T, 'httpbin.org', now), directMarker(T, 'ip-api.com', now));
   // Varsayılan zaman şimdidir.
-  assert.ok(checkMarker(T, P5).startsWith(`__pxc=${(Math.floor(Date.now() / 1000) + MARKER_TTL).toString(36).slice(0, 4)}`));
+  assert.ok(checkMarker(T, P5, 'httpbin.org').startsWith(`__pxc=${(Math.floor(Date.now() / 1000) + MARKER_TTL).toString(36).slice(0, 4)}`));
   // Alan adına girecek ek PAC'in beklediği biçime indirilir ([0-9a-z]{1,16}); bozuk ek test isteğini sessizce saptıramaz.
   const D = decide({ token: T, active: ACTIVE, bypass: BYPASS, only: ['example.com'] });
   for (const nonce of ['ab12cd34', 'AB12CD34', 'x', 'a-b.c_d!', '', undefined, 'z'.repeat(40), Math.random().toString(36).slice(2, 10)]) {
@@ -586,12 +587,13 @@ test('K2: başka anahtarlı, süresi geçmiş, değiştirilmiş ve eski biçimli
     [{ token: T, active: ACTIVE, bypass: BYPASS, only: ['example.com'] }, 'DIRECT'],
     [{ token: T, bypass: BYPASS }, 'DIRECT'],
   ];
-  const good = checkMarker(T, PH);
+  const good = checkMarker(T, PH, 'httpbin.org');
   const exp = good.slice(6, good.indexOf('~'));
   const later = (parseInt(exp, 36) + 300).toString(36);
   const badUrl = [
-    checkMarker(OTHER, PH), // başka anahtar
-    checkMarker(T, PH, PAST()), // süresi geçmiş
+    checkMarker(OTHER, PH, 'httpbin.org'), // başka anahtar
+    checkMarker(T, PH, 'httpbin.org', PAST()), // süresi geçmiş
+    checkMarker(T, PH, 'www.httpbin.org'), // başka alan adı için üretilmiş
     good.replace('6.6.6.6', '6.6.6.7'), good.replace('~80~', '~81~'), good.replace('PROXY', 'SOCKS5'), // adres, port ya da tür değiştirilmiş
     good.replace(exp, later), // süre uzatılmış
     good.slice(0, -1) + (good.endsWith('0') ? '1' : '0'), good.slice(0, -1), good + '0', good.toUpperCase(), // imza bozulmuş
@@ -636,11 +638,11 @@ test('K2: başka anahtarlı, süresi geçmiş, değiştirilmiş ve eski biçimli
 
 test('K2: adreste birden çok işaret varsa yalnızca sonuncusu değerlendirilir; işaretin sonu "&", "#" ya da adresin sonudur', () => {
   const D = decide({ token: T, active: ACTIVE, bypass: BYPASS });
-  const pxc = checkMarker(T, PH);
+  const pxc = checkMarker(T, PH, 'httpbin.org');
   const pxd = directMarker(T, 'httpbin.org');
   // Eklenti işareti adresin sonuna ekler: adreste daha önce geçen (ör. test sunucusu adresine yazılmış) bir işaret onu bozamaz.
   assert.equal(D(`http://httpbin.org/get?__pxc=sahte&${pxc}&_=x`), 'PROXY 6.6.6.6:80');
-  assert.equal(D(`http://httpbin.org/get?${checkMarker(OTHER, P5)}&${pxc}`), 'PROXY 6.6.6.6:80');
+  assert.equal(D(`http://httpbin.org/get?${checkMarker(OTHER, P5, 'httpbin.org')}&${pxc}`), 'PROXY 6.6.6.6:80');
   assert.equal(D(`http://httpbin.org/get?${pxc}&__pxc=sahte`), ACTIVE);
   assert.equal(D(`http://httpbin.org/ip?__pxd=sahte&${pxd}`), 'DIRECT');
   assert.equal(D(`http://httpbin.org/ip?${pxd}&__pxd=sahte`), ACTIVE);
@@ -675,6 +677,19 @@ test('K2: doğrudan işareti alan adına bağlıdır; görülen bir işaret baş
   for (const bad of ['adres değil', 'httpbin.org/ip', '']) assert.throws(() => markDirect(T, bad), TypeError, bad);
 });
 
+test('K121: test işareti alan adına bağlıdır; denenen proxy gördüğü işaretle başka bir adresin yerine yanıt veremez', () => {
+  const cfg = { token: T, active: ACTIVE, bypass: BYPASS };
+  const D = decide(cfg);
+  const mark = checkMarker(T, PH, 'httpbin.org');
+  assert.equal(D(`http://HTTPBIN.org:80/get?x=1&${mark}&_=2`), 'PROXY 6.6.6.6:80'); // aynı alan adı
+  // Atlama listesindeki (doğrudan gitmesi gereken) adresler ve sıradan siteler işaretsiz istekle aynı yere gider.
+  for (const h of ['192.168.1.1', '10.0.0.1', 'router', 'nas.local', 'localhost:3000']) assert.equal(D(`http://${h}/?${mark}`), 'DIRECT', h);
+  for (const h of ['evil.example', 'www.httpbin.org', 'httpbin.org.evil.example', '[2001:db8::1]']) assert.equal(D(`http://${h}/?${mark}`), ACTIVE, h);
+  // IPv6 adresi PAC'in gördüğü (parantezsiz) biçimle imzalanır.
+  assert.equal(D(`http://[2001:db8::1]:8080/get?${checkMarker(T, PH, '[2001:DB8::1]')}`), 'PROXY 6.6.6.6:80');
+  for (const bad of [undefined, null, '', 5, {}]) assert.throws(() => checkMarker(T, PH, bad), TypeError, String(bad));
+});
+
 test('K2: işaret son geçerlilik anına kadar geçerlidir ve en çok 10 dakika ileriyi gösterebilir', () => {
   const t0 = Date.UTC(2026, 10, 14, 12, 0, 0, 250); // işaretlerin üretildiği an
   const exp = (Math.floor(t0 / 1000) + MARKER_TTL) * 1000; // son geçerlilik anı (ms)
@@ -686,7 +701,7 @@ test('K2: işaret son geçerlilik anına kadar geçerlidir ve en çok 10 dakika 
   const ha = activeCheckHost(T, 'ab12cd34', t0);
   // [yapılandırma, adres, alan adı, işaret geçerliyken karar, geçersizken karar (sıradan istek)]
   const reqs = [
-    [only, `http://httpbin.org/get?${checkMarker(T, PH, t0)}`, 'httpbin.org', 'PROXY 6.6.6.6:80', 'DIRECT'],
+    [only, `http://httpbin.org/get?${checkMarker(T, PH, 'httpbin.org', t0)}`, 'httpbin.org', 'PROXY 6.6.6.6:80', 'DIRECT'],
     [plain, markDirect(T, 'http://httpbin.org/ip', t0), 'httpbin.org', 'DIRECT', ACTIVE],
     [only, `https://${hs}/`, hs, 'SOCKS5 5.6.7.8:1080', 'DIRECT'],
     [only, `https://${ha}/`, ha, ACTIVE, 'DIRECT'],
@@ -710,8 +725,8 @@ test('K2: karar sırası: test işaretleri, doğrudan işareti, direct, hostMap,
   };
   const D = decide(cfg);
   // 1-2. Geçerli test işareti her şeyden önce gelir (alan adı direct, hostMap ve atlama listesinde olsa bile).
-  assert.equal(D(`http://httpbin.org/get?${checkMarker(T, PH)}`), 'PROXY 6.6.6.6:80');
-  assert.equal(D(`http://httpbin.org/get?${markDirect(T, 'http://httpbin.org/get').split('?')[1]}&${checkMarker(T, PH)}`), 'PROXY 6.6.6.6:80');
+  assert.equal(D(`http://httpbin.org/get?${checkMarker(T, PH, 'httpbin.org')}`), 'PROXY 6.6.6.6:80');
+  assert.equal(D(`http://httpbin.org/get?${markDirect(T, 'http://httpbin.org/get').split('?')[1]}&${checkMarker(T, PH, 'httpbin.org')}`), 'PROXY 6.6.6.6:80');
   assert.equal(D(`https://${pxs}/`), 'SOCKS5 5.6.7.8:1080');
   // 3. Doğrudan işareti hostMap'ten önce gelir.
   assert.equal(D(markDirect(T, 'http://map.example/ip')), 'DIRECT');
@@ -733,7 +748,7 @@ test('K2: karar sırası: test işaretleri, doğrudan işareti, direct, hostMap,
   assert.equal(D('https://other.example/'), 'DIRECT');
   // 6. Proxy kapalıyken: işaretler ve hostMap yine geçerli, doğrulama adı ve geri kalan her şey doğrudan.
   const N = decide({ ...cfg, active: null });
-  assert.equal(N(`http://httpbin.org/get?${checkMarker(T, PH)}`), 'PROXY 6.6.6.6:80');
+  assert.equal(N(`http://httpbin.org/get?${checkMarker(T, PH, 'httpbin.org')}`), 'PROXY 6.6.6.6:80');
   assert.equal(N(`https://${pxs}/`), 'SOCKS5 5.6.7.8:1080');
   assert.equal(N('https://map.example/'), 'PROXY 7.7.7.7:80');
   assert.equal(N('https://only.example/'), 'DIRECT');
@@ -745,7 +760,7 @@ test('K2: anahtar boşsa hiçbir işaret geçerli sayılmaz', () => {
   for (const token of ['', undefined, null, 0]) {
     const cfg = { token, active: ACTIVE, bypass: BYPASS };
     const D = decide(cfg);
-    assert.equal(D(`http://httpbin.org/get?${checkMarker('', PH)}`), ACTIVE);
+    assert.equal(D(`http://httpbin.org/get?${checkMarker('', PH, 'httpbin.org')}`), ACTIVE);
     assert.equal(D(markDirect('', 'http://httpbin.org/ip')), ACTIVE);
     assert.equal(D(`https://${httpsCheckHost('', PH, 'ab12cd34')}/`), ACTIVE);
     assert.equal(decide({ ...cfg, only: ['example.com'] })(`https://${activeCheckHost('', 'ab12cd34')}/`), 'DIRECT');

@@ -1,5 +1,6 @@
 // Popup ve yönetici sayfasının ortak kodu: arka planla bağlantı, kategoriler, biçimlendirme.
 import { t, getLang, errorText, SETTING_ERRORS } from './i18n.js';
+import { needsPassword } from './parse.js';
 
 export { t, errorText };
 
@@ -65,10 +66,10 @@ export function createStore(onChange) {
   return st;
 }
 
-// "Çalışan" = gerçekten kullanılabilir: HTTP testini ve (yapıldıysa) HTTPS testini geçen proxy.
-// HTTP testini geçip HTTPS testini geçemeyenler "Yalnız HTTP"dir, çalışan sayılmaz (gerçek siteleri açamazlar).
-export const isUsable = (p) => p.status === 'alive' && p.ssl !== false;
-export const isHttpOnly = (p) => p.status === 'alive' && p.ssl === false;
+// "Çalışan" = bu cihazda gerçekten kullanılabilir: şifresi başka cihazda duran ya da HTTPS testini geçemeyen ("Yalnız
+// HTTP", gerçek siteleri açamaz) proxy çalışan sayılmaz.
+export const isUsable = (p) => p.status === 'alive' && p.ssl !== false && !needsPassword(p);
+export const isHttpOnly = (p) => p.status === 'alive' && p.ssl === false && !needsPassword(p);
 
 export const CATEGORIES = [
   { id: 'all', icon: 'list', test: () => true },
@@ -85,7 +86,13 @@ export const CATEGORIES = [
 ];
 
 export const anonText = (a) => (a ? t('anon.' + a) : '');
-export const statusText = (s) => t('status.' + s);
+// Kaydın durumu: { cls: renk sınıfı, text, hint }.
+export function stateOf(p) {
+  if (p.checking) return { cls: 'checking', text: t('status.checking') };
+  if (needsPassword(p)) return { cls: 'httponly', text: t('status.needsPassword'), hint: t('status.needsPassword.hint') };
+  if (isHttpOnly(p)) return { cls: 'httponly', text: t('status.httpOnly'), hint: t('cat.httpOnly.hint') };
+  return { cls: p.status, text: t('status.' + p.status) };
+}
 export const phaseText = (p) => t('phase.' + p);
 export const logText = (l) => (l.key ? t(l.key, l.params) : l.msg || '');
 

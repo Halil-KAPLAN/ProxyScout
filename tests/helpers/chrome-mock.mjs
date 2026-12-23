@@ -121,22 +121,29 @@ function prng(seed) {
 }
 
 // CompressionStream / DecompressionStream'in eşzamanlı sürümü (yalnızca gzip): veri akış kapanınca tek seferde işlenir.
-function syncStream(clock, fn) {
+// ms(): işin aldığı sanal süre (setTimeout: çalışanla birlikte biter); beklerken saat ilerlesin diye busy bırakılır.
+function syncStream(clock, fn, ms = () => 0) {
   return class {
     constructor(format) {
       if (format !== 'gzip') throw new TypeError('chrome-mock: yalnızca gzip');
       const parts = [];
-      let open = true;
+      let open = false;
+      const begin = () => ((open = true), clock.busy++);
       const end = () => open && ((open = false), clock.busy--);
-      clock.busy++;
+      begin();
       const ts = new TransformStream({
         transform: (chunk) => void parts.push(Buffer.from(chunk)),
         flush(c) {
-          try {
-            c.enqueue(new Uint8Array(fn(Buffer.concat(parts))));
-          } finally {
-            end();
-          }
+          const work = () => {
+            try {
+              c.enqueue(new Uint8Array(fn(Buffer.concat(parts))));
+            } finally {
+              end();
+            }
+          };
+          if (!ms()) return work();
+          end();
+          return new Promise((r) => setTimeout(r, ms())).then(() => (begin(), work()));
         },
         cancel: end,
       });
@@ -181,12 +188,16 @@ function createBrowser(opts) {
     incognito: opts.incognito ?? true,
     uiLang: opts.uiLang || 'en',
     dataCollection: opts.dataCollection === undefined ? [] : opts.dataCollection, // Firefox: verilmiş veri izinleri; null: eski sürüm
+    privacy: !!opts.privacy, // isteğe bağlı "privacy" izni verildi mi (test sürerken de değişebilir)
+    webrtc: null, // eklentinin yazdığı WebRTC ilkesi (webRTCIPHandlingPolicy); null: ayar tarayıcının. Çalışan durunca kalır
     oauth: null, // (istek) → yönlendirme adresi; yoksa launchWebAuthFlow reddeder
     apiFail: {},
     apiDelay: {},
+    packMs: 0, // senkron özetinin sıkıştırılması bu kadar sürer (ms)
     badge: {},
     requests: [],
     unsent: [],
+    signedIn: [], // tarayıcının kendiliğinden Windows oturumu açtığı proxy'ler (b.net.proxies[…].signIn: istediği yöntem)
     proxyLog: [],
     alarmLog: [],
     apiLog: [],
@@ -197,12 +208,15 @@ function createBrowser(opts) {
     kills: [],
     reloads: [],
     version: '0.0.0',
+    clockShift: 0, // sistem saati değiştirildi (ms): Date.now() kayar, süreler ve performance.now() kaymaz
+    messageLimit: 64 << 20, // sayfaya giden bir iletinin en büyük boyu (Chromium'daki sınır)
     pendingUpdate: null,
     reloadMs: opts.reloadMs ?? 20,
     gen: 0,
     alive: false,
   };
   Object.defineProperty(b, 'now', { get: () => clock.now });
+  const wall = () => clock.now + b.clockShift;
   let ev = null; // yaşayan çalışanın olay dinleyicileri
   let lastActivity = clock.now;
   let reqSeq = 0;
@@ -225,7 +239,7 @@ function createBrowser(opts) {
   patch(globalThis, 'setInterval', (fn, ms, ...a) => clock.add(() => fn(...a), ms, { owner: owner(), every: true }));
   patch(globalThis, 'clearTimeout', clock.clear);
   patch(globalThis, 'clearInterval', clock.clear);
-  patch(Date, 'now', () => clock.now);
+  patch(Date, 'now', wall);
   patch(performance, 'now', () => clock.now - clock.start);
   patch(Math, 'random', random);
   patch(crypto, 'getRandomValues', (a) => {
@@ -233,7 +247,7 @@ function createBrowser(opts) {
     for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(random() * 256);
     return a;
   });
-  patch(globalThis, 'CompressionStream', syncStream(clock, (buf) => zlib.gzipSync(buf)));
+  patch(globalThis, 'CompressionStream', syncStream(clock, (buf) => zlib.gzipSync(buf), () => b.packMs));
   patch(globalThis, 'DecompressionStream', syncStream(clock, (buf) => zlib.gunzipSync(buf)));
   patch(globalThis, 'fetch', (input, init) => doFetch(String(input?.url ?? input), init || {}, { gen: b.gen, tabId: -1 }));
   patch(globalThis, 'chrome', undefined);
@@ -241,14 +255,14 @@ function createBrowser(opts) {
   active = b;
 
   // ---- olaylar ve API çağrıları
-  const EVENTS = ['installed', 'startup', 'updateAvailable', 'connect', 'message', 'alarm', 'proxyError', 'proxyChange', 'proxyRequest', 'authRequired', 'storageChanged', 'command'];
+  const EVENTS = ['installed', 'startup', 'updateAvailable', 'connect', 'message', 'alarm', 'proxyError', 'proxyChange', 'proxyRequest', 'authRequired', 'headersReceived', 'storageChanged', 'command', 'permAdded', 'permRemoved'];
   const makeEvent = () => {
     const ls = [];
     return { ls, addListener: (f) => void ls.push(f), removeListener: (f) => void (ls.includes(f) && ls.splice(ls.indexOf(f), 1)), hasListener: (f) => ls.includes(f), hasListeners: () => ls.length > 0 };
   };
   // Dinleyicileri çağırır; fırlattıkları (ya da döndürdükleri sözün reddi) b.errors'a yazılır.
   const fire = (name, args) =>
-    ev[name].ls.map((l) => {
+    (ev ? ev[name].ls : []).map((l) => {
       try {
         const r = l(...args);
         if (r && typeof r.then === 'function') r.then(null, (e) => errors.push(e));
@@ -346,18 +360,18 @@ function createBrowser(opts) {
     if (!a) return;
     if (a.periodInMinutes) {
       a.scheduledTime += a.periodInMinutes * 60000;
-      a.timer = later(() => alarmFire(name), a.scheduledTime - clock.now);
+      a.timer = later(() => alarmFire(name), a.scheduledTime - wall());
     } else b.alarms.delete(name);
     b.alarmLog.push({ t: clock.now, op: 'fire', name, woke: !b.alive });
     b.emit('alarm', { name, scheduledTime: clock.now, periodInMinutes: a.periodInMinutes }).catch((e) => errors.push(e));
   };
   const alarmCreate = (name, info) => {
-    const when = info.when != null ? info.when : clock.now + (info.delayInMinutes ?? info.periodInMinutes) * 60000;
+    const when = info.when != null ? info.when : wall() + (info.delayInMinutes ?? info.periodInMinutes) * 60000;
     if (!Number.isFinite(when)) throw new Error('alarms.create: when, delayInMinutes ya da periodInMinutes gerekli');
     const old = b.alarms.get(name);
     if (old) clock.clear(old.timer);
     const a = { name, scheduledTime: when, periodInMinutes: info.periodInMinutes };
-    a.timer = later(() => alarmFire(name), when - clock.now);
+    a.timer = later(() => alarmFire(name), when - wall());
     b.alarms.set(name, a);
     b.alarmLog.push({ t: clock.now, op: old ? 'replace' : 'create', name, at: when, gen: b.gen });
   };
@@ -381,7 +395,7 @@ function createBrowser(opts) {
   const pacFn = (data) => {
     let f = pacCache.get(data);
     if (!f) {
-      const ctx = { Date: { now: () => clock.now } };
+      const ctx = { Date: { now: wall } };
       vm.runInNewContext(data, ctx);
       f = ctx.FindProxyForURL;
       if (typeof f !== 'function') throw new Error('FindProxyForURL is not defined');
@@ -491,7 +505,16 @@ function createBrowser(opts) {
         },
         ...(b.firefox ? { onRequest: ev.proxyRequest, onError: ev.proxyError } : { onProxyError: ev.proxyError }),
       },
-      webRequest: { onAuthRequired: ev.authRequired },
+      webRequest: {
+        onAuthRequired: ev.authRequired,
+        onHeadersReceived: {
+          ...ev.headersReceived,
+          addListener: (f, filter, extra = []) => {
+            if (!b.firefox && extra.includes('blocking')) throw new Error("You do not have permission to use blocking webRequest listeners. Be sure to declare the webRequestBlocking permission in your manifest.");
+            ev.headersReceived.addListener((d) => f(extra.includes('responseHeaders') ? d : { ...d, responseHeaders: undefined }));
+          },
+        },
+      },
       [b.firefox ? 'browserAction' : 'action']: button,
       tabs: {
         query: () => ipc('tabs.query', () => clone(b.tabs)),
@@ -502,9 +525,16 @@ function createBrowser(opts) {
         getRedirectURL: (p = '') => `https://${EXT_ID}.chromiumapp.org/${p}`,
         launchWebAuthFlow: (o) =>
           ipc('identity.launchWebAuthFlow', () => {
-            b.authFlows.push(clone(o));
-            if (!b.oauth) throw new Error(o?.interactive ? 'The user did not approve access.' : 'User interaction required.');
-            return b.oauth(o);
+            // Firefox tanımadığı seçeneği reddeder, yüklenemeyen sayfayı da "kullanıcı girişi gerekli" diye bildirir.
+            const limit = o?.timeoutMsForNonInteractive;
+            if (b.firefox && limit !== undefined) throw new Error('Type error for parameter details (Unexpected property "timeoutMsForNonInteractive") for identity.launchWebAuthFlow.');
+            const flow = clone(o);
+            b.authFlows.push(flow);
+            if (!b.oauth) throw new Error(o?.interactive ? 'The user did not approve access.' : b.firefox ? 'Requires user interaction' : 'User interaction required.');
+            const page = Promise.resolve(b.oauth(o));
+            flow.open = true;
+            const late = new Promise((_, no) => limit && !o.interactive && later(() => no(new Error('Authorization page load timed out.')), limit));
+            return Promise.race([page, late]).finally(() => (flow.open = false));
           }),
       },
       extension: { isAllowedIncognitoAccess: () => Promise.resolve(b.incognito) },
@@ -512,9 +542,17 @@ function createBrowser(opts) {
         getAll: () => ipc('permissions.getAll', () => ({ permissions: [], origins: [], ...(b.firefox && b.dataCollection && { data_collection: [...b.dataCollection] }) })),
         contains: (p) => ipc('permissions.contains', () => !p?.permissions?.length && !p?.origins?.length && (p?.data_collection || []).every((x) => b.dataCollection?.includes(x))),
         request: () => ipc('permissions.request', () => false),
+        onAdded: ev.permAdded,
+        onRemoved: ev.permRemoved,
       },
       i18n: { getUILanguage: () => b.uiLang, getMessage: () => '' },
     };
+    const webRTCIPHandlingPolicy = {
+      get: () => ipc('privacy.webrtc.get', () => ({ value: b.webrtc ?? 'default' })),
+      set: ({ value }) => ipc('privacy.webrtc.set', () => void (b.webrtc = value)),
+      clear: () => ipc('privacy.webrtc.clear', () => void (b.webrtc = null)),
+    };
+    Object.defineProperty(chrome, 'privacy', { get: () => (b.privacy ? { network: { webRTCIPHandlingPolicy } } : undefined) });
     if (opts.browserSync !== false) chrome.storage.sync = area('sync');
     if (b.firefox) chrome.runtime.getBrowserInfo = () => Promise.resolve({ name: 'Firefox', vendor: 'Mozilla', version: '145.0' });
     return chrome;
@@ -624,6 +662,21 @@ function createBrowser(opts) {
     if (!(await clock.run(() => done, max))) throw new Error('chrome-mock: kimlik doğrulama isteği yanıtlanmadı');
     return answer;
   };
+  b.headers = (d) => fire('headersReceived', [{ url: 'https://example.com/', ...d }]);
+  // Firefox'ta şifre isteyen bir proxy'den geçen istek; proxy 407'den sonra bağlantıyı kapatır. Firefox o zaman
+  // önbelleğindeki şifreyi (b.authCache) eklentiye sormadan yineler. Dönen: sonuç ve proxy'ye giden istek sayısı.
+  b.ffSignIn = async ({ host, port, pass, requestId = 'r' + ++reqSeq, max = 50 }) => {
+    for (let sent = 1; sent <= max; sent++) {
+      const ok = b.authCache === pass;
+      const cancel = b.headers({ requestId, statusCode: ok ? 200 : 407 }).some((r) => r?.cancel);
+      if (ok || cancel) return { end: cancel ? 'cancel' : 'ok', sent };
+      if (b.authCache !== undefined) continue;
+      const a = await b.authAnswer({ host, port, requestId });
+      if (a.cancel) return { end: 'cancel', sent };
+      b.authCache = a.authCredentials?.password;
+    }
+    return { end: 'loop', sent: max };
+  };
   // Arka plan sayfası yokken (eklenti yeniden başlarken) dinleyici de yoktur: Firefox isteği doğrudan gönderir.
   b.ffRequest = (url, tabId = -1) =>
     Promise.resolve().then(() => (b.alive ? ev.proxyRequest.ls[0](typeof url === 'object' ? url : { url, tabId, ...(tabId === -1 && { originUrl: OWN_BG, documentUrl: OWN_BG }) }) : { type: 'direct' }));
@@ -635,6 +688,7 @@ function createBrowser(opts) {
     const port = { name, sender: { id: EXT_ID }, onMessage: side(), onDisconnect: side() };
     port.postMessage = (m) => {
       if (!page.open) throw new Error('Attempting to use a disconnected port object');
+      if (JSON.stringify(m).length > b.messageLimit) throw new Error('Message length exceeded maximum allowed length.');
       page.messages.push(clone(m));
     };
     port.disconnect = () => ((page.open = false), ports.delete(page));
@@ -759,7 +813,7 @@ function createBrowser(opts) {
     }
     const e = {
       t: clock.now, url, method: String(init.method || 'GET').toUpperCase(), headers: Object.fromEntries(new Headers(init.headers || {})),
-      body: init.body == null ? null : typeof init.body === 'string' ? init.body : '[binary]',
+      body: init.body == null ? null : typeof init.body === 'string' ? init.body : '[binary]', credentials: init.credentials ?? 'same-origin',
       gen: who.gen, tabId: who.tabId, via: null, directive: null, done: null,
     };
     b.requests.push(e);
@@ -793,6 +847,11 @@ function createBrowser(opts) {
             return finish('neterror', () => reject(new TypeError('Failed to fetch')));
           }
           const follow = p.redirect && !p.response && init.redirect !== 'manual';
+          // Windows oturumu isteyen proxy: eklenti yanıtı kesmezse tarayıcı oturum bilgisini sormadan gönderir.
+          const hp = /^PROXY (\S+)$/.exec(r.directive)?.[1];
+          const asks = hp && b.net.proxies[hp]?.signIn;
+          if (b.firefox && fire('headersReceived', [{ url, tabId: who.tabId, requestId: 'q' + reqSeq, statusCode: asks ? 407 : (p.status ?? 200), responseHeaders: asks ? [{ name: 'Proxy-Authenticate', value: asks }] : [], proxyInfo: hp ? { host: hp.replace(/:\d+$/, ''), port: +hp.replace(/^.*:/, ''), type: 'http' } : null }]).some((x) => x?.cancel)) return finish('cancelled', () => reject(new TypeError('NetworkError')));
+          if (asks) return b.signedIn.push(hp), finish('neterror', () => reject(new TypeError('Failed to fetch')));
           e.status = p.response ? p.response.status : follow ? (p.status ?? 302) : p.redirect ? 0 : (p.status ?? 200);
           if (!who.page) answered(url, e.status);
           // İzlenen yönlendirmenin hedefi ayrı bir istektir: kendi rotasından geçer ve b.requests'e ayrıca yazılır.

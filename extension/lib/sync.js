@@ -1,7 +1,7 @@
 // Senkronizasyon özeti (snapshot): cihazlar arasında taşınan küçük, sıkıştırılmış durum ve alan bazında birleştirme.
 import { DEFAULT_SETTINGS, LOCAL_ONLY_SETTINGS, cleanSetting } from './settings.js';
 import { DEFAULT_SOURCES } from './sources.js';
-import { validProxyHost, isPublicIPv4 } from './parse.js';
+import { validProxyHost, isPublicIPv4, needsPassword } from './parse.js';
 
 export const SNAPSHOT_VERSION = 1;
 // Cihazda kalan (senkronize edilmeyen) ayarlar: bkz. lib/settings.js.
@@ -37,30 +37,48 @@ export const isSnapshot = (o) => isObj(o) && o.v === SNAPSHOT_VERSION && snapsho
 // Haritadaki damga: yalnızca nesnenin kendi anahtarı sayılır (prototipten gelen "constructor" vb. değil).
 const tsOf = (map, k, max = Infinity) => (Object.hasOwn(map, k) ? stamp(map[k], max) : 0);
 
+// Kullanıcının bu proxy için verdiği favori kararının anı (0: karar yok). Ayrı damgası olmayan kayıtta (eski sürüm) tek
+// damga ancak kendi eklediklerinde belirsizdir: onu listenin indirilmesi de yazar.
+const favTsOf = (p) => p.favTs ?? (p.fav || !p.mine ? p.flagTs || 0 : 0);
+// Damga yalnızca ilerler: saati geride kalmış cihazda yapılan değişiklik, yerini aldığı değerden eski sayılmasın.
+// Adım, özetteki en ince çözünürlüktür.
+const STEP = 60;
+export const later = (old, now = Date.now()) => Math.max(now, old ? old + STEP : 0);
+// Kullanıcının favori kararı; eski sürüm yalnızca flagTs'ye bakar.
+export function markFav(p, fav) {
+  const t = later(Math.max(p.flagTs || 0, favTsOf(p)));
+  return Object.assign(p, { fav, flagTs: t, favTs: t });
+}
+// Kaydı kullanıcının kendi proxy'si yapar (içe aktarma, "Benim proxy'lerim" listesi): favori kararı değildir.
+export const markMine = (p, source) => Object.assign(p, { mine: true, favTs: favTsOf(p), flagTs: later(p.flagTs) }, source && { source });
+
 const priority = (p) => (p.fav || p.mine ? 0 : p.status === 'alive' && p.ssl === true ? 1 : p.status === 'alive' ? 2 : 3);
 const score = (p) => p.sslMs ?? (p.latency != null ? p.latency + 1e5 : 1e9);
 
 export function snapshotCandidates(proxies) {
   return [...proxies]
-    .filter((p) => p.status === 'alive' || p.fav || p.mine)
+    .filter((p) => p.status === 'alive' || p.fav || p.mine || favTsOf(p))
     .sort((a, b) => priority(a) - priority(b) || score(a) - score(b));
 }
 
-// Proxy → kısa dizi. Zamanlar dakika cinsinden (boyut için). Test anı aşağı yuvarlanır: yukarı yuvarlanan eski
-// sonuç başka cihazdaki daha yeni sonucun yerini alırdı. creds = false: kullanıcı adı/şifre yazılmaz.
+// Proxy → kısa dizi. Zamanlar kesirli dakikadır (60 ms adım): aynı dakikadaki ikinci değişiklik de ulaşsın. Aşağı
+// yuvarlanır: yukarı yuvarlanan eski sonuç başka cihazdaki daha yeninin yerini alırdı. creds = false: şifre yazılmaz.
 function packProxy(p, creds = true) {
-  const min = (t) => (t ? Math.floor(t / 60000) : 0);
-  // İşaret damgası kesirli dakikadır (60 ms adım): aynı dakikadaki ikinci değişiklik de ulaşsın.
   const fine = (t) => (t ? Math.floor(t / 60) / 1000 : 0);
   const row = [
     TYPE_CODE[p.type] || 'h', p.host, p.port, STATUS_CODE[p.status] || 'n', ANON_CODE[p.anon] || '',
     p.ssl === true ? 1 : p.ssl === false ? 0 : -1, p.sslMs ?? -1, p.latency ?? -1,
-    p.country || '', p.city || '', min(p.lastCheck), p.ok || 0, p.fail || 0,
-    (p.fav ? 1 : 0) | (p.mine ? 2 : 0), fine(p.flagTs), p.source || '',
+    p.country || '', p.city || '', fine(p.lastCheck), p.ok || 0, p.fail || 0,
+    (p.fav ? 1 : 0) | (p.mine ? 2 : 0) | (needsPassword(p) || (!creds && p.user) ? 4 : 0), fine(p.flagTs), p.source || '',
   ];
   // Kimlik bilgisinin son değiştiği an da gider (değişen şifre eskisinin yerini alabilsin). Yuvarlanmaz: aynı
   // dakikadaki ikinci değişiklik de ulaşsın, yukarı yuvarlanan eski damga yeni şifreyi ezmesin.
   if (creds && p.user) row.push(p.user, p.pass || '', stamp(p.credTs, Infinity) / 60000);
+  // Favori kararının anı yalnızca işaret damgasından anlaşılmıyorsa yazılır, hep 20. öğedir (eski sürüm okumaz).
+  if (fine(favTsOf(p)) !== fine(favTsOf({ ...p, favTs: undefined }))) {
+    if (row.length < 19) row.push('', '', 0);
+    row.push(fine(p.favTs));
+  }
   return row;
 }
 
@@ -73,10 +91,10 @@ const str = (v, max) => (typeof v === 'string' ? v.slice(0, max) : '');
 // "var" görünür ve türü metin olmayan bir proxy üretirdi (liste ekranı açılmaz, test işi yarıda kesilirdi).
 const code = (map, c) => (typeof c === 'string' && Object.hasOwn(map, c) ? map[c] : undefined);
 
-// max: zaman damgalarının üst sınırı (bkz. FUTURE_MS).
-function unpackProxy(r, max) {
+// max: zaman damgalarının üst sınırı (bkz. FUTURE_MS). old: eski sürümün özeti; tek damgası favori kararını da kapsar.
+function unpackProxy(r, max, old) {
   if (!Array.isArray(r)) return null;
-  const [t, host, port, st, an, ssl, sslMs, lat, country, city, lc, ok, fail, flags, fts, source, user, pass, cts] = r;
+  const [t, host, port, st, an, ssl, sslMs, lat, country, city, lc, ok, fail, flags, fts, source, user, pass, cts, favTs] = r;
   const type = code(CODE_TYPE, t);
   if (!type || typeof host !== 'string' || !validProxyHost(host.toLowerCase()) || !Number.isInteger(port) || port < 1 || port > 65535) return null;
   // Kullanıcının eklemediği ve favorilemediği kayıt yalnızca internetten erişilen bir IPv4 adresi olabilir (indirmedeki kural).
@@ -98,7 +116,8 @@ function unpackProxy(r, max) {
     // Eski sürümün satırında bu öğe yoktur (damga 0 sayılır). Kesirli dakika, milisaniyeye tam olarak geri döner.
     const ct = stamp(Math.round(num(cts) * 60000), max);
     if (ct) p.credTs = ct;
-  }
+  } else if (fl & 4) p.needsAuth = true;
+  if (favTs !== undefined || (old && p.mine)) p.favTs = old ? p.flagTs : stamp(Math.round(num(favTs) * 60000), max);
   return p;
 }
 
@@ -109,6 +128,9 @@ const SOURCE_STATS = ['lastFetch', 'lastCount', 'lastNew', 'lastRemoved', 'lastF
 const TYPES = ['http', 'socks4', 'socks5', 'auto'];
 // Kimlik, damga haritalarında anahtar olur: harf ya da rakamla başlamalıdır ("__proto__" olamaz).
 const SOURCE_ID = /^[a-z0-9][\w.:-]{0,63}$/i;
+// Elle eklenen ve senkrondan gelen satırların kaynak etiketleri: bu kimliği taşıyan bir liste, yenilenirken o satırları
+// kendi listesinden çıkmış sayıp silerdi.
+export const ROW_LABELS = new Set(['manual', 'sync']);
 const typeList = (a) => Array.isArray(a) && a.length <= TYPES.length && a.every((t) => TYPES.includes(t));
 function parses(url) {
   try {
@@ -123,7 +145,7 @@ const feedOk = (f) => !!f && TYPES.includes(f.type) && typeof f.url === 'string'
 // Kaynağın senkrona giren hâli: yalnızca bilinen, denetlenmiş alanlar; geçersiz kaynak için null.
 // Varsayılan kaynaklarda yalnızca seçim (açık/kapalı, türler) taşınır; adresleri her cihazın kendi listesindedir.
 export function cleanSource(s) {
-  if (!s || typeof s !== 'object' || typeof s.id !== 'string' || !SOURCE_ID.test(s.id)) return null;
+  if (!s || typeof s !== 'object' || typeof s.id !== 'string' || !SOURCE_ID.test(s.id) || ROW_LABELS.has(s.id)) return null;
   if (s.types != null && !typeList(s.types)) return null;
   const out = { id: s.id };
   if (!s.custom) {
@@ -170,7 +192,10 @@ export function buildSnapshot({ proxies, settings, settingsTs, sources, sourcesT
   // Özete yazılmayan listenin kayıtları da yazılmaz (favoriler dışında): kaynağı gitmeyen kayıt diğer cihazda
   // sahipsiz kalır, listeden çıktıktan sonra da oradan geri dönerdi.
   const unsent = new Set(all.filter((x) => !src.includes(x)).map((x) => x.id));
-  const list = snapshotCandidates(proxies).filter((p) => p.fav || !unsent.has(p.source)).slice(0, maxProxies);
+  const fit = snapshotCandidates(proxies).filter((p) => p.fav || !(unsent.has(p.source) || (!creds && p.fromList)));
+  // Sınır aşılınca önce tek tek verilmiş favori kararları kalır: kullanıcının kendi listesi binlerce kayıt olabilir.
+  const kept = new Set([...fit].sort((a, b) => !!(b.fav || favTsOf(b)) - !!(a.fav || favTsOf(a))).slice(0, maxProxies));
+  const list = fit.filter((p) => kept.has(p));
   const pick = (map, keys) => Object.fromEntries(keys.filter((k) => tsOf(map, k)).map((k) => [k, map[k]]));
   const kts = isObj(keyTs) ? pick(keyTs, Object.keys(s)) : null;
   const sts = isObj(srcTs) ? pick(srcTs, src.map((x) => x.id)) : null;
@@ -238,7 +263,7 @@ export function clampLocalStamps(local, now = Date.now()) {
   const ids = [];
   for (const p of local.proxies.values()) {
     let hit = false;
-    for (const k of ['lastCheck', 'flagTs', 'credTs']) hit = fix(p, k) || hit;
+    for (const k of ['lastCheck', 'flagTs', 'favTs', 'credTs']) hit = fix(p, k) || hit;
     if (hit) ids.push(p.id);
   }
   return { ids, meta };
@@ -266,25 +291,36 @@ export function mergeSnapshot(local, snap, opts) {
   // olurdu (diğer cihazın henüz yenilemediği liste, buradan çıkarılan adresleri geri getirirdi).
   const lists = new Map((Array.isArray(local.sources) ? local.sources : []).filter((s) => s?.custom && s.mine && s.lastFull > 0).map((s) => [s.id, s.lastFull]));
   for (const row of Array.isArray(snap.proxies) ? snap.proxies.slice(0, MAX_ROWS) : []) {
-    const r = unpackProxy(row, max);
+    const r = unpackProxy(row, max, !isObj(snap.acks));
     if (!r) continue; // geçersiz satır
     const l = local.proxies.get(r.id);
     if (!l) {
       if ((!r.fav && r.flagTs <= (lists.get(r.source) ?? -1)) || local.proxies.size >= (opts?.maxProxies ?? Infinity)) continue;
+      if (r.status !== 'alive' && r.flagTs && !r.fav && !r.mine) continue; // yalnızca favoriden çıkarıldığını bildiren satır
       local.proxies.set(r.id, { ...r, added: now, streak: 0 });
       res.added.push(r.id);
       continue;
     }
     let changed = false;
-    if ((r.lastCheck || 0) > (l.lastCheck || 0)) {
+    // Şifre bilinmeden yapılan test, şifresi olan proxy hakkında bir şey söylemez (407 alan proxy "ölü" görünür).
+    const blind = (p) => !p.user && p.needsAuth === undefined;
+    if (blind(r) === blind(l) ? r.lastCheck > (l.lastCheck || 0) : blind(l) && r.lastCheck > 0) {
       for (const k of TEST_FIELDS) if (r[k] !== undefined) l[k] = r[k];
       if (r.status === 'alive') (l.error = null), (l.streak = 0);
       changed = true;
+    } else if (r.lastCheck > 0 && r.lastCheck === l.lastCheck) {
+      // Aynı testin HTTPS sonucu ve konumu sonradan gelebilir: burada bilinmeyen alınır.
+      if (l.ssl == null && r.ssl != null) Object.assign(l, { ssl: r.ssl, sslMs: r.sslMs }), (changed = true);
+      for (const k of ['country', 'city']) if (r[k] && !l[k]) (l[k] = r[k]), (changed = true);
     }
-    if ((r.flagTs || 0) > (l.flagTs || 0)) {
-      Object.assign(l, { fav: r.fav, mine: r.mine, flagTs: r.flagTs });
-      changed = true;
-    }
+    // Şifre gerekip gerekmediğini kaydı en son ekleyen bilir; o kayıt burada da ekliyse eski kopya onu kilitlemez.
+    const added = r.mine && r.flagTs > Math.max(l.flagTs || 0, favTsOf(r));
+    const lock = added ? r.needsAuth : l.needsAuth ?? (!l.mine || r.flagTs === l.flagTs ? r.needsAuth : undefined);
+    if (!l.user && !r.user && lock !== l.needsAuth) (l.needsAuth = lock), (changed = true);
+    const decided = favTsOf(l);
+    // "Benim" işareti birleştirmeyle kalkmaz: orada yalnızca genel listeden gelmiş kaydın favoriye alınması bunu istemez.
+    if (r.flagTs > (l.flagTs || 0)) Object.assign(l, { mine: l.mine || r.mine, flagTs: r.flagTs, favTs: decided }), (changed = true);
+    if (favTsOf(r) > decided) Object.assign(l, { fav: r.fav, favTs: favTsOf(r) }), (changed = true);
     // Kimlik bilgisi: yerelde yoksa ya da uzaktaki daha yeni değiştirildiyse alınır. Damgasız satır (eski sürüm)
     // yereldekinin yerini almaz; eskiden damga hiç yoktu ve değişen şifre diğer cihazlara hiç ulaşmıyordu.
     if (r.user && (!l.user || (r.credTs || 0) > (l.credTs || 0))) {
@@ -322,7 +358,9 @@ function mergeSettings(local, snap, max, res) {
     if (c === undefined) continue;
     keyTs[k] = t;
     top = Math.max(top, t);
-    if (JSON.stringify(c) !== JSON.stringify(local.settings[k])) taken[k] = c;
+    // Her adrese uyan bir atlama girişi kopyadan alınmaz: bağlı cihazın bütün trafiği doğrudan çıkardı.
+    const value = k === 'bypass' ? c.filter((x) => /[a-z0-9]/.test(x) && !x.endsWith('/0')) : c;
+    if (JSON.stringify(value) !== JSON.stringify(local.settings[k])) taken[k] = value;
   }
   if (Object.keys(taken).length) {
     local.settings = { ...local.settings, ...taken };
@@ -419,7 +457,7 @@ export function stampSettings(prev, next, keyTs, now = Date.now()) {
   for (const k of Object.keys(DEFAULT_SETTINGS)) {
     if (LOCAL_ONLY_SETTINGS.includes(k) || !next || !Object.hasOwn(next, k)) continue;
     if (JSON.stringify(prev?.[k]) === JSON.stringify(next[k])) continue;
-    out[k] = now;
+    out[k] = later(tsOf(out, k), now);
     changed = true;
   }
   return { keyTs: out, changed };
@@ -436,13 +474,13 @@ export function stampSources(prev, next, srcTs, srcDel, now = Date.now()) {
     const old = before.get(s.id);
     before.delete(s.id);
     if (old && form(old) === form(s)) continue;
-    out[s.id] = now;
+    out[s.id] = later(Math.max(tsOf(out, s.id), dels.get(s.id) || 0), now);
     changed = true;
   }
   for (const s of before.values()) {
     if (!s.custom) continue;
+    dels.set(s.id, Math.max(later(tsOf(out, s.id), now), dels.get(s.id) || 0));
     delete out[s.id];
-    dels.set(s.id, Math.max(now, dels.get(s.id) || 0));
     changed = true;
   }
   return { srcTs: out, srcDel: tombList(dels), changed };

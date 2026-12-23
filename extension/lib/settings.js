@@ -29,6 +29,14 @@ export const DEFAULT_SETTINGS = {
 // bağlanır; tarayıcı senkronunu kapatan cihaz da diğerlerininkini kapatmasın.
 export const LOCAL_ONLY_SETTINGS = ['driveClientId', 'webrtcProtect', 'syncCreds', 'syncChrome'];
 
+// Bağlıyken proxy'den geçmeyenler, sayfada ve simgenin ipucunda yazılmak üzere [metin anahtarı, sayı]: "yalnızca bu
+// siteler" listesi ya da varsayılana eklenmiş atlama adresleri; ikisi de yoksa null.
+export function routeScope(s) {
+  if (s?.routeOnly && s.onlySites?.length) return ['conn.onlySites', { n: s.onlySites.length }];
+  const n = (s?.bypass || []).filter((x) => !DEFAULT_SETTINGS.bypass.includes(x)).length;
+  return n ? ['conn.bypass', { n }] : null;
+}
+
 // ---------------------------------------------------------------- doğrulama
 // Her kural geçerli değeri (gerekirse sınıra çekilmiş, temizlenmiş hâliyle), geçersiz değer için undefined döndürür.
 

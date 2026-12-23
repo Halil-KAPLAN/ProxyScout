@@ -26,11 +26,11 @@ test('findProxy, PAC betiğiyle her durumda aynı kararı verir', () => {
   const p4 = { type: 'socks4', host: '9.9.9.9', port: 4145 };
   const past = Date.now() - 2 * MARKER_TTL * 1000; // süresi geçmiş işaretler
   const urls = [
-    `http://httpbin.org/get?${checkMarker(T, p5)}&_=x`,
-    `http://httpbin.org/get?${checkMarker(T, p4)}`,
-    `http://httpbin.org/get?${checkMarker(T, ph)}`,
-    `http://httpbin.org/get?${checkMarker(T, ph, past)}`,
-    `http://httpbin.org/get?${checkMarker('ffffffffffffffff', ph)}`,
+    `http://httpbin.org/get?${checkMarker(T, p5, 'httpbin.org')}&_=x`,
+    `http://httpbin.org/get?${checkMarker(T, p4, 'httpbin.org')}`,
+    `http://httpbin.org/get?${checkMarker(T, ph, 'httpbin.org')}`,
+    `http://httpbin.org/get?${checkMarker(T, ph, 'httpbin.org', past)}`,
+    `http://httpbin.org/get?${checkMarker('ffffffffffffffff', ph, 'httpbin.org')}`,
     'http://httpbin.org/get?__pxc=BOZUK',
     `http://httpbin.org/get?__pxc${T}=PROXY~6.6.6.6~80`, // eski biçim
     markDirect(T, 'http://httpbin.org/ip'),

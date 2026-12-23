@@ -1,11 +1,12 @@
-import { initLang, applyI18n, locale, num } from './lib/i18n.js';
+import { initLang, reloadForLang, applyI18n, locale, num } from './lib/i18n.js';
 import {
-  createStore, send, run, toast, t, CATEGORIES, errorText, anonText, statusText, phaseText, countryName, flag, latencyClass, addr, ago, esc,
-  connectWithFeedback, isUsable, isHttpOnly, typeName, failText,
+  createStore, send, run, toast, t, CATEGORIES, errorText, anonText, stateOf, phaseText, countryName, flag, latencyClass, addr, ago, esc,
+  connectWithFeedback, isUsable, typeName, failText,
 } from './lib/ui.js';
 import { icon } from './lib/icons.js';
 import { IS_ANDROID, IS_FIREFOX, incognitoAllowed } from './lib/platform.js';
 import { siteInfo, shortMs } from './lib/sites.js';
+import { routeScope } from './lib/settings.js';
 
 if (IS_ANDROID) document.documentElement.classList.add('mobile');
 
@@ -33,7 +34,7 @@ $('#recheck').innerHTML = icon('refresh');
 $('#manager').innerHTML = icon('external') + `<span>${esc(t('pop.manager'))}</span>`;
 
 const store = createStore(({ full }) => {
-  if (full && (store.settings.lang || 'auto') !== langSetting) return location.reload();
+  if (full && reloadForLang(store.settings.lang, langSetting)) return;
   if (full || (hadJob && !store.job)) resort();
   hadJob = !!store.job;
   render();
@@ -72,7 +73,8 @@ function renderCard() {
     $('#cSub').textContent = t('conn.connecting') + ' ' + t('conn.connectingSub').toLocaleLowerCase(locale());
   } else if (on) {
     $('#cTitle').innerHTML = `${p.country ? `<span class="flag">${flag(p.country)}</span>` : ''}${esc(typeName(p))} ${esc(addr(p))}`;
-    $('#cSub').textContent = [a.failed && failText(a.failed), loc(p), anonText(p.anon), p.ssl === true && 'HTTPS ✓', p.latency != null && p.latency + ' ms', a.since && ago(a.since)].filter(Boolean).join(' · ');
+    const scope = routeScope(store.settings);
+    $('#cSub').textContent = [a.failed && failText(a.failed), scope && t(...scope), loc(p), anonText(p.anon), p.ssl === true && 'HTTPS ✓', p.latency != null && p.latency + ' ms', a.since && ago(a.since)].filter(Boolean).join(' · ');
   } else {
     $('#cTitle').textContent = t('conn.direct');
     $('#cSub').textContent = p ? t('pop.offLast', { addr: addr(p) }) : t('conn.off');
@@ -174,13 +176,13 @@ function itemHtml(p, act) {
   // Kullanılamayan favori soluk çizilir; hız ve HTTPS rozeti yerine durumu yazılır (son başarılı ölçümleri onu
   // hızlı, "HTTPS ✓" bir proxy gibi gösteriyordu).
   const usable = isUsable(p);
-  const state = usable ? '' : p.checking ? t('status.checking') : isHttpOnly(p) ? t('status.httpOnly') : statusText(p.status);
+  const { text: state, hint } = stateOf(p);
   const badge = !usable
     ? `<span class="st ${p.status === 'dead' ? 'dead' : ''}">${esc(state)}</span>`
     : p.ssl === true
       ? `<span class="ok">HTTPS ✓</span>`
       : `<span class="warn" title="${esc(t('pop.httpOnlyHint'))}">${esc(t('pop.httpOnly'))}</span>`;
-  const title = usable ? t('pop.itemTitle') : [state, errorText(p.error)].filter(Boolean).join(' — ');
+  const title = usable ? t('pop.itemTitle') : [state, hint || errorText(p.error)].filter(Boolean).join(' — ');
   return `<div class="item ${p.id === act ? 'active' : ''} ${busy ? 'busy' : ''} ${usable ? '' : 'off'}" data-id="${esc(p.id)}" title="${esc(title)}">
         <span class="a">${p.country ? `<span class="flag">${flag(p.country)}</span>` : ''}${esc(addr(p))}</span>
         <span class="lat ${busy || !usable ? '' : latencyClass(speed)}">${busy ? '<span class="spin"></span>' : usable && speed != null ? esc(speed) + ' ms' : ''}</span>
@@ -257,7 +259,7 @@ $('#toggle').addEventListener('change', async (e) => {
     const r = await send('setEnabled', { enabled: on });
     if (on && r && !r.ok && !r.superseded) toast(failText(r.error, 'toast.connectedNoResp', { addr: '' }), 'err', 5000);
   } catch (err) {
-    e.target.checked = !on;
+    render(); // kapatma, kaydı yazılamasa da yürürlüğe girer
     toast(t(err.message), 'err');
   }
 });

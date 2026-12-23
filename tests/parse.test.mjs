@@ -252,3 +252,8 @@ test('TYPES, normalizeType ve proxyId değişmedi (kayıtlı proxy kimlikleri bu
   assert.equal(proxyId('socks5', '1.2.3.4', 1080), 'socks5://1.2.3.4:1080');
   assert.equal(proxyId('http', 'proxy.example.com', 80), 'http://proxy.example.com:80');
 });
+
+test('K123: kimlik bilgisindeki yüzdeli kod denetim karakterine (satır sonu dahil) çözülmez', () => {
+  const [a, b, c] = parseProxyList('a%0Ab:p%01%01@31.1.0.1:80\nü%40x:p%20q@31.1.0.2:80\nx:%7F@31.1.0.3:80', 'http');
+  assert.deepEqual([a.user, a.pass, b.user, b.pass, c.pass], ['a%0Ab', 'p%01%01', 'ü@x', 'p q', '%7F']);
+});

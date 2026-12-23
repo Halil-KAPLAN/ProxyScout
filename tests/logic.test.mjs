@@ -73,9 +73,9 @@ test('PAC: test işaretçisi, doğrudan işaretçi, aktif proxy, bypass, hostMap
   const p4 = { type: 'socks4', host: '9.9.9.9', port: 4145 };
   const ph = { type: 'http', host: '1.2.3.4', port: 8080 };
   const F = pacFn({ token: T, active: directiveFor(ph), bypass: ['<local>', '192.168.0.0/16', '*.corp.lan'], hostMap: { 'api.ipify.org': 'PROXY 7.7.7.7:80' } });
-  assert.equal(F(`http://httpbin.org/get?${checkMarker(T, p5)}&_=x`), 'SOCKS5 5.6.7.8:1080');
-  assert.equal(F(`http://httpbin.org/get?${checkMarker(T, p4)}`), 'SOCKS 9.9.9.9:4145');
-  assert.equal(F(`http://httpbin.org/get?${checkMarker(T, ph)}`), 'PROXY 1.2.3.4:8080');
+  assert.equal(F(`http://httpbin.org/get?${checkMarker(T, p5, 'httpbin.org')}&_=x`), 'SOCKS5 5.6.7.8:1080');
+  assert.equal(F(`http://httpbin.org/get?${checkMarker(T, p4, 'httpbin.org')}`), 'SOCKS 9.9.9.9:4145');
+  assert.equal(F(`http://httpbin.org/get?${checkMarker(T, ph, 'httpbin.org')}`), 'PROXY 1.2.3.4:8080');
   assert.equal(F(markDirect(T, 'http://httpbin.org/ip')), 'DIRECT');
   assert.equal(F('https://api.ipify.org/'), 'PROXY 7.7.7.7:80');
   assert.equal(F('https://example.com/'), 'PROXY 1.2.3.4:8080');
@@ -84,12 +84,12 @@ test('PAC: test işaretçisi, doğrudan işaretçi, aktif proxy, bypass, hostMap
   assert.equal(F('http://192.169.1.10/'), 'PROXY 1.2.3.4:8080');
   assert.equal(F('https://git.corp.lan/'), 'DIRECT');
   // Başka anahtarla (ya da eski biçimde) üretilen işaretçi bir web sayfası tarafından kötüye kullanılamaz.
-  assert.equal(F(`http://evil.com/?${checkMarker('WRONG', { type: 'http', host: '6.6.6.6', port: 80 })}`), 'PROXY 1.2.3.4:8080');
+  assert.equal(F(`http://evil.com/?${checkMarker('WRONG', { type: 'http', host: '6.6.6.6', port: 80 }, 'evil.com')}`), 'PROXY 1.2.3.4:8080');
   assert.equal(F('http://evil.com/?__pxcWRONG=PROXY~6.6.6.6~80'), 'PROXY 1.2.3.4:8080');
   // Aktif proxy yoksa her şey doğrudan.
   const D = pacFn({ token: T });
   assert.equal(D('https://example.com/'), 'DIRECT');
-  assert.equal(D(`http://httpbin.org/get?${checkMarker(T, ph)}`), 'PROXY 1.2.3.4:8080');
+  assert.equal(D(`http://httpbin.org/get?${checkMarker(T, ph, 'httpbin.org')}`), 'PROXY 1.2.3.4:8080');
 });
 
 test("PAC: yalnızca listedeki siteler proxy'den geçer", () => {
@@ -104,7 +104,7 @@ test("PAC: yalnızca listedeki siteler proxy'den geçer", () => {
   assert.equal(F('https://example.com/'), 'DIRECT');
   // Bağlantı doğrulaması listede olmasa da aktif proxy'den geçer; test işaretçileri etkilenmez.
   assert.equal(F(`https://${activeCheckHost(T, 'x1')}/cdn-cgi/trace`), 'PROXY 1.2.3.4:8080');
-  assert.equal(F(`http://httpbin.org/get?${checkMarker(T, { type: 'socks5', host: '5.6.7.8', port: 1080 })}`), 'SOCKS5 5.6.7.8:1080');
+  assert.equal(F(`http://httpbin.org/get?${checkMarker(T, { type: 'socks5', host: '5.6.7.8', port: 1080 }, 'httpbin.org')}`), 'SOCKS5 5.6.7.8:1080');
   // Boş liste: her şey proxy'den.
   const A = pacFn({ token: T, active: directiveFor(ph), only: [] });
   assert.equal(A('https://example.com/'), 'PROXY 1.2.3.4:8080');

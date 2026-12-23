@@ -13,6 +13,10 @@ export function normalizeType(t, fallback = 'http') {
 
 export const proxyId = (type, host, port) => `${type}://${host}:${port}`;
 
+// Şifresi başka bir cihazda duran proxy: kendiliğinden seçilmez, şifresiz düşen testi bir şey söylemez. needsAuth false
+// ise burada şifresiz de çalıştığı görülmüştür.
+export const needsPassword = (p) => !!p.needsAuth && !p.user;
+
 // "a.b.c.d" → [a, b, c, d] (her parça 0-255); değilse null. Başında sıfır olan parça ("010") kabul edilmez:
 // kimi ayrıştırıcı onu sekizlik (8), kimi onluk (10) okur.
 function octets(ip) {
@@ -45,10 +49,12 @@ function validPort(p) {
   return Number.isInteger(p) && p > 0 && p < 65536;
 }
 
-// Bozuk bir "%" dizisi ("%zz") decodeURIComponent'i hataya düşürür; tek satır yüzünden tüm liste atılmasın.
+// Bozuk "%" dizisi ("%zz") tüm listeyi düşürmesin. Denetim karakterine (satır sonu dahil) çözülen kod olduğu gibi
+// kalır: dışa aktarılan listeyi bölerdi.
 function decode(s) {
   try {
-    return decodeURIComponent(s);
+    const d = decodeURIComponent(s);
+    return /[\x00-\x1f\x7f]/.test(d) ? s : d;
   } catch {
     return s;
   }

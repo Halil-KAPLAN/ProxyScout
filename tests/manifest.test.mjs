@@ -286,3 +286,97 @@ test('K38: Chrome yüklemesi: başarısız, kaydı bulunamayan, bitmeyen ya da d
     assert.match(String(r.error), /^Chrome yüklemesi/, what);
   }
 });
+
+// ---------------------------------------------------------------- K37: yayından önceki denetimler kapatılamaz, atlanamaz
+
+// Bir iş akışının çiğnediği kurallar (docs/SECURITY.md, P1-P3).
+function brokenRules(yml) {
+  const steps = Object.values(jobsOf(yml)).flatMap(stepsOf);
+  const scripts = steps.map(runOf).filter(Boolean);
+  const events = [...block(yml, 'on').matchAll(/^ {2}([\w-]+):/gm)].map((m) => m[1]);
+  const publishing = steps.filter((s) => /^node tools\/publish\.mjs [\w"$.\/ -]+$/.test(runOf(s))).join('');
+  const rules = {
+    // Diğer olaylar (pull_request_target, workflow_run, issue_comment…) yabancı kodu gizli değerlerle ve yazma izniyle çalıştırır.
+    tetikleyici: events.length > 0 && events.every((e) => ['push', 'pull_request', 'workflow_dispatch'].includes(e)),
+    izin: /^permissions:\n {2}contents: read\n(?! )/m.test(yml) && !/write-all/.test(yml),
+    'gizli değer': count(yml, /\bsecrets\b/g) === count(publishing, /\bsecrets\b/g),
+    betik: scripts.length > 0 && scripts.length === count(yml, /^\s*(?:- )?run:/gm) && !scripts.some((s) => s.includes('${{')),
+  };
+  return Object.keys(rules).filter((name) => !rules[name]);
+}
+
+test('K37: iş akışları: klasörde yalnızca bilinen dosyalar vardır, kurallar klasördeki her dosyada geçerlidir', () => {
+  const files = readdirSync(at('../.github/workflows/')).sort();
+  assert.deepEqual(files, ['ci.yml', 'release.yml'], 'yeni iş akışı bilinçli bir karardır: kendi izinleri ve tetikleyicisiyle gelir');
+  for (const f of files) assert.deepEqual(brokenRules(workflow(f)), [], f);
+  // Denetleyen işlev, bütün kuralları çiğneyen bir dosyada hepsini bulur.
+  const nightly = ['on:', '  pull_request_target:', 'permissions: write-all', 'jobs:', '  check:', '    env:', '      KEY: ${{ secrets.AMO_JWT_SECRET }}', '    steps:', '      - run: npm test && echo "${{ github.event.pull_request.title }}"', ''];
+  assert.deepEqual(brokenRules(nightly.join('\n')), ['tetikleyici', 'izin', 'gizli değer', 'betik']);
+});
+
+test('K37: iş akışları: her gönderim ve her PR denetlenir (tetikleyicilerde yol, etiket ya da başka bir süzgeç yoktur)', () => {
+  const on = (f) => block(workflow(f), 'on').replace(/^ *description:.*\n/gm, '').trimEnd();
+  assert.equal(on('ci.yml'), '  push:\n    branches-ignore: [main]\n  pull_request:');
+  assert.equal(on('release.yml'), '  push:\n    branches: [main]\n  workflow_dispatch:\n    inputs:\n      check_only:\n        type: boolean\n        default: false');
+});
+
+// release.yml'nin bir çalıştırmada koşan işleri, GitHub'ın kurallarıyla: beklenen iş başarısızsa ya da koşmadıysa bekleyen
+// de koşmaz; koşulda durum işlevi (always()…) varsa bu kural kalkar. isNew: sürümün etiketi yok; fails: başarısız olan iş.
+function releaseJobs({ ref = 'refs/heads/main', check_only = false, isNew = true, fails } = {}) {
+  const jobs = jobsOf(workflow('release.yml'));
+  const results = {};
+  const result = (name) => {
+    if (results[name]) return results[name];
+    const key = (k) => new RegExp(`^ {4}${k}: *(.*)$`, 'm').exec(headOf(jobs[name]))?.[1] || '';
+    const needs = Object.fromEntries(key('needs').split(/[\s,[\]]+/).filter(Boolean).map((n) => [n, { result: result(n), outputs: { new: String(isNew) } }]));
+    const waited = Object.values(needs).map((n) => n.result);
+    const status = { always: () => true, cancelled: () => false, failure: () => waited.includes('failure'), success: () => waited.every((r) => r === 'success') };
+    const cond = key('if').replace(/^\$\{\{(.*)\}\}$/, '$1') || 'true';
+    const runs = vm.runInNewContext(cond, { ...status, needs, github: { ref }, inputs: { check_only } }) && (/\b(always|cancelled|failure|success)\(/.test(cond) || status.success());
+    return (results[name] = !runs ? 'skipped' : name === fails ? 'failure' : 'success');
+  };
+  return Object.keys(jobs).filter((name) => result(name) !== 'skipped').sort();
+}
+
+test('K37: iş akışları: yayın ve mağaza anahtarları yalnızca main dalında, testler geçince ve sürüm yeniyse kullanılır', () => {
+  const stores = ['chrome', 'edge', 'firefox', 'opera'];
+  assert.deepEqual(releaseJobs(), [...stores, 'release', 'test']);
+  assert.deepEqual(releaseJobs({ fails: 'test' }), ['test']);
+  assert.deepEqual(releaseJobs({ fails: 'release' }), ['release', 'test']);
+  assert.deepEqual(releaseJobs({ isNew: false }), ['release', 'test']);
+  assert.deepEqual(releaseJobs({ check_only: true }), ['check-credentials', 'test']);
+  // "Run workflow" ile seçilen başka dal ya da etiket: o kodun publish.mjs'i anahtarları göremez.
+  for (const ref of ['refs/heads/deneme', 'refs/tags/v9.9.9']) for (const check_only of [false, true]) assert.deepEqual(releaseJobs({ ref, check_only }), ['test'], ref);
+});
+
+test('K37: npm test ve npm run mutants denetimin kendisidir: sonucunu yutan ya da onu daraltan bir ek yoktur', () => {
+  const { scripts } = JSON.parse(read('../package.json'));
+  assert.equal(scripts.mutants, 'node tests/mutants.mjs');
+  assert.match(scripts.test, /^node --test(?: tests\/[\w-]+\.test\.mjs)+$/);
+});
+
+test('K37: mutasyon denetimi yakalanmayan ya da yeri bulunamayan bir mutantta ve zaten kırık bir testte başarısız biter', async (t) => {
+  const [{ spawn }, fs, { tmpdir }, path, { MUTANTS }] = await Promise.all(['node:child_process', 'node:fs', 'node:os', 'node:path', './mutants.mjs'].map((m) => import(m)));
+  // Gerçek denetçi, tek satırı için kurulan küçük bir projede çalışır (adı başka bir satırın adında geçmeyen ilk satır).
+  const [name, file, from, , testFile, expect] = MUTANTS.find(([n, f]) => f.startsWith('extension/') && MUTANTS.filter((m) => m[0].includes(n)).length === 1);
+  const root = fs.mkdtempSync(path.join(tmpdir(), 'proxyscout-runner-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const env = { ...process.env };
+  delete env.NODE_TEST_CONTEXT; // yoksa içteki node --test hiçbir test çalıştırmaz
+  const exitCode = (label, source, fails) => {
+    const put = (f, text) => (fs.mkdirSync(path.dirname(path.join(root, label, f)), { recursive: true }), fs.writeFileSync(path.join(root, label, f), text));
+    for (const d of ['tools', 'docs', '.github']) put(d + '/x', '');
+    put('package.json', '{ "type": "module" }');
+    put('tests/mutants.mjs', read('./mutants.mjs'));
+    put(file, source);
+    put(testFile, `import { test } from 'node:test';\nimport { readFileSync } from 'node:fs';\ntest(${JSON.stringify(expect + ' (örnek)')}, () => {\n  const code = readFileSync(${JSON.stringify(file)}, 'utf8');\n  if (${fails}) throw new Error('kırıldı');\n});\n`);
+    return new Promise((done) => spawn(process.execPath, ['tests/mutants.mjs', name], { cwd: path.join(root, label), env, stdio: 'ignore' }).on('close', done));
+  };
+  const codes = await Promise.all([
+    exitCode('caught', from, `code !== ${JSON.stringify(from)}`),
+    exitCode('survived', from, 'false'),
+    exitCode('stale', 'başka kod', 'false'),
+    exitCode('broken', from, 'true'),
+  ]);
+  assert.deepEqual(codes, [0, 1, 1, 1]);
+});

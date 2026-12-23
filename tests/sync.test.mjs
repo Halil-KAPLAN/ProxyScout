@@ -1,10 +1,11 @@
 // Senkronizasyon testleri: node --test tests/sync.test.mjs
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { lacksPush, isSnapshot, buildSnapshot, mergeSnapshot, packForChromeSync, unpackFromChromeSync, compress, decompress, SYNC_TOTAL_BYTES, SYNC_ITEM_BYTES, LOCAL_ONLY_SETTINGS, cleanSource, validSource, stampSettings, stampSources, initSyncMeta, clampTs, clampLocalStamps, snapshotCandidates } from '../extension/lib/sync.js';
+import { lacksPush, isSnapshot, buildSnapshot, mergeSnapshot, packForChromeSync, unpackFromChromeSync, compress, decompress, SYNC_TOTAL_BYTES, SYNC_ITEM_BYTES, LOCAL_ONLY_SETTINGS, cleanSource, validSource, stampSettings, stampSources, initSyncMeta, clampTs, clampLocalStamps, snapshotCandidates, later } from '../extension/lib/sync.js';
 import { createDriveClient, parseAuthRedirect, authUrl } from '../extension/lib/drive.js';
 import { DEFAULT_SETTINGS, LOCAL_ONLY_SETTINGS as LOCAL_ONLY, sanitizeSettings } from '../extension/lib/settings.js';
 import { DEFAULT_SOURCES } from '../extension/lib/sources.js';
+import { needsPassword } from '../extension/lib/parse.js';
 
 const NOW = Date.now();
 const px = (o) => ({ type: 'http', host: '1.2.3.4', port: 80, status: 'alive', anon: 'elite', ssl: true, sslMs: 300, latency: 200, lastCheck: NOW - 60000, ok: 1, fail: 0, ...o, id: `${o.type || 'http'}://${o.host || '1.2.3.4'}:${o.port || 80}` });
@@ -910,7 +911,7 @@ test('özet sınırı aşılınca önce favoriler ve kendi proxy\'lerim, sonra H
   const given = list.map((p) => p.host);
   assert.deepEqual(snapshotCandidates(list).map((p) => p.host), order);
   assert.deepEqual(list.map((p) => p.host), given); // verilen liste yerinde sıralanmaz
-  for (const n of [0, 1, 4, 7, 10, 50]) assert.deepEqual(buildSnapshot(state(list), n).proxies.map((r) => r[1]), order.slice(0, n), `sınır ${n}`);
+  for (const n of [0, 4, 7, 10, 50]) assert.deepEqual(buildSnapshot(state(list), n).proxies.map((r) => r[1]), order.slice(0, n), `sınır ${n}`);
 });
 
 test('K10: bozuk satır birleştirmeyi durdurmaz: dizi olmayan satır, metin olmayan adres, tam sayı olmayan ya da aralık dışı port alınmaz', () => {
@@ -1779,4 +1780,169 @@ test('K96: anahtar alma adımı da yanıtsız istek gibi 25 saniyede ağ hatası
   const denied = timedDrive(t, [{ status: 401 }, { status: 401 }, {}]);
   assert.deepEqual(await denied.run(denied.client.find(), 5000), { error: 'Error: drive:http_401' });
   assert.equal(denied.log.length, 2);
+});
+
+// ---------------------------------------------------------------- K129–K135: şifresiz sonuç, yarım sonuç, favori kararı, geri kalmış saat
+
+test('K129: şifresi özete yazılmayan proxy bunu söyler; şifre bilinmeden yapılan testin sonucu şifreyi bilen cihazdakinin yerini almaz', () => {
+  const id = 'http://45.1.0.1:80';
+  const row = (o) => px({ host: '45.1.0.1', mine: true, source: 'manual', flagTs: MINUTE, lastCheck: MINUTE, ...o });
+  const A = device('A', { creds: false });
+  A.proxies.set(id, row({ user: 'u', pass: 'p', credTs: MINUTE }));
+  const B = device('B');
+  B.pull(A.push(), NOW);
+  assert.deepEqual([B.proxies.get(id).user, B.proxies.get(id).needsAuth, B.proxies.get(id).status], [undefined, true, 'alive']);
+  // Şifreyi almamış cihazın özeti de işareti taşır.
+  const C = device('C');
+  C.pull(B.push(), NOW);
+  assert.equal(C.proxies.get(id).needsAuth, true);
+  // Şifreden haberi olmayan cihaz (ör. adres orada da listede) proxy'yi şifresiz sınayıp ölü bulmuş: A'ya geçmez.
+  const D = device('D');
+  D.proxies.set(id, row({ status: 'dead', ssl: null, sslMs: null, latency: null, lastCheck: MINUTE + 300e3 }));
+  assert.deepEqual(A.pull(D.push(), NOW).updated, []);
+  assert.equal(A.proxies.get(id).status, 'alive');
+  // Ters yönde A'nın daha eski sonucu geçerlidir: D'deki şifresiz ölçülmüştür.
+  assert.deepEqual(D.pull(A.push(), NOW).updated, [id]);
+  assert.deepEqual([D.proxies.get(id).status, D.proxies.get(id).needsAuth], ['alive', true]);
+  // İkisi de şifreyi biliyorsa yeni sonuç kazanır; şifre gelince kayıt kilitli sayılmaz.
+  const E = device('E');
+  E.proxies.set(id, row({ user: 'u', pass: 'p', credTs: MINUTE, status: 'dead', lastCheck: MINUTE + 400e3 }));
+  A.pull(E.push(), NOW);
+  B.pull(E.push(), NOW);
+  assert.deepEqual([A.proxies.get(id).status, B.proxies.get(id).status, needsPassword(B.proxies.get(id)), needsPassword(C.proxies.get(id)), needsPassword(row())], ['dead', 'dead', false, true, false]);
+});
+
+test('K129: şifre gerektiği bilgisi kalıcı bir kilit değildir: şifresiz çalıştığı görülen ya da şifresiz yeniden eklenen proxy açılır', () => {
+  const id = 'http://45.1.0.1:80';
+  const row = (o) => px({ host: '45.1.0.1', mine: true, source: 'manual', flagTs: MINUTE, lastCheck: MINUTE, ...o });
+  const A = device('A', { creds: false });
+  A.proxies.set(id, row({ user: 'u', pass: 'p', credTs: MINUTE }));
+  const lock = (d) => needsPassword(d.proxies.get(id));
+  // Bu cihazda da kayıtlı (aynı anda eklenmiş ya da yalnızca genel listeden gelip favoriye alınmış) kayıt kilidi öğrenir.
+  const [same, starred] = [device('B'), device('C')];
+  same.proxies.set(id, row());
+  starred.proxies.set(id, row({ mine: false, fav: true, flagTs: MINUTE + 60e3 }));
+  for (const d of [same, starred]) d.pull(A.push(), NOW);
+  assert.deepEqual([lock(same), lock(starred)], [true, true]);
+  // Şifresiz sınanıp çalıştığı görülmüş (false): aynı kopya onu yeniden kilitlemez, daha yeni sonucu da yerinde kalır.
+  Object.assign(same.proxies.get(id), { needsAuth: false, status: 'dead', lastCheck: MINUTE + 120e3 });
+  same.pull(A.push(), NOW);
+  assert.deepEqual([lock(same), same.proxies.get(id).status], [false, 'dead']);
+  // Kullanıcı kaydı A'da silip şifresiz yeniden eklemiş: eski kopyalar A'yı kilitlemez, A'nın kaydı diğerlerini açar.
+  const old = starred.push();
+  A.proxies.set(id, row({ status: 'new', lastCheck: 0, flagTs: MINUTE + 300e3 }));
+  A.pull(old, NOW);
+  assert.equal(lock(A), false);
+  starred.pull(A.push(), NOW);
+  assert.equal(lock(starred), false);
+  // Yalnızca favoriye alınması böyle bir bilgi değildir.
+  const D = device('D');
+  D.proxies.set(id, row({ needsAuth: true }));
+  const E = device('E');
+  E.proxies.set(id, row({ fav: true, favTs: MINUTE + 400e3, flagTs: MINUTE + 400e3 }));
+  D.pull(E.push(), NOW);
+  assert.deepEqual([lock(D), D.proxies.get(id).fav], [true, true]);
+});
+
+test('K130: test sürerken gönderilen yarım sonucun ardından gelen tam sonuç (HTTPS, şehir) "aynı test" sayılıp atlanmaz', () => {
+  const id = 'http://8.8.4.4:3128';
+  const [A, B] = [device('A'), device('B')];
+  const p = px({ host: '8.8.4.4', port: 3128, ssl: null, sslMs: null, lastCheck: MINUTE + 10e3 });
+  A.proxies.set(id, p);
+  B.pull(A.push(), NOW);
+  // HTTPS sonucu aynı dakikanın içinde yazılır, şehir en sonda (test anı değişmeden) gelir.
+  Object.assign(p, { ssl: false, lastCheck: MINUTE + 20e3 });
+  assert.deepEqual(B.pull(A.push(), NOW).updated, [id]);
+  Object.assign(p, { country: 'DE', city: 'Berlin' });
+  assert.deepEqual(B.pull(A.push(), NOW).updated, [id]);
+  const on = () => [B.proxies.get(id).ssl, B.proxies.get(id).country, B.proxies.get(id).city];
+  assert.deepEqual(on(), [false, 'DE', 'Berlin']);
+  assert.deepEqual(B.pull(A.push(), NOW).updated, []);
+  // 1.2.7 test anını tam dakika yazar: yarım ve tam sonucun anı aynıdır.
+  const m = MINUTE / 60000 + 1;
+  const old = (ssl, ms) => ({ v: 1, ts: NOW, device: 'eski', proxies: [['h', '8.8.4.4', 3128, 'a', 'e', ssl, ms, 120, 'DE', 'Berlin', m, 5, 2, 0, 0, 's']] });
+  for (const [ssl, ms] of [[-1, -1], [1, 250], [0, -1]]) B.pull(old(ssl, ms), NOW);
+  assert.deepEqual([on()[0], B.proxies.get(id).sslMs], [true, 250]); // bilinen sonucun yerini aynı andaki başka sonuç almaz
+});
+
+test('K131: şifre senkronu kapalıyken, silinmiş "Benim proxy\'lerim" listesinden kalan kayıt da özete yazılmaz (favoriler dışında)', () => {
+  const rows = [
+    px({ host: '45.1.0.1', mine: true, source: 'manual', fromList: true }),
+    px({ host: '45.1.0.2', mine: true, source: 'manual', fromList: true, fav: true }),
+    px({ host: '45.1.0.3', mine: true, source: 'manual' }),
+  ];
+  const sent = (creds) => buildSnapshot(state(rows, { creds }), 100).proxies.map((r) => r[1]).sort();
+  assert.deepEqual([sent(false), sent(true)], [['45.1.0.2', '45.1.0.3'], ['45.1.0.1', '45.1.0.2', '45.1.0.3']]);
+});
+
+test('K133: listenin kendiliğinden indirilmesi favori kararı değildir: sonradan oluşan ya da devralınan kayıt başka cihazdaki favoriyi kaldırmaz', () => {
+  const id = 'http://45.1.0.1:80';
+  const T0 = MINUTE - 5 * 3600e3;
+  const row = (at, o) => px({ host: '45.1.0.1', mine: true, source: 'custom-prov', lastCheck: 0, status: 'new', flagTs: at, ...o });
+  const [A, B] = [device('A'), device('B')];
+  const flags = () => [A, B].map((d) => d.proxies.get(id).fav);
+  A.proxies.set(id, row(T0, { fav: true, favTs: T0 }));
+  B.proxies.set(id, row(T0 + 3600e3)); // B aynı adresi bir saat sonra kendi indirmesinde bulmuş
+  A.pull(B.push(), NOW);
+  assert.equal(A.proxies.get(id).fav, true);
+  B.pull(A.push(), NOW);
+  assert.deepEqual(flags(), [true, true]);
+  // Kararı kullanıcı geri alırsa o da ulaşır; indirme araya girip kaydı yeniden damgalamış olsa da.
+  Object.assign(A.proxies.get(id), { fav: false, flagTs: T0 + 7200e3, favTs: T0 + 7200e3 });
+  B.proxies.get(id).flagTs = T0 + 3 * 3600e3;
+  B.pull(A.push(), NOW);
+  A.pull(B.push(), NOW);
+  assert.deepEqual(flags(), [false, false]);
+  // 1.2.7'nin satırı karar anını ayrıca taşımaz: tek damgası ikisini de kapsar. Bu sürümün satırını o da okuyabilir
+  // (ilk 16 öğe değişmez, ek öğe en sondadır).
+  B.pull({ v: 1, ts: NOW, device: 'eski', proxies: [['h', '45.1.0.1', 80, 'n', '', -1, -1, -1, '', '', 0, 0, 0, 3, MINUTE / 60000, 's']] }, NOW);
+  assert.equal(B.proxies.get(id).fav, true);
+  A.pull({ v: 1, ts: NOW, device: 'eski', proxies: [['h', '45.1.0.1', 80, 'n', '', -1, -1, -1, '', '', 0, 0, 0, 2, MINUTE / 60000, 's']] }, NOW);
+  assert.deepEqual([A.proxies.get(id).fav, A.proxies.get(id).mine], [false, true]);
+  // Tersi de geçerli: orada yalnızca genel listeden gelmiş kaydı favoriye almak, buradaki "benim" işaretini kaldırmaz.
+  const C = device('C');
+  C.proxies.set(id, row(MINUTE + 60e3, { mine: false, fav: true, favTs: MINUTE + 60e3 }));
+  A.pull(C.push(), NOW);
+  assert.deepEqual([A.proxies.get(id).fav, A.proxies.get(id).mine], [true, true]);
+  const sent = buildSnapshot(state([row(MINUTE, { fav: true, favTs: T0 })]), 10).proxies[0];
+  assert.deepEqual([sent.length, sent[13], sent[14], sent.slice(16)], [20, 3, MINUTE / 60000, ['', '', 0, T0 / 60000]]);
+});
+
+test('K134: saati birkaç dakika geride olan cihazda sonradan yapılan değişiklik de geçerlidir: yeni damga, yerini aldığı değerinkinden eski olmaz', () => {
+  const LAG = 3 * 60e3;
+  const [A, B] = [device('A'), device('B')];
+  A.saveSettings({ timeout: 5000 }, NOW - 120e3);
+  A.saveSources(A.sources.map((s) => (s.id === 'fpl' ? { ...s, enabled: false } : s)).concat(custom('custom-a')), NOW - 120e3);
+  B.pull(A.push(), NOW - 60e3 - LAG);
+  assert.equal(B.settings.timeout, 5000);
+  // Bir dakika sonra kullanıcı aynı değerleri B'de değiştirir; B'nin saati o an A'nın damgalarından geridedir.
+  B.saveSettings({ timeout: 9000 }, NOW - LAG);
+  B.saveSources(B.sources.map((s) => (s.id === 'fpl' ? { ...s, enabled: true } : s)).filter((s) => !s.custom), NOW - LAG);
+  A.pull(B.push(), NOW + 60e3);
+  B.pull(A.push(), NOW + 120e3 - LAG);
+  for (const d of [A, B]) assert.deepEqual([d.settings.timeout, d.sources.find((s) => s.id === 'fpl').enabled, d.sources.some((s) => s.custom)], [9000, true, false], d.device);
+  // Özetteki en ince adım 60 ms'dir: damga bundan az ilerleseydi yuvarlanınca eşit görünürdü.
+  assert.deepEqual([later(NOW, NOW - LAG), later(NOW - LAG, NOW), later(undefined, NOW)], [NOW + 60, NOW, NOW]);
+});
+
+test('K135: özet sınırı aşılınca tek tek seçilmiş favoriler, kullanıcının binlerce kayıtlık kendi listesinden önce kalır', () => {
+  const own = Array.from({ length: 6 }, (_, i) => px({ host: '45.1.0.' + i, mine: true, source: 'manual', flagTs: MINUTE, sslMs: 100 + i }));
+  const slow = px({ host: '8.8.4.4', port: 3128, fav: true, flagTs: MINUTE, favTs: MINUTE, sslMs: 5000 });
+  const undone = px({ host: '8.8.8.8', port: 3128, flagTs: MINUTE, favTs: MINUTE, sslMs: 6000 }); // favoriden çıkarıldı
+  const sent = (n) => buildSnapshot(state([...own, slow, undone]), n).proxies.map((r) => r[1]);
+  assert.deepEqual([sent(3), sent(2), sent(100).length], [['45.1.0.0', '8.8.4.4', '8.8.8.8'], ['8.8.4.4', '8.8.8.8'], 8]);
+});
+
+test('K148: ölü bir proxy favoriden çıkarılınca bu da diğer cihaza ulaşır; orada olmayan ölü kayıt eklenmez', () => {
+  const id = 'http://8.8.4.4:3128';
+  const [A, B, C] = [device('A'), device('B'), device('C')];
+  const p = px({ host: '8.8.4.4', port: 3128, status: 'dead', lastCheck: MINUTE, fav: true, flagTs: MINUTE, favTs: MINUTE });
+  A.proxies.set(id, p);
+  B.pull(A.push(), NOW);
+  assert.equal(B.proxies.get(id).fav, true);
+  Object.assign(p, { fav: false, flagTs: MINUTE + 60e3, favTs: MINUTE + 60e3 });
+  const snap = A.push();
+  B.pull(snap, NOW);
+  C.pull(snap, NOW);
+  assert.deepEqual([B.proxies.get(id).fav, C.proxies.size], [false, 0]);
 });

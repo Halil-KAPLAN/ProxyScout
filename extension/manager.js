@@ -1,11 +1,11 @@
-import { initLang, applyI18n, num, locale } from './lib/i18n.js';
+import { initLang, reloadForLang, applyI18n, num, locale } from './lib/i18n.js';
 import {
-  createStore, send, run, toast, t, errorText, CATEGORIES, anonText, statusText, phaseText, logText,
-  countryName, flag, ago, latencyClass, addr, uptime, esc, connectWithFeedback, isUsable, isHttpOnly, typeName, failText,
+  createStore, send, run, toast, t, errorText, CATEGORIES, anonText, stateOf, phaseText, logText,
+  countryName, flag, ago, latencyClass, addr, uptime, esc, connectWithFeedback, isUsable, typeName, failText,
 } from './lib/ui.js';
 import { icon } from './lib/icons.js';
-import { formatProxy } from './lib/parse.js';
-import { collectSettings, fieldMatches, shownSetting } from './lib/settings.js';
+import { formatProxy, needsPassword } from './lib/parse.js';
+import { collectSettings, fieldMatches, shownSetting, routeScope } from './lib/settings.js';
 import { sourceTypes, enabledTypes, sourceHome } from './lib/sources.js';
 import { siteInfo, siteList, normalizeSiteUrl, shortMs } from './lib/sites.js';
 import { IS_FIREFOX, credsSyncAllowed, requestCredsSync, storeReviewUrl, incognitoAllowed } from './lib/platform.js';
@@ -40,7 +40,7 @@ let hadJob = false;
 
 const store = createStore(({ full, changed, logs, sources }) => {
   // Dil başka bir sayfadan değiştirildiyse sayfayı yeni dille yeniden yükle.
-  if (full && (store.settings.lang || 'auto') !== langSetting) return location.reload();
+  if (full && reloadForLang(store.settings.lang, langSetting)) return;
   if (full) renderSources(), fillSettings(), renderLog(true);
   else if (sources) renderSources();
   else if (logs.length) renderLog(false, logs);
@@ -177,7 +177,7 @@ const ipNum = (h) => {
   const p = h.split('.');
   return p.length === 4 ? ((+p[0] * 256 + +p[1]) * 256 + +p[2]) * 256 + +p[3] : 0;
 };
-const statusRank = (p) => (p.checking ? 1 : { alive: 0, new: 2, dead: 3 }[p.status] ?? 4);
+const statusRank = (p) => (p.checking ? 1 : needsPassword(p) ? 2 : { alive: 0, new: 2, dead: 3 }[p.status] ?? 4);
 const anonRank = { elite: 0, anonymous: 1, transparent: 2 };
 const sslRank = (v) => (v === true ? 0 : v === false ? 2 : 1);
 // Boş değerler ±Infinity döner; computeVisible bunları sıralama yönüyle çevirmez, böylece ters sırada da en sonda kalırlar.
@@ -326,11 +326,8 @@ const sourceName = (id) => (id === 'manual' ? t('src.manual') : store.sources.fi
 function rowHtml(p, i) {
   const isActive = store.active.id === p.id && store.active.enabled;
   const isConnecting = store.connecting === p.id;
-  const st = p.checking
-    ? `<span class="chip checking">${t('status.checking')}</span>`
-    : isHttpOnly(p)
-      ? `<span class="chip httponly" title="${esc(t('cat.httpOnly.hint'))}">${t('status.httpOnly')}</span>`
-      : `<span class="chip ${esc(p.status)}">${esc(statusText(p.status))}</span>`;
+  const { cls, text, hint } = stateOf(p);
+  const st = `<span class="chip ${esc(cls)}"${hint ? ` title="${esc(hint)}"` : ''}>${esc(text)}</span>`;
   const up = uptime(p);
   const ssl =
     p.status !== 'alive' ? ''
@@ -690,7 +687,7 @@ $('#mainToggle').addEventListener('change', async (e) => {
       else if (r && !r.superseded) toast(failText(r.error, 'toast.connectedNoResp', { addr: p ? addr(p) : '' }), 'err', 5000);
     }
   } catch (err) {
-    e.target.checked = !on;
+    renderHeader(); // kapatma, kaydı yazılamasa da yürürlüğe girer
     toast(t(err.message), 'err');
   }
 });
@@ -837,8 +834,8 @@ function renderHeader() {
     $('#connSub').textContent = t('conn.connectingSub');
   } else if (on) {
     $('#connTitle').innerHTML = `${p.country ? `<span class="flag">${flag(p.country)}</span>` : ''}${esc(typeName(p))} ${esc(addr(p))}`;
-    const only = store.settings.routeOnly && store.settings.onlySites?.length;
-    $('#connSub').textContent = [a.failed && failText(a.failed), only && t('conn.onlySites', { n: only }), [countryName(p), p.city].filter(Boolean).join(', '), anonText(p.anon), p.ssl === true ? 'HTTPS ✓' : p.ssl === false ? 'HTTPS ✗' : '', p.latency != null && p.latency + ' ms', a.since && t('conn.since', { ago: ago(a.since) })]
+    const scope = routeScope(store.settings);
+    $('#connSub').textContent = [a.failed && failText(a.failed), scope && t(...scope), [countryName(p), p.city].filter(Boolean).join(', '), anonText(p.anon), p.ssl === true ? 'HTTPS ✓' : p.ssl === false ? 'HTTPS ✗' : '', p.latency != null && p.latency + ' ms', a.since && t('conn.since', { ago: ago(a.since) })]
       .filter(Boolean)
       .join(' · ');
   } else {
@@ -1321,7 +1318,7 @@ $('#driveConnect').addEventListener('click', async () => {
     await creds;
     if (id !== (store.settings.driveClientId || '')) await send('saveSettings', { settings: { driveClientId: id } });
     const r = await run('driveConnect');
-    toast(t('sync.as', { email: r.drive.email || 'Google' }), 'ok');
+    if (r.drive.connected) toast(t('sync.as', { email: r.drive.email || 'Google' }), 'ok');
   } catch {
   } finally {
     b.disabled = false;
