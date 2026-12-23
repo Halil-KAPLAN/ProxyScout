@@ -687,7 +687,7 @@ $('#mainToggle').addEventListener('change', async (e) => {
     else {
       const p = store.proxies.get(store.active.id);
       if (r?.ok) toast(t('toast.connected', { addr: p ? addr(p) : '', ms: r.ms }), 'ok');
-      else if (r) toast(failText(r.error, 'toast.connectedNoResp', { addr: p ? addr(p) : '' }), 'err', 5000);
+      else if (r && !r.superseded) toast(failText(r.error, 'toast.connectedNoResp', { addr: p ? addr(p) : '' }), 'err', 5000);
     }
   } catch (err) {
     e.target.checked = !on;

@@ -469,10 +469,11 @@ function createBrowser(opts) {
             const v = clone(value);
             return ipc('proxy.settings.set', () => {
               if (v?.mode === 'pac_script' && /[^\x00-\x7f]/.test(v.pacScript?.data || '')) throw new Error("'pacScript.data' supports only ASCII code (encode URLs in Punycode format).");
+              const same = JSON.stringify(b.proxy.value) === JSON.stringify(v); // aynı değeri yeniden yazmak olay üretmez
               b.proxy.value = v;
               const cfg = pacConfig(v);
               b.proxyLog.push({ t: clock.now, gen: b.gen, op: 'set', mandatory: v?.pacScript?.mandatory, active: cfg?.active ?? null, hostMap: cfg?.hostMap, direct: cfg?.direct, only: cfg?.only, bypass: cfg?.bypass });
-              if (!b.proxy.other && !b.proxy.policy) proxyChanged();
+              if (!same && !b.proxy.other && !b.proxy.policy) proxyChanged();
             });
           },
           clear: () =>

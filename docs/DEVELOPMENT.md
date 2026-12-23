@@ -53,13 +53,14 @@ node tests/bench.mjs <puppeteer folder> [proxies per group]
 `npm run mutants` (`tests/mutants.mjs`) copies the code, the tests and the docs to a temporary folder,
 applies one small change at a time that undoes a fix, and runs the test that guards it: `KILLED` means
 the test failed as it should, `SURVIVED` that the test no longer guards the rule, `STALE` that the line
-it changes has moved and the entry must be updated. `node tests/mutants.mjs K14` runs the entries
-whose name contains `K14`. A fix gets an entry there together with its test (see SECURITY.md).
+it changes has moved and the entry must be updated. `node tests/mutants.mjs K14 K81` runs the entries
+whose name contains `K14` or `K81`. A fix gets an entry there together with its test (see SECURITY.md).
 
 `npm test` notices a broken guard without running the mutants: `tests/security.test.mjs` checks that
 every entry of `tests/mutants.mjs` still finds its line exactly once and that the test it names
 exists, that every guard test SECURITY.md names exists, that every `K` test has a row in its findings
-table, and that the `test` script of `package.json` lists every `tests/*.test.mjs` file.
+table, that the `test` script of `package.json` lists every `tests/*.test.mjs` file, and that
+`background.js` writes its state only through `save()`.
 
 ### The mock browser
 
@@ -113,7 +114,8 @@ The returned `b`:
   - `b.openPort()`: `runtime.connect('ui')` → `{ messages, postMessage, disconnect }`.
   - `b.ffRequest(url, tabId)`: the answer of the Firefox `proxy.onRequest` listener (tab -1: the
     extension's own request; a request object instead of the URL: a request without a tab from another
-    extension or a service worker).
+    extension or a service worker). Right after a (re)start the listener answers only once the state
+    is loaded: keep the promise, move the clock, then await it (awaiting it first hangs the test).
   - `b.pageFetch(url, { tabId, originUrl })`: a request that is not the extension's, through the same
     fake network and routing.
 - **Clock:** `b.advance(ms)`, `b.until(condition, maxMs)`, `b.now`.

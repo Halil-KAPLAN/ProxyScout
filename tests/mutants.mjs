@@ -71,7 +71,7 @@ export const MUTANTS = [
 
   ['K8-list-cap', BG, "        if (S.proxies.size >= MAX_PROXIES) {\n          if (!full) (full = true), log('warn', 'log.listFull', { max: MAX_PROXIES });\n          continue;\n        }\n", '', T_BG, 'K8'],
   ['K8-cut-line', BG, "const text = truncated ? body.slice(0, body.lastIndexOf('\\n') + 1) : body;", 'const text = body;', T_BG, 'K8'],
-  ['K8-body-max', BG, 'max: LIST_MAX, redirect }', 'max: Infinity, redirect }', T_BG, 'K8'],
+  ["K8-body-max", BG, "max: LIST_MAX, redirect, group }", "max: Infinity, redirect, group }", T_BG, "K8"],
   ['K9-decode', PARSE, '  try {\n    return decodeURIComponent(s);\n  } catch {\n    return s;\n  }', '  return decodeURIComponent(s);', T_PARSE, 'kullanıcı adı ve şifredeki bozuk'],
 
   ['K10-save-settings', BG, 'S.settings = sanitizeSettings({ ...prev, ...settings });', 'S.settings = { ...prev, ...settings };', T_BG, 'K10'],
@@ -99,9 +99,9 @@ export const MUTANTS = [
   ['K15-delete', BG, 'return removeIds(ids.filter((id) => id !== keep));', 'return removeIds(ids);', T_BG, 'K15'],
   ['K15-purge', BG, "p.status === 'dead' && !(S.active.enabled && S.active.id === p.id)", "p.status === 'dead'", T_BG, 'K15'],
   ['K16-verify-control', BG, "    if (!heldSince(epoch)) r = { ok: false, error: 'control' };\n", '', T_BG, 'K16'],
-  ['K16-mark-lost', BG, "    S.active = { ...S.active, failed: 'control' };\n    stashActive();\n    log('err', 'log.controlLost');\n    flush();\n  });", '  });', T_BG, 'K16'],
+  ["K16-mark-lost", BG, "    S.active = { ...S.active, failed: 'control' };\n    trySave('active');\n    log('err', 'log.controlLost');\n    flush();\n  });", "  });", T_BG, "K16"],
   ['K16-lost-kinds', BG, "return c === 'controlled_by_other_extensions' || c === 'not_controllable';", "return c !== 'controllable_by_this_extension' && c !== 'controlled_by_this_extension';", T_BG, 'K16'],
-  ['K16-regain', BG, "if (inControl()) return void (S.active.failed === 'control' && watchActive());", "if (inControl()) { if (S.active.failed === 'control') { S.active = { ...S.active, failed: null }; saveActive(); flush(); } return; }", T_BG, 'K16'],
+  ['K16-regain', BG, "if (inControl()) return void (S.active.failed === 'control' && watchActive());", "if (inControl()) { if (S.active.failed === 'control') { S.active = { ...S.active, failed: null }; trySave('active'); flush(); } return; }", T_BG, 'K16'],
   ['K17-stop-https', BG, '  } else if (!S.settings.sslTest) {', '  } else {', T_BG, 'K17'],
   ['K18-rank', BG, '(a, b) => (rank[a.anon] ?? 3) - (rank[b.anon] ?? 3) || (a.sslMs ?? 1e9) - (b.sslMs ?? 1e9) || a.latency - b.latency,', '(a, b) => rank[a.anon] - rank[b.anon] || (a.sslMs ?? 1e9) - (b.sslMs ?? 1e9) || a.latency - b.latency,', T_BG, 'K18'],
   ['K19-map-host', BG, 'us.map((u) => [siteHostname(u), directiveFor(p)])', 'us.map((u) => [siteHost(u), directiveFor(p)])', T_BG, 'K19'],
@@ -127,7 +127,7 @@ export const MUTANTS = [
   ['K33-debounce', BG, 'errDebounce || watching || Date.now() - watchEnded < 60000) return;', 'errDebounce) return;', T_BG, 'K33'],
   ['K33-witness-delay', BG, 'const timer = setTimeout(askWitnesses, 1500);', 'const timer = setTimeout(askWitnesses, 0);', T_BG, 'K33'],
 
-  ['K35-direct', BG, '  if (mineHosts.size && S.active.enabled) await applyProxy(undefined, [...mineHosts]);\n  else if (mineHosts.size) directHosts = [...mineHosts];', '', T_BG, 'K35'],
+  ["K35-direct", BG, "  if (mineHosts.size && S.active.enabled) ruleFailed = !!(await applyProxy(undefined, [...mineHosts])).error;\n  else if (mineHosts.size) directHosts = [...mineHosts];", "", T_BG, "K35"],
   ['K35-remember', BG, '  else if (mineHosts.size) directHosts = [...mineHosts];', '', T_BG, 'K35'],
   ['K35-window', BG, '    if (S.active.enabled) await applyProxy(undefined, []);\n    else directHosts = [];', '    void 0;', T_BG, 'K35'],
   ['K35-redirect', BG, "const redirect = s.mine && S.active.enabled ? 'manual' : 'follow';", "const redirect = 'follow';", T_BG, 'K35'],
@@ -138,7 +138,7 @@ export const MUTANTS = [
   ['K37-branch', RELEASE, "if: ${{ github.ref == 'refs/heads/main' && !inputs.check_only }}", 'if: ${{ !inputs.check_only }}', T_MAN, 'K37: iş akışları: yayın işleri'],
   ['K38-state', PUBLISH, "state = String(last.lastAsyncUploadState || '');", "state = String(last.uploadState || '');", T_MAN, 'K38'],
   ['K38-unknown', PUBLISH, 'if (!/^SUCCE/i.test(state) || up.itemError?.length)', 'if (/FAIL/i.test(state) || up.itemError?.length)', T_MAN, 'K38'],
-  ['K40-own-requests', BG, '  job?.ctrls.add(ctrl);\n  const timer = setTimeout(() => ctrl.abort(), ms);', '  (job || S.job)?.ctrls.add(ctrl);\n  const timer = setTimeout(() => ctrl.abort(), ms);', T_BG, 'K40'],
+  ["K40-own-requests", BG, "  job?.ctrls.add(ctrl);\n  group?.add(ctrl);\n", "  (job || S.job)?.ctrls.add(ctrl);\n  group?.add(ctrl);\n", T_BG, "K40"],
 
   ['K43-key', BG, "S.token = typeof d.markKey === 'string' && /^[0-9a-f]{32}$/.test(d.markKey) ? d.markKey : randomHex(16);", 'S.token = d.markKey || d.token || randomHex(16);', T_BG, 'K43'],
   ['K43-remove', BG, "if ('token' in d) await step(() => chrome.storage.local.remove('token'));", '', T_BG, 'K43'],
@@ -156,13 +156,13 @@ export const MUTANTS = [
   ['K45-watch', BG, '  watching = true;\n  const awake = keepAwake();', '  watching = true;\n  const awake = () => {};', T_BG, 'K45'],
   ['K45-sync', BG, '  const wanted = pushWanted;\n  const awake = keepAwake();', '  const wanted = pushWanted;\n  const awake = () => {};', T_BG, 'K45'],
   ['K46-witnesses', BG, 'const up = () => judgeAnswers(pickBest(tried));', 'const up = () => judgeReachable();', T_BG, 'K46'],
-  ['K47-verify', BG, 'const v = await connect(c.id).catch(', 'const v = await connect(c.id, { verify: false }).catch(', T_BG, 'K47'],
+  ['K47-verify', BG, '    let r = await verifyRoute();\n', '    let r = watching ? { ok: true, ms: 1 } : await verifyRoute();\n', T_BG, 'K47'],
   ['K47-restore', BG, 'if (cur !== p && same() && S.proxies.has(p.id)) {', 'if (false) {', T_BG, 'K47'],
   ['K49-import', BG, "} else if (S.proxies.size >= MAX_PROXIES) {\n        if (!full) (full = true), log('warn', 'log.listFull', { max: MAX_PROXIES });\n        continue;\n      } else {", '} else {', T_BG, 'K49'],
   ['K49-merge', BG, 'mergeSnapshot(local, snap, { maxProxies: MAX_PROXIES })', 'mergeSnapshot(local, snap)', T_BG, 'K49'],
   ['K49-merge-lib', SYNC, ')) || local.proxies.size >= (opts?.maxProxies ?? Infinity)) continue;\n', '))) continue;\n', T_SYNC, 'K49'],
   ['K50-chain', BG, '  const run = syncChain.then(fn);', '  const run = Promise.resolve().then(fn);', T_BG, 'K50'],
-  ['K50-settings-first', BG, '    await setupAlarms();\n    // Yönlendirmeyi değiştiren ayar', '    await chainSync(async () => {});\n    await setupAlarms();\n    // Yönlendirmeyi değiştiren ayar', T_BG, 'K50'],
+  ["K50-settings-first", BG, "    const [err] = await Promise.all([trySave('settings', 'sync'), applyProxy()]);\n", "    await chainSync(async () => {});\n    const [err] = await Promise.all([trySave('settings', 'sync'), applyProxy()]);\n", T_BG, "K50"],
   ['K50-queued-pull', BG, '  chainSync(async () => {\n    if (!syncTargets().chrome) return;', '  (async () => {\n    if (!syncTargets().chrome) return;', T_BG, 'K50'],
   ['K51-stop-real-ip', BG, "  if (jobOff(job)) throw new DOMException('cancelled', 'AbortError');\n", '', T_BG, 'K51'],
   ['K51-stop-judge', BG, '  if (job.cancelled || lostMidJob(job)) return;\n  if (!direct) log(', '  if (lostMidJob(job)) return;\n  if (!direct) log(', T_BG, 'K51'],
@@ -174,7 +174,7 @@ export const MUTANTS = [
   ['K54-real-ip-json', BG, "      const j = res.ok ? JSON.parse(text) : null;\n      const m = String((j && (j.origin ?? j.query)) || '').match(IPV4);", '      const m = text.match(IPV4);', T_BG, 'K54: giriş sayfası gösteren ağda (her isteğe 200)'],
   ['K55-refuse', BG, "  if (jobOff(job)) throw new DOMException('cancelled', 'AbortError');\n", '', T_BG, 'K55'],
   ['K55-ended', BG, "      j.ended = true;\n", '', T_BG, 'K55: iş bittikten'],
-  ['K55-leftover', BG, "      for (const c of j.ctrls) c.abort();\n      awake();", '      awake();', T_BG, 'K55: iş bittikten'],
+  ["K55-leftover", BG, "      for (const c of j.ctrls) c.abort();\n      for (const p of S.proxies.values())", "      for (const p of S.proxies.values())", T_BG, "K55: iş bittikten"],
   ['K55-throttle', BG, 'await pause(Math.max(0, askAt + 1000 - Date.now()), job);', 'await sleep(Math.max(0, askAt + 1000 - Date.now()));', T_BG, 'K55: yoklamalar arasındaki'],
   ['K55-grace', BG, 'const grace = pause(2000, job);', 'const grace = sleep(2000);', T_BG, 'K55'],
   ['K55-geo-pause', BG, 'if (i + 100 < need.length) await pause(4200, job);', 'if (i + 100 < need.length) await sleep(4200);', T_BG, 'K55: konum aşamasında'],
@@ -184,8 +184,8 @@ export const MUTANTS = [
   ['K56-before-checks', BG, "  if (job.cancelled || lostMidJob(job)) return;\n  if (!direct) log(", "  if (job.cancelled) return;\n  if (!direct) log(", T_BG, 'K56: denetim iş sürerken'],
   ['K56-real-ip', BG, 'if (m && heldSince(epoch)) return m[0];', 'if (m) return m[0];', T_BG, 'K56: denetim başkasındayken'],
   ['K57-watch-control', BG, "    if (!heldSince(epoch)) return void setFailed('control');\n", '', T_BG, 'K57'],
-  ['K57-reverify', BG, "    if (controlEpoch !== epoch && S.active.enabled && S.active.failed === 'control' && inControl()) watchActive();\n", '', T_BG, 'K57: denetim kontrol sırasında'],
-  ['K57-connect-geo', BG, "    let geo = null;\n    if (r.ok && heldSince(epoch) && (!p.country || p.city === undefined)) {\n      geo = await geoOne(r.ip);\n      if (seq !== connectSeq) return { ...r, superseded: true };\n    }\n    // Bu sırada denetim bir an bile kaybedildiyse sonuç bu proxy'ye ait değildir.\n    if (!heldSince(epoch)) r = { ok: false, error: 'control' };\n", "    let geo = null;\n    if (!heldSince(epoch)) r = { ok: false, error: 'control' };\n    if (r.ok && (!p.country || p.city === undefined)) {\n      geo = await geoOne(r.ip);\n      if (seq !== connectSeq) return { ...r, superseded: true };\n    }\n", T_BG, 'K57: bağlanma'],
+  ["K57-reverify", BG, "    if (controlEpoch !== epoch || seq !== connectSeq) recheckRoute();\n", "", T_BG, "K57: denetim kontrol sırasında"],
+  ['K57-connect-geo', BG, "    let geo = null;\n    if (r.ok && heldSince(epoch) && (!p.country || p.city === undefined)) {\n      geo = await geoOne(r.ip);\n      if (gone()) return { ...r, superseded: true };\n    }\n    // Bu sırada denetim bir an bile kaybedildiyse sonuç bu proxy'ye ait değildir.\n    if (!heldSince(epoch)) r = { ok: false, error: 'control' };\n", "    let geo = null;\n    if (!heldSince(epoch)) r = { ok: false, error: 'control' };\n    if (r.ok && (!p.country || p.city === undefined)) {\n      geo = await geoOne(r.ip);\n      if (gone()) return { ...r, superseded: true };\n    }\n", T_BG, 'K57: bağlanma'],
   ['K58-retry-after-evidence', BG, "  if (!(await up(Date.now()))) return { ...r, unsure: true };\n", '', T_BG, 'K58: yeniden test'],
   ['K58-candidate', BG, 'const noNet = !rc.ok && (rc.unsure || !(await up()));', 'const noNet = false;', T_BG, 'K58: geçiş adayının denemesi'],
   ['K58-candidate-verify', BG, "      else if (!(await up())) stop = 'net';\n", '', T_BG, 'K58: geçiş adayları'],
@@ -195,13 +195,13 @@ export const MUTANTS = [
   ['K60-queue-flag', BG, 'mineQueue.set(id, user || !!mineQueue.get(id))', 'mineQueue.set(id, true)', T_BG, 'K60'],
   ['K61-keep-stats', BG, "    if (st.tried < st.feeds) continue;\n", '', T_BG, 'K61'],
   ['K61-stop-no-failure', BG, "      if (job.cancelled) return; // durdurulan indirme hata sayılmaz\n", '', T_BG, 'K61'],
-  ['K62-connect-revert', BG, "      if (seq === connectSeq) (S.active = storedActive), await applyProxy();\n", '', T_BG, 'K62: bağlanırken'],
-  ['K62-disable-route', BG, "  const err = await saveActive().then(() => null, (e) => e);\n  await applyProxy();\n  return err;", "  await saveActive();\n  await applyProxy();\n  return null;", T_BG, 'K62: kapatma'],
-  ['K62-save-again', BG, "  if (activeUnsaved && !S.connecting) stashActive();\n", '', T_BG, 'K62: kapatma'],
+  ["K62-connect-revert", BG, "        S.connecting = null;\n        S.active = inList({ ...before, autoSwitch: S.active.autoSwitch });\n        await commitActive();\n", "", T_BG, "K62: bağlanırken"],
+  ["K62-disable-route", BG, "  const [err] = await Promise.all([trySave('active'), applyProxy()]);\n  return err;", "  await save('active');\n  await applyProxy();\n  return null;", T_BG, "K62: kapatma"],
+  ["K62-save-again", BG, "    for (const k of keys) unsaved.add(k);\n", "", T_BG, "K62: kapatma"],
   ['K63-watch', BG, "      if (!S.proxies.has(c.id)) continue;\n", '', T_BG, 'K63: geçiş adayı'],
   ['K63-connect', BG, "      if (!S.proxies.has(c.id)) continue; // önceki aday denenirken silinmiş\n", '', T_BG, 'K63: Bağlan komutunun'],
-  ['K64-pending', BG, "await saveActive({ ...S.active, failed: verify ? 'pending' : null });", 'await saveActive();', T_BG, 'K64'],
-  ['K64-reverify', BG, "ready.then(() => S.active.failed === 'pending' && watchActive()).catch(() => {});\n", '', T_BG, 'K64: bağlantı doğrulanırken'],
+  ["K64-pending", BG, "S.connecting && !S.active.failed ? { ...S.active, failed: 'pending' } : S.active", "S.active", T_BG, "K64"],
+  ["K64-reverify", BG, "ready.then(recheckRoute).catch(() => {});\n", "", T_BG, "K64: bağlantı doğrulanırken"],
   ['K64-wait-icon', BG, "  if (S.active.failed === 'pending') return 'wait'; // açılışta yeniden doğrulanıyor\n", '', T_BG, 'K64: bağlantı doğrulanırken'],
   ['K65-tooltip', BG, "const why = state === 'bad' && SETTING_ERRORS.includes(S.active.failed) ? t('title.setting', { err: t('err.' + S.active.failed) }) : null;", 'const why = null;', T_BG, 'K65'],
   ["K66-flags", SYNC, "const bits = (v) => (Number.isInteger(v) && v >= 0 ? v : 0);", "const bits = num;", T_SYNC, "K66"],
@@ -245,7 +245,7 @@ export const MUTANTS = [
   ["K70-shrink-confirm", BG, "Object.assign(whole, { listCount: st.count }, trusted && { lastFull: Date.now() });", "Object.assign(whole, trusted && { listCount: st.count, lastFull: Date.now() });", T_BGS, "K70: liste önceki indirmenin"],
   ["K71-load", BG, "  S.pushPending = sy.pending === true;\n", "", T_BGS, "K71: gönderilmeyi bekleyen"],
   ["K71-resume-init", BG, "  else await step(resumePush);\n", "", T_BGS, "K71: gönderilmeyi bekleyen"],
-  ["K71-pending-saved", BG, "  if (!S.pushPending) (S.pushPending = true), saveSyncState().catch(() => {});\n", "  S.pushPending = true;\n", T_BGS, "K71: gönderilmeyi bekleyen"],
+  ["K71-pending-saved", BG, "  if (!S.pushPending) (S.pushPending = true), trySave('sync');\n", "  S.pushPending = true;\n", T_BGS, "K71: gönderilmeyi bekleyen"],
   ["K71-keep-wanted", BG, "S.pushPending = offline || wanted !== pushWanted;", "S.pushPending = offline;", T_BGS, "K71: gönderim sürerken"],
   ["K71-keep-offline", BG, "S.pushPending = offline || wanted !== pushWanted;", "S.pushPending = wanted !== pushWanted;", T_BGS, "K71: ağ kesintisinde"],
   ["K71-resume-pull", BG, "  else if (kind === 'pull' && !failed) await resumePush();\n", "", T_BGS, "K71: ağ kesintisinde"],
@@ -263,35 +263,68 @@ export const MUTANTS = [
   ["K77-scope", BG, "      if (S.sync.drive.connected && e.message !== 'e.driveScopeMissing') throw e;\n", "      if (S.sync.drive.connected) throw e;\n", T_BGS, "K77"],
   ["K78-watch", BG, "      const v = await connect(c.id).catch((e) => (e.unsaved ? { save: e } : Promise.reject(e)));\n", "      const v = await connect(c.id);\n", T_BG, "K78: otomatik"],
   ["K78-watch-restore", BG, "        log('err', 'log.jobError', { label: 'active', err: errParam(v.save) });\n        seq = connectSeq;\n", "        log('err', 'log.jobError', { label: 'active', err: errParam(v.save) });\n", T_BG, "K78: otomatik"],
-  ["K78-stash", BG, "const stashActive = () => void saveActive().catch(() => {});", "const stashActive = () => void saveActive();", T_BG, "K78: otomatik"],
+  ["K78-stash", BG, "const trySave = (...keys) => save(...keys).then(() => null, (e) => e);", "const trySave = (...keys) => save(...keys).then(() => null);", T_BG, "K78: otomatik"],
   ["K78-connect", BG, "      const rc = await connect(c.id).catch((e) => (e.unsaved ? { save: e } : Promise.reject(e)));\n", "      const rc = await connect(c.id);\n", T_BG, "K78: Bağlan komutunun"],
   ["K79-listen", BG, "if (IS_FIREFOX)\n  chrome.runtime.onUpdateAvailable?.addListener(", "if (false)\n  chrome.runtime.onUpdateAvailable?.addListener(", T_BG, "K79: Firefox'ta proxy bağlıyken"],
   ["K79-firefox-only", BG, "if (IS_FIREFOX)\n  chrome.runtime.onUpdateAvailable?.addListener(", "if (true)\n  chrome.runtime.onUpdateAvailable?.addListener(", T_BG, "K79: Chrome'da"],
-  ["K79-connected", BG, "  if (S.active.enabled || storedActive.enabled || activeUnsaved || S.job || ports.size) return false;\n", "  if (storedActive.enabled || activeUnsaved || S.job || ports.size) return false;\n", T_BG, "K79: bağlanma sürerken"],
-  ["K79-job", BG, "  if (S.active.enabled || storedActive.enabled || activeUnsaved || S.job || ports.size) return false;\n", "  if (S.active.enabled || storedActive.enabled || activeUnsaved || ports.size) return false;\n", T_BG, "K79: Firefox'ta proxy kapalıyken"],
-  ["K79-stored", BG, "  if (S.active.enabled || storedActive.enabled || activeUnsaved || S.job || ports.size) return false;\n", "  if (S.active.enabled || activeUnsaved || S.job || ports.size) return false;\n", T_BG, "K79: kapatma kaydı yazılırken"],
-  ["K79-unsaved", BG, "  if (S.active.enabled || storedActive.enabled || activeUnsaved || S.job || ports.size) return false;\n", "  if (S.active.enabled || storedActive.enabled || S.job || ports.size) return false;\n", T_BG, "K79: yazılamamış"],
-  ["K79-pages", BG, "  if (S.active.enabled || storedActive.enabled || activeUnsaved || S.job || ports.size) return false;\n", "  if (S.active.enabled || storedActive.enabled || activeUnsaved || S.job) return false;\n", T_BG, "K79: ProxyScout sayfası"],
-  ["K79-save-first", BG, "  if (saveTimer || activeUnsaved) await saveNow();\n", "  if (activeUnsaved) await saveNow();\n", T_BG, "K79: bekleyen güncelleme"],
-  ["K79-save-retry", BG, "  if (saveTimer || activeUnsaved) await saveNow();\n", "  if (saveTimer) await saveNow();\n", T_BG, "K79: kapatma kaydı yazılamadıysa"],
+  ["K79-connected", BG, "  if (S.active.enabled || ports.size || awakeCount || unsaved.size || writing) return false;\n", "  if (ports.size || awakeCount || unsaved.size || writing) return false;\n", T_BG, "K79: Firefox'ta proxy bağlıyken"],
+  ["K79-job", BG, "  if (S.active.enabled || ports.size || awakeCount || unsaved.size || writing) return false;\n", "  if (S.active.enabled || ports.size || unsaved.size || writing) return false;\n", T_BG, "K79: Firefox'ta proxy kapalıyken"],
+  ["K79-stored", BG, "  if (S.active.enabled || ports.size || awakeCount || unsaved.size || writing) return false;\n", "  if (S.active.enabled || ports.size || awakeCount || unsaved.size) return false;\n", T_BG, "K79: kapatma kaydı yazılırken"],
+  ["K79-unsaved", BG, "  if (S.active.enabled || ports.size || awakeCount || unsaved.size || writing) return false;\n", "  if (S.active.enabled || ports.size || awakeCount || writing) return false;\n", T_BG, "K79: yazılamamış"],
+  ["K79-pages", BG, "  if (S.active.enabled || ports.size || awakeCount || unsaved.size || writing) return false;\n", "  if (S.active.enabled || awakeCount || unsaved.size || writing) return false;\n", T_BG, "K79: ProxyScout sayfası"],
+  ["K79-save-first", BG, "  if (saveTimer) await saveNow();\n", "", T_BG, "K79: bekleyen güncelleme"],
+  ["K79-save-retry", BG, "      saveTimer = setTimeout(saveNow, Math.min(60000, 500 * 2 ** retry.n));\n", "", T_BG, "K79: kapatma kaydı yazılamadıysa"],
   ["K79-tick", BG, "    watchActive();\n    checkUpdate();\n", "    watchActive();\n", T_BG, "K79: Firefox'ta proxy bağlıyken"],
   ["K79-now", BG, "    if (!(await checkUpdate())) log('info', 'log.updateHeld');\n", "    log('info', 'log.updateHeld');\n", T_BG, "K79: Firefox'ta proxy kapalıyken"],
   ["K79-log", BG, "    if (!(await checkUpdate())) log('info', 'log.updateHeld');\n", "    await checkUpdate();\n", T_BG, "K79: ProxyScout sayfası"],
+  ["K80-any-writer", BG, "S.connecting && !S.active.failed ? { ...S.active, failed: 'pending' } : S.active", "S.connecting && !S.active.failed && Date.now() - S.active.since < 100 ? { ...S.active, failed: 'pending' } : S.active", T_BG, "K80"],
+  ["K81-retry", BG, "      saveTimer = setTimeout(saveNow, Math.min(60000, 500 * 2 ** retry.n));\n", "", T_BG, "K81: kaydedilemeyen değişiklik"],
+  ["K81-awake", BG, "(retry = { n: 0, awake: keepAwake() })", "(retry = { n: 0, awake: () => {} })", T_BG, "K81: kaydedilemeyen değişiklik"],
+  ["K81-release", BG, "    if (retry && !unsaved.size && writing === 1) retry.awake(), (retry = null);\n", "", T_BG, "K81: kaydedilemeyen değişiklik"],
+  ["K81-give-up", BG, "      if (++retry.n === RETRY_AWAKE) retry.awake();\n", "      ++retry.n;\n", T_BG, "K81: depolama hiç"],
+  ["K81-disable", BG, "      saveTimer = setTimeout(saveNow, Math.min(60000, 500 * 2 ** retry.n));\n", "", T_BG, "K81: kapatma kaydı"],
+  ["K81-job-end", BG, "      scheduleSave();\n      await saveNow();\n      awake();\n", "      await save('proxies');\n      awake();\n", T_BG, "K81: işin son kaydı"],
+  ["K81-settings", BG, "    const [err] = await Promise.all([trySave('settings', 'sync'), applyProxy()]);\n", "    const err = null;\n    await save('settings', 'sync');\n    await applyProxy();\n", T_BG, "K81: kaydedilemeyen ayar"],
+  ["K81-sources", BG, "    if (newMine.length) refreshMineSources(newMine, { user: true });\n    const err = await trySave('sources', 'sync');\n", "    if (newMine.length) refreshMineSources(newMine, { user: true });\n    const err = null;\n    await save('sources', 'sync');\n", T_BG, "K81: kaydedilemeyen kaynak listesi"],
+  ["K81-reset", BG, "    if (st.changed) S.sourcesTs = now;\n    const err = await trySave('sources', 'sync');\n", "    if (st.changed) S.sourcesTs = now;\n    const err = null;\n    await save('sources', 'sync');\n", T_BG, "K81: kaydedilemeyen kaynak listesi"],
+  ["K81-one-write", BG, "    await chrome.storage.local.set(Object.assign({}, ...keys.map((k) => RECORDS[k]())));\n", "    for (const k of keys) await chrome.storage.local.set(RECORDS[k]());\n", T_BG, "K81: zaman damgası"],
+  ["K82-unsaved", BG, "  if (S.active.enabled || ports.size || awakeCount || unsaved.size || writing) return false;\n", "  if (S.active.enabled || ports.size || awakeCount || writing) return false;\n", T_BG, "K82: kaydedilemeyen değişiklik"],
+  ["K82-writing", BG, "  if (S.active.enabled || ports.size || awakeCount || unsaved.size || writing) return false;\n", "  if (S.active.enabled || ports.size || awakeCount || unsaved.size) return false;\n", T_BG, "K82: kayıt ("],
+  ["K82-toggle", BG, "  if (S.active.enabled || ports.size || awakeCount || unsaved.size || writing) return false;\n", "  if (S.active.enabled || ports.size || awakeCount || unsaved.size) return false;\n", T_BG, "K82: açılıp hemen"],
+  ["K83-stored", BG, "        S.active = inList({ ...before, autoSwitch: S.active.autoSwitch });\n", "        S.active = { ...S.active, ...(await chrome.storage.local.get('active')).active };\n", T_BG, "K83: kapatma kaydı"],
+  ["K83-superseded", BG, "      if (!gone()) {\n        S.connecting = null;\n", "      {\n        S.connecting = null;\n", T_BG, "K83: Bağlan bir adayı"],
+  ["K83-pending", BG, "  const { active: before } = RECORDS.active();", "  const before = S.active;", T_BG, "K83: ikinci Bağlan"],
+  ["K83-recheck", BG, "    flush();\n    recheckRoute();\n  }\n}", "    flush();\n  }\n}", T_BG, "K83: ikinci Bağlan"],
+  ["K83-auto-switch", BG, "        S.active = inList({ ...before, autoSwitch: S.active.autoSwitch });\n", "        S.active = inList({ ...before });\n", T_BG, "K83: kaydedilemeyen bağlanma"],
+  ["K83-deleted", BG, "        S.active = inList({ ...before, autoSwitch: S.active.autoSwitch });\n", "        S.active = { ...before, autoSwitch: S.active.autoSwitch };\n", T_BG, "K83: kaydedilemeyen bağlanma"],
+  ["K84-disable-first", BG, "  const [err] = await Promise.all([trySave('active'), applyProxy()]);\n  return err;", "  const err = await trySave('active');\n  await applyProxy();\n  return err;", T_BG, "K84"],
+  ["K85-connect", BG, "    flush();\n    recheckRoute();\n  }\n}", "    flush();\n  }\n}", T_BG, "K85: bağlanırken"],
+  ["K85-job", BG, "      scheduleSyncPush();\n      recheckRoute();\n", "      scheduleSyncPush();\n", T_BG, "K85: iş sürerken"],
+  ["K86-list-first", BG, "    if (unsaved.has('proxies')) await saveNow();\n", "", T_BG, "K86: yeni eklenen"],
+  ["K86-missing-saved", BG, "    S.active = inList(S.active);\n    trySave('active');\n", "    S.active = inList(S.active);\n", T_BG, "K86: kayıtlı bağlantının"],
+  ["K86-missing-log", BG, "    if (S.active.enabled) log('warn', 'log.activeMissing');\n", "", T_BG, "K86: kayıtlı bağlantının"],
+  ["K87-stop", BG, "  if (jobOff(job)) return { ok: false, err: 'cancelled' };\n", "", T_BG, "K87"],
+  ["K88-http", BG, "    if (job.cancelled || lostMidJob(job)) return; // kanıt beklenirken de denetim kaybedilmiş olabilir\n    run = 0;\n    p.checking = false;\n", "    if (job.cancelled) return;\n    run = 0;\n    p.checking = false;\n", T_BG, "K88: kanıt beklenirken"],
+  ["K88-https", BG, "    if (job.cancelled || lostMidJob(job)) return; // kanıt beklenirken de denetim kaybedilmiş olabilir\n    run = 0;\n    p.ssl = r.ok;\n", "    if (job.cancelled) return;\n    run = 0;\n    p.ssl = r.ok;\n", T_BG, "K88: kanıt beklenirken"],
+  ["K88-sites", BG, "      if (job.cancelled || lostMidJob(job)) break;\n      run = 0;\n", "      if (job.cancelled) break;\n      run = 0;\n", T_BG, "K88: kanıt beklenirken"],
+  ["K89-route", BG, "return routeRev !== rev || !heldSince(epoch);", "return !heldSince(epoch);", T_BG, "K89: bağlandıktan hemen sonra başlatılan"],
+  ["K89-control", BG, "return routeRev !== rev || !heldSince(epoch);", "return routeRev !== rev;", T_BG, "K89: bağlandıktan sonraki site yoklaması"],
+  ["K89-proxied", BG, "  const urls = all.filter((u) => findProxy(routeCfg, u, siteHostname(u)) === directiveFor(p));\n", "  const urls = all;\n", T_BG, "K89: bağlandıktan sonra yalnızca"],
+  ["K89-kept", BG, "{ sites: { ...keptSites(p, all.filter((u) => !urls.includes(u))), ...sites }, sitesTs: Date.now() }", "{ sites, sitesTs: Date.now() }", T_BG, "K89: bağlandıktan sonra yalnızca"],
+  ["K89-evidence", BG, "  if (!opened && !probe.cancelled && !(await judgeAnswers(pickBest(new Set([p.id]))))) return;\n", "", T_BG, "K89: bağlandıktan hemen sonra ağ"],
+  ["K90-abort", BG, "    for (const c of following) c.abort(); // yönlendirme bağlıyken izlenmez (bkz. downloadSources)\n", "", T_BG, "K90: indirme sürerken"],
+  ["K90-again", BG, "          if (!group || seq === connectSeq) throw e;\n          return get();\n", "          throw e;\n", T_BG, "K90: indirme sürerken"],
+  ["K90-rule", BG, "        if (s.mine && ruleFailed && S.active.enabled) throw Object.assign(new Error('apply'), { code: 'apply' });\n", "", T_BG, "K90: doğrudan kuralı"],
 
   // Korumaların koruması: silinen ya da listeden düşen test, yeri değişen korunan satır fark edilmelidir.
   ['GUARD-test-renamed', T_PAC, "test('K44: tarayıcının IPv4 diye okuyup", "test('tarayıcının IPv4 diye okuyup", T_SEC, 'SECURITY.md: gösterilen her koruma testi vardır'],
   ['GUARD-test-unknown', T_PAC, "test('K2: anahtar boşsa", "test('K99: anahtar boşsa", T_SEC, 'SECURITY.md: bulgu tablosu kesintisizdir'],
+  ['GUARD-direct-write', BG, "  await trySave('sources');\n  for (const port of ports)", "  await chrome.storage.local.set({ sources: S.sources });\n  for (const port of ports)", T_SEC, 'background.js: durum yalnızca save()'],
   ['GUARD-test-unlisted', 'package.json', ' tests/sites.test.mjs', '', T_SEC, 'npm test, tests/ klasöründeki her'],
   ['GUARD-ci-mutants', RELEASE, '      - run: npm test\n      - run: npm run mutants\n', '      - run: npm test\n', T_MAN, 'iş akışları: testler ve mutasyon denetimi'],
   ['GUARD-ci-needs', RELEASE, '  release:\n    needs: test\n', '  release:\n', T_MAN, 'iş akışları: testler ve mutasyon denetimi'],
   ['GUARD-mutant-stale', PAC, "if (host.indexOf('.') === -1 && host.indexOf(':') === -1) return true;", "if (host.indexOf(':') === -1 && host.indexOf('.') === -1) return true;", T_SEC, 'mutants.mjs: her satırın geri aldığı kod yerinde durur'],
 ];
-
-const sources = new Map();
-const source = (file) => {
-  if (!sources.has(file)) sources.set(file, readFileSync(path.join(root, file), 'utf8'));
-  return sources.get(file);
-};
 
 function run(cwd, args) {
   return new Promise((done) => {
@@ -309,7 +342,8 @@ const named = (expect) => (t) => t.startsWith(expect) && !/\d/.test(t[expect.len
 const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
 
 async function check(copy, [name, file, from, to, testFile, expect]) {
-  const orig = source(file);
+  // Kopyadan okunur: denetim sürerken depoda yapılan düzenleme sonucu karıştırmaz.
+  const orig = readFileSync(path.join(copy, file), 'utf8');
   const crlf = orig.includes('\r\n');
   const norm = orig.replace(/\r\n/g, '\n');
   const hits = norm.split(from).length - 1;
@@ -324,8 +358,8 @@ async function check(copy, [name, file, from, to, testFile, expect]) {
 }
 
 async function main() {
-  const filter = process.argv[2];
-  const picked = MUTANTS.filter((m) => !filter || m[0].includes(filter));
+  const filters = process.argv.slice(2);
+  const picked = MUTANTS.filter((m) => !filters.length || filters.some((f) => m[0].includes(f)));
   const work = mkdtempSync(path.join(tmpdir(), 'proxyscout-mutants-'));
   let bad = 0;
   try {

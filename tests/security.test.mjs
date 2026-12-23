@@ -55,6 +55,13 @@ test('mutants.mjs: her satırın geri aldığı kod yerinde durur ve onu yakalay
   }
 });
 
+// Doğrudan yazma, başarısız olunca yeniden denenmez, güncelleme onu beklemez ve parçalar birbirinden kopar (C6).
+test('background.js: durum yalnızca save() ile yazılır (doğrudan storage.local.set eklenmez)', () => {
+  const direct = [...read('../extension/background.js').matchAll(/storage\.local\.set\((\W*\w+)/g)].map((m) => m[1]);
+  const allowed = ['{ markKey', '{ settings', 'Object', '{ rateConnects']; // Object: save() içindeki tek yazma
+  assert.deepEqual(direct, allowed, 'yeni durum RECORDS içine eklenir, save() / trySave() ile yazılır (docs/SECURITY.md, C6)');
+});
+
 test('npm test, tests/ klasöründeki her *.test.mjs dosyasını çalıştırır', () => {
   const script = JSON.parse(read('../package.json')).scripts.test;
   const listed = script.split(/\s+/).filter((x) => x.endsWith('.test.mjs')).map((x) => x.replace(/^tests\//, '')).sort();

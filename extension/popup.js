@@ -255,7 +255,7 @@ $('#toggle').addEventListener('change', async (e) => {
   const on = e.target.checked;
   try {
     const r = await send('setEnabled', { enabled: on });
-    if (on && r && !r.ok) toast(failText(r.error, 'toast.connectedNoResp', { addr: '' }), 'err', 5000);
+    if (on && r && !r.ok && !r.superseded) toast(failText(r.error, 'toast.connectedNoResp', { addr: '' }), 'err', 5000);
   } catch (err) {
     e.target.checked = !on;
     toast(t(err.message), 'err');
