@@ -173,6 +173,9 @@ To use your own Google client (for example in a fork), see
   installed once the proxy is off and ProxyScout's pages are closed, or when the browser restarts (the
   log says when one is waiting). Reloading or disabling the add-on yourself while connected has that
   effect: for a moment requests go direct.
+- Chrome, Edge and Opera: when the extension is reloaded or updated while a proxy is connected, requests
+  made in that moment (some ten milliseconds) can go out directly. The browser updates extensions on
+  its own; switch the proxy off before you reload ProxyScout yourself.
 - While connected, list downloads go through the active proxy. Your **My proxies** lists are the
   exception: the host in a list address is requested directly, not through the connected proxy, so the
   list provider sees your real IP. On Chrome, Edge and Opera this applies to the whole browser while
@@ -187,6 +190,8 @@ To use your own Google client (for example in a fork), see
   but a visit you start while the test is running, or content that another page loads from a listed
   site, may still go through the proxy being tested. In Firefox only the extension's own requests are
   rerouted: your tabs, other extensions and the service workers of sites keep their route.
+- Chrome, Edge and Opera stop sending an extension's requests for a while to a site that answered 500 or
+  503 several times. The site test then has no result for some proxies; the log says for which sites.
 - Chrome, Edge and Opera: while a test runs and no proxy is connected, the rest of the browser's traffic
   goes direct, even if the system has its own proxy configured.
 - The list holds at most 200,000 proxies and a single list file is read up to 16 MB; the log says so

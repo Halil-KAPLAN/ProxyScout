@@ -149,6 +149,9 @@ The returned `b`:
   - Built-in servers: httpbin.org (the test server), ip-api.com, api.ipify.org, icanhazip.com,
     ifconfig.me, `*.cloudflareaccess.com` (`/cdn-cgi/trace`), www.wikipedia.org; every other address
     answers 200 "ok".
+  - In the Chrome model an address that answered 500, 503 or 509 three times gets no requests for a
+    while, as in Chromium: the extension's `fetch` fails at once and the request is in `b.unsent`, not
+    in `b.requests`. For a site that simply does not open, use another status (403).
 - **API failures and delays:** `b.apiFail['alarms.create'] = 'message'` (matches by prefix; delete it
   to heal), `b.apiDelay['storage.local.get'] = 200`. A function instead of a message decides per
   call: `b.apiFail['storage.local.set'] = (keys) => keys === 'active' && 'IO error'` fails only the
@@ -236,6 +239,12 @@ connection-check name, bypass list, "only these sites" list, connected proxy.
 1. **HTTP test** – `http://httpbin.org/get` (the test address in Settings; it must be `http://`) is
    requested through the proxy. The returned IP and headers give whether it works, its anonymity level
    and its latency. Proxies that modify content are rejected.
+   What is really requested is `/anything/<random>` on the same server, which answers like `/get`:
+   Chromium stops sending an extension's requests to an address that answered 500, 503 or 509 three
+   times (`lib/throttle.js` has the details), and many proxies give such answers themselves. For another
+   test address that ends in `/get`, the direct request at the start of a test finds out whether its
+   server does the same. For any other address the checks wait until the browser sends again, at most
+   a minute; the results of the proxies that could not be asked are not written.
    A failed result is written only while the test server is known to answer: something must have
    shown, after the attempt started, that the network and the server work. That is a proxy that
    answered, the test address requested directly, or one of up to three other proxies (those that
@@ -292,7 +301,9 @@ connection-check name, bypass list, "only these sites" list, connected proxy.
    failing within minutes, so a site that did not open is tried again at once and once more after all
    proxies are done (15 s each); in a 30-proxy measurement half of the failures opened later.
    The time to the response headers is stored as `p.sites[url] = { ok, ms }`.
-   A redirect or any status below 400 counts as open. After connecting, the sites are measured again
+   A redirect or any status below 400 counts as open. A request that Chromium did not send, because the
+   site had answered 500/503 to other proxies, gives no result: the earlier one stays and the log says
+   how many are missing. After connecting, the sites are measured again
    through the active proxy (not while a job runs or while only chosen sites go through the proxy).
 4. **Location** – country from the bundled DB-IP Lite database (`lib/geoip.js`, refreshed with
    `node tools/build-geo.mjs`); city and ISP of working proxies from ip-api.com (15 batch requests per
@@ -556,6 +567,7 @@ extension/
   manifest.json          Manifest V3 (Chrome/Edge/Opera; the Firefox MV2 manifest is generated)
   background.js          download, test, connect, auto switch, sync (service worker / Firefox background page)
   lib/pac.js             routing decision (shared by the PAC script and Firefox proxy.onRequest), signed test markers
+  lib/throttle.js        which requests Chromium does not send at the moment (after 500/503 answers)
   lib/settings.js        default settings, validation of settings (stored, from the form, from sync), device-local settings
   lib/platform.js        browser differences (Firefox, Opera), private-window check, Firefox data-collection permission
   lib/firefox-shim.js    Firefox only: maps chrome.* to the promise-based browser.*

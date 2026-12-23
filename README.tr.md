@@ -170,6 +170,9 @@ Kendi Google istemcinizi kullanmak için (ör. bir çatalda):
   sayfaları kapalıyken ya da tarayıcı yeniden açılınca kurulur (bekleyen güncelleme kayıtta
   belirtilir). Bağlıyken eklentiyi kendiniz yeniden yükler ya da devre dışı bırakırsanız aynı şey
   olur: istekler kısa bir an doğrudan gider.
+- Chrome, Edge ve Opera: bir proxy bağlıyken eklenti yeniden yüklenir ya da güncellenirse, o an
+  (saniyenin yüzde birkaçı) yapılan istekler doğrudan çıkabilir. Tarayıcı eklentileri kendiliğinden
+  günceller; ProxyScout'u kendiniz yeniden yükleyecekseniz önce proxy'yi kapatın.
 - Bağlıyken liste indirme aktif proxy üzerinden yapılır. **Benim proxy'lerim** listeleri bunun
   dışındadır: liste adresindeki alan adı bağlı proxy üzerinden değil, doğrudan istenir; yani liste
   sağlayıcınız gerçek IP'nizi görür. Chrome, Edge ve Opera'da bu, listeler indirilirken tüm tarayıcı
@@ -185,6 +188,9 @@ Kendi Google istemcinizi kullanmak için (ör. bir çatalda):
   yine de test edilen proxy üzerinden gidebilir. Firefox'ta yalnızca eklentinin kendi istekleri
   yönlendirilir: sekmeleriniz, diğer eklentiler ve sitelerin servis çalışanları (service worker) kendi
   yolundan gider.
+- Chrome, Edge ve Opera, birkaç kez 500 ya da 503 yanıtı veren bir siteye eklentinin isteklerini bir süre
+  göndermez. Site testinde bu yüzden bazı proxy'lerin sonucu eksik kalır; hangi sitelerde olduğu
+  kayıtta yazar.
 - Chrome, Edge ve Opera: test sürerken bağlı bir proxy yoksa tarayıcının geri kalan trafiği, sistemde
   ayrı bir proxy tanımlı olsa bile doğrudan gider.
 - Liste en çok 200.000 proxy tutar ve tek bir liste dosyasının en çok 16 MB'ı okunur; sınıra

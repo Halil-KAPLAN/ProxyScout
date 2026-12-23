@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import { parseProxyList, parseManualList, formatProxy } from '../extension/lib/parse.js';
 import { buildPac, checkMarker, markDirect, directiveFor, activeCheckHost, cleanSiteEntry } from '../extension/lib/pac.js';
+import { Throttle } from '../extension/lib/throttle.js';
 
 test('düz liste, önekler ve hatalı satırlar', () => {
   const txt = '1.2.3.4:8080\n5.6.7.8:3128:Indonesia\nsocks5://9.9.9.9:1080\n999.1.1.1:80\n0.0.0.0:80\n1.2.3.4:8080\n10.0.0.1 8000\n11.0.0.1 8000\n';
@@ -137,4 +138,33 @@ test('PAC: HTTPS test alan adı proxy bilgisini taşır', async () => {
   assert.ok(hostOf({ type: 'http', host: '255.255.255.255', port: 65535 }).split('.')[0].length <= 63);
   // Başka bir token ile üretilen ad bu kurulumda yönlendirilmez (aktif proxy'ye gider).
   assert.equal(F(`https://${httpsCheckHost('ffffffffffffffff', { type: 'http', host: '6.6.6.6', port: 80 }, 'a')}/`), 'PROXY 9.9.9.9:1');
+});
+
+test("K101: Chromium'un adres başına istek sınırı aynı kurallarla sayılır", () => {
+  const t = new Throttle();
+  const u = 'http://Judge.example/Get?a=1#x';
+  const left = (now, url = u) => Math.round(t.until(url) - now);
+  for (const s of [500, 503]) t.answered(u, s, 1000);
+  assert.equal(t.until(u), 0); // ilk iki yanıt sonuçsuzdur
+  t.answered('http://judge.example/get?b=2', 509, 1000); // sorgu ve harf büyüklüğü adresi değiştirmez
+  assert.deepEqual([left(1000), left(1000, 'http://judge.example/get/2'), left(1000, 'http://judge.example:81/get')], [700, -1000, -1000]);
+  t.answered(u, 503, 1000);
+  assert.equal(left(1000), 980); // her yanıtta 1,4 katı
+  t.answered(u, 200, 1000); // başarılı yanıt sayacı bir azaltır, başlamış süreyi kısaltmaz
+  assert.equal(left(1000), 980);
+  t.answered(u, 503, 1500);
+  assert.equal(left(1500), 980);
+  for (const s of [404, 429, 502, 504, 0]) t.answered(u, s, 5000); // yalnızca 500/503/509 sayılır
+  for (const s of [503, 503]) t.answered(u, s, 5000);
+  assert.ok(left(5000) < 0);
+  for (let i = 0; i < 100; i++) t.answered(u, 503, 6000);
+  assert.equal(left(6000), 15 * 60000);
+  for (let i = 0; i < 100; i++) t.answered(u, 200, 7000);
+  for (let i = 0; i < 3; i++) t.answered(u, 503, 7000);
+  assert.equal(left(6000), 15 * 60000); // sonraki yanıtlar başlamış süreyi hiçbir zaman kısaltmaz
+  // Her denemede değişen adresler birikmez (en eskisi unutulur); hâlâ sayılan adres unutulmaz.
+  const other = (i) => 'http://judge.example/anything/' + i;
+  for (let i = 0; i < 5000; i++) t.answered(other(i), 503, 7000), i % 1000 || t.answered(u, 503, 7000);
+  for (let i = 0; i < 2; i++) t.answered(other(0), 503, 7000);
+  assert.deepEqual([left(6000), t.until(other(0))], [15 * 60000, 0]);
 });

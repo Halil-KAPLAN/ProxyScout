@@ -5,8 +5,9 @@ import { DEFAULT_SETTINGS, sanitizeSettings } from './lib/settings.js';
 import { DEFAULT_SOURCES, enabledTypes } from './lib/sources.js';
 import { siteHost, siteHostname, siteInfo } from './lib/sites.js';
 import { parseProxyList, parseManualList, proxyId, isPublicIPv4 } from './lib/parse.js';
-import { buildPac, findProxy, toProxyInfo, directiveFor, checkMarker, markDirect, httpsCheckHost, activeCheckHost, cleanSiteEntry } from './lib/pac.js';
+import { buildPac, findProxy, toProxyInfo, directiveFor, checkMarker, directMarker, markDirect, httpsCheckHost, activeCheckHost, cleanSiteEntry } from './lib/pac.js';
 import { t, has, setLang, resolveLang, SETTING_ERRORS } from './lib/i18n.js';
+import { Throttle } from './lib/throttle.js';
 import { loadGeo } from './lib/geoip.js';
 import { buildSnapshot, mergeSnapshot, packForChromeSync, unpackFromChromeSync, SYNC_PREFIX, stampSettings, stampSources, initSyncMeta, cleanSource, clampLocalStamps, snapshotId, isSnapshot, lacksPush } from './lib/sync.js';
 import { createDriveClient, authUrl, parseAuthRedirect, fetchEmail, BUILTIN_CLIENT_ID } from './lib/drive.js';
@@ -234,16 +235,40 @@ const fmt = (p) => `${p.host}:${p.port}`;
 // Durdurulmuş ya da bitmiş iş: onun adına artık istek başlatılmaz.
 const jobOff = (job) => !!job && (job.cancelled || job.ended);
 
-// İşin içindeki bekleme; Durdur keser.
+// Bekleme; bir işin içindeyse Durdur keser.
 function pause(ms, job) {
   return new Promise((done) => {
     if (jobOff(job)) return done();
     const ctrl = new AbortController();
-    const end = () => (clearTimeout(timer), job.ctrls.delete(ctrl), done());
+    const end = () => (clearTimeout(timer), job?.ctrls.delete(ctrl), done());
     const timer = setTimeout(end, ms);
     ctrl.signal.addEventListener('abort', end);
-    job.ctrls.add(ctrl);
+    job?.ctrls.add(ctrl);
   });
+}
+
+// Chromium'un göndermeden reddettiği istek (bkz. lib/throttle.js) proxy ya da site hakkında bir sonuç değildir ('held').
+const throttle = new Throttle();
+const held = () => new Error('held');
+
+// Adrese yeniden istek gönderilebileceği anı bekler; patience ms'den uzaksa hemen 'held' hatası atar.
+async function waitTurn(url, patience, job) {
+  const end = performance.now() + patience;
+  for (let at; (at = throttle.until(url)) > performance.now() && !jobOff(job); ) {
+    if (at > end) throw held();
+    await pause(Math.ceil(at - performance.now()), job);
+  }
+}
+
+async function request(url, opts) {
+  const t0 = performance.now();
+  try {
+    const res = await fetch(url, { cache: 'no-store', credentials: 'omit', ...opts });
+    if (!IS_FIREFOX) throttle.answered(url, res.status, performance.now());
+    return res;
+  } catch (e) {
+    throw e?.name !== 'AbortError' && throttle.until(url) > t0 ? held() : e;
+  }
 }
 
 // Zaman aşımlı fetch; gövde aynı süre içinde, en çok max bayt okunur (sınırda kesildiyse truncated).
@@ -256,7 +281,7 @@ async function fetchText(url, ms, { max = 1 << 20, group, ...opts } = {}, job) {
   const timer = setTimeout(() => ctrl.abort(), ms);
   const t0 = performance.now();
   try {
-    const res = await fetch(url, { cache: 'no-store', credentials: 'omit', ...opts, signal: ctrl.signal });
+    const res = await request(url, { ...opts, signal: ctrl.signal });
     let text = '';
     let truncated = false;
     if (res.body && res.type !== 'opaqueredirect') {
@@ -284,7 +309,7 @@ async function fetchText(url, ms, { max = 1 << 20, group, ...opts } = {}, job) {
 // Ağ hatası → hata kodu (lib/messages.js içindeki "err.*"). job: isteği yapan iş (varsa).
 function errCode(e, job) {
   if (e?.name === 'AbortError') return job?.cancelled ? 'cancelled' : 'timeout';
-  return 'connect';
+  return e?.message === 'held' ? 'held' : 'connect';
 }
 
 const errParam = (e) => (has(e?.message) ? '@' + e.message : e?.message || String(e));
@@ -904,18 +929,30 @@ function classify(text, latency) {
   return { ok: true, latency, anon, exitIp: isIp(exit) ? exit : undefined };
 }
 
+// httpbin, /get'in yanıtını /anything/<herhangi bir ad> adresinde de verir: her denemenin adresi ayrı olunca Chromium'un
+// adres başına sınırı (bkz. lib/throttle.js) hiç dolmaz. Kümedekiler, bunu yaptığı bilinen test adresleridir.
+const ownPaths = new Set([DEFAULT_SETTINGS.judgeUrl]);
+
+function judgeAddress(marker, own = ownPaths.has(S.settings.judgeUrl)) {
+  const u = new URL(S.settings.judgeUrl);
+  const path = own ? u.pathname.replace(/\/get$/, '/anything/' + rnd()) : u.pathname;
+  return `${u.origin}${path}${u.search ? u.search + '&' : '?'}${marker}&_=${rnd()}`;
+}
+
+const judgeTurn = (job) => waitTurn(judgeAddress(''), 60000, job);
+
 // job: testi yapan iş (varsa; canlılık kontrolü iş dışıdır). İşaret 60 sn geçerlidir: adres istekten hemen önce kurulur.
 async function checkHttp(p, job) {
-  const judge = S.settings.judgeUrl;
-  const url = `${judge}${judge.includes('?') ? '&' : '?'}${checkMarker(S.token, p)}&_=${rnd()}`;
   try {
-    const { res, text, ms } = await fetchText(url, S.settings.timeout, { redirect: 'manual', max: 1 << 17 }, job);
+    await judgeTurn(job);
+    const { res, text, ms } = await fetchText(judgeAddress(checkMarker(S.token, p)), S.settings.timeout, { redirect: 'manual', max: 1 << 17 }, job);
     if (res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400)) return { ok: false, error: 'redirect' };
     if (res.status === 407) return { ok: false, error: 'auth' };
     if (!res.ok) return { ok: false, error: 'http:' + res.status };
     return classify(text, ms);
   } catch (e) {
-    return { ok: false, error: errCode(e, job) };
+    const error = errCode(e, job);
+    return { ok: false, error, ...(error === 'held' && { unsure: true }) };
   }
 }
 
@@ -945,17 +982,26 @@ async function checkTwice(p, job, up) {
 const judgeName = () => siteHost(S.settings.judgeUrl) || S.settings.judgeUrl;
 
 // Test sunucusuna proxy'siz ulaşılabiliyor mu? Yanıt sunucunun kendi yanıtı olmalıdır: giriş sayfası gösteren ağ
-// (otel, kafe) her isteğe 200 verir.
-async function judgeReachable(job) {
-  const judge = S.settings.judgeUrl;
+// (otel, kafe) her isteğe 200 verir. own: bkz. ownPaths.
+async function judgeReachable(job, own) {
   try {
-    const url = markDirect(S.token, `${judge}${judge.includes('?') ? '&' : '?'}_=${rnd()}`);
+    await judgeTurn(job);
+    const url = judgeAddress(directMarker(S.token, siteHostname(S.settings.judgeUrl)), own);
     const { res, text } = await fetchText(url, Math.min(S.settings.timeout, 8000), { redirect: 'manual', max: 1 << 17 }, job);
     const c = res.ok ? classify(text, 0) : { error: 'http' };
     return !!c.ok || c.error === 'direct';
   } catch {
     return false;
   }
+}
+
+// İşin başındaki doğrudan yoklama; özel test adresinin de httpbin gibi yanıt verip vermediği burada öğrenilir.
+async function firstProbe(job) {
+  const judge = S.settings.judgeUrl;
+  const learn = !ownPaths.has(judge) && /\/get$/.test(new URL(judge).pathname);
+  const [ok, own] = await Promise.all([judgeReachable(job), learn && judgeReachable(job, true)]);
+  if (own) ownPaths.add(judge);
+  return ok || own;
 }
 
 // Ağ ve test sunucusu çalışıyor mu? Önce doğrudan yoklanır; olumsuzsa ya da 1,5 sn içinde yanıt gelmezse tanık
@@ -1061,7 +1107,7 @@ async function testProxies(job, ids) {
   const judge = judgeName();
   const net = reachability(job, new Set(ids));
   // Doğrudan ulaşılamıyorsa test yine yapılır (yalnızca doğrudan yol kapalı olabilir); kanıt proxy'lerden beklenir.
-  const direct = await judgeReachable(job);
+  const direct = await firstProbe(job);
   if (job.cancelled || lostMidJob(job)) return;
   if (!direct) log('warn', 'log.judgeIndirect', { judge });
   if (!S.realIp) log('warn', 'log.noRealIp');
@@ -1075,6 +1121,7 @@ async function testProxies(job, ids) {
   const alive = [];
   let unsure = 0;
   let run = 0;
+  let why = 'log.judgeUnsure';
   await runPool(list, S.settings.concurrency, async (p) => {
     // Kanıt, deneme başladıktan sonra gelmiş olmalıdır; çalışan bir proxy'yi ölü işaretlemek pahalı olduğundan
     // onun için sonuçtan sonra gelen kanıt aranır.
@@ -1090,7 +1137,8 @@ async function testProxies(job, ids) {
       touch(p);
       job.done++;
       unsure++;
-      if (++run >= UNSURE_MAX) abortJob(job, 'log.judgeLost', { judge });
+      if (r.error === 'held') why = 'log.judgeHeld';
+      if (++run >= UNSURE_MAX) abortJob(job, r.error === 'held' ? why : 'log.judgeLost', { judge, n: unsure });
       return;
     }
     if (job.cancelled || lostMidJob(job)) return; // kanıt beklenirken de denetim kaybedilmiş olabilir
@@ -1107,7 +1155,7 @@ async function testProxies(job, ids) {
     }
     scheduleSave();
   }, job);
-  if (unsure && !job.cancelled) log('warn', 'log.judgeUnsure', { judge, n: unsure });
+  if (unsure && !job.cancelled) log('warn', why, { judge, n: unsure });
 
   if (S.settings.sslTest && !job.cancelled) {
     if (alive.length) await sslPhase(job, alive, net);
@@ -1220,25 +1268,31 @@ async function sslPhase(job, list, net) {
 const SITE_MAX = 30;
 const SITE_TIMEOUT = 10000;
 const SITE_RETRY_TIMEOUT = 15000;
+const SITE_PATIENCE = 5000; // bkz. waitTurn
 // Art arda bu kadar aday kanıtsız kalırsa aşama durur: kesinti sürerken site haritası PAC'te dakikalarca kalmasın.
 const SITE_UNSURE_MAX = 2;
 const siteUrls = () => (S.settings.sites || []).filter((u) => siteHost(u));
 
 // Yanıt başlıkları gelince süre ölçülür ve gövde indirilmeden bağlantı kesilir. Yönlendirme izlenmez
 // (başka alan adına gidip proxy'yi atlamasın); yönlendirme yanıtı da sitenin açıldığı anlamına gelir.
-async function siteProbe(url, timeout = SITE_TIMEOUT, job) {
-  if (jobOff(job)) return { ok: false, err: 'cancelled' };
+async function siteProbe(url, timeout, job, patience = SITE_PATIENCE) {
   const ctrl = new AbortController();
-  job?.ctrls.add(ctrl);
-  const timer = setTimeout(() => ctrl.abort(), timeout);
-  const t0 = performance.now();
+  let timer;
+  let t0;
   try {
-    const res = await fetch(url, { cache: 'no-store', credentials: 'omit', redirect: 'manual', signal: ctrl.signal });
+    await waitTurn(url, patience, job);
+    if (jobOff(job)) return { ok: false, err: 'cancelled' };
+    job?.ctrls.add(ctrl);
+    timer = setTimeout(() => ctrl.abort(), timeout);
+    t0 = performance.now();
+    const res = await request(url, { redirect: 'manual', signal: ctrl.signal });
     const ms = Math.round(performance.now() - t0);
     if (res.type === 'opaqueredirect' || res.status < 400) return { ok: true, ms };
     return { ok: false, ms, err: 'http:' + res.status };
   } catch (e) {
-    return { ok: false, err: errCode(e, job) };
+    const err = errCode(e, job);
+    // Anında düşen istek de gönderilmemiştir: çalışan yeniden başlarsa sayaç sıfırlanır, Chromium'daki sınır sürer.
+    return { ok: false, err: err === 'connect' && !IS_FIREFOX && performance.now() - t0 < 5 ? 'held' : err };
   } finally {
     clearTimeout(timer);
     ctrl.abort();
@@ -1246,20 +1300,22 @@ async function siteProbe(url, timeout = SITE_TIMEOUT, job) {
   }
 }
 
-const siteRetry = (r) => !r.ok && r.err !== 'cancelled';
+// Sonuçta yalnızca yanıtı ya da gerçek bir hatası olan siteler bulunur; tarayıcının göndermediği istek ('held') yoktur.
+const siteFailed = (r) => !r.ok && r.err !== 'cancelled' && r.err !== 'held';
 async function probeSites(urls, job) {
-  const out = Object.fromEntries((await Promise.all(urls.map((u) => siteProbe(u, SITE_TIMEOUT, job)))).map((r, i) => [urls[i], r]));
-  const again = urls.filter((u) => siteRetry(out[u]));
+  const rs = await Promise.all(urls.map((u) => siteProbe(u, SITE_TIMEOUT, job)));
+  const out = Object.fromEntries(urls.map((u, i) => [u, rs[i]]).filter(([, r]) => r.err !== 'held'));
+  const again = urls.filter((u) => out[u] && siteFailed(out[u]));
   if (again.length && !job?.cancelled) {
-    const rs = await Promise.all(again.map((u) => siteProbe(u, SITE_RETRY_TIMEOUT, job)));
+    const rs2 = await Promise.all(again.map((u) => siteProbe(u, SITE_RETRY_TIMEOUT, job, 1500)));
     again.forEach((u, i) => {
-      if (rs[i].ok || rs[i].err !== 'cancelled') out[u] = rs[i];
+      if (rs2[i].ok || siteFailed(rs2[i])) out[u] = rs2[i];
     });
   }
   return out;
 }
 
-// Bu turda denenmeyen sitelerin eski sonuçları.
+// Bu turda sonucu alınmayan sitelerin eski sonuçları.
 const keptSites = (p, skipped) => Object.fromEntries(skipped.filter((u) => p.sites?.[u]).map((u) => [u, p.sites[u]]));
 
 // Bağlı proxy'nin site sonuçlarını tazeler: yalnızca rotası o proxy olan siteler yoklanır. Rota ya da ayarın denetimi
@@ -1275,7 +1331,7 @@ async function refreshSites(p, epoch) {
   const opened = Object.values(sites).some((x) => x.ok);
   if (!opened && !probe.cancelled && !(await judgeAnswers(pickBest(new Set([p.id]))))) return;
   if (probe.cancelled) return;
-  Object.assign(p, { sites: { ...keptSites(p, all.filter((u) => !urls.includes(u))), ...sites }, sitesTs: Date.now() });
+  Object.assign(p, { sites: { ...keptSites(p, all), ...sites }, sitesTs: Date.now() });
   touch(p);
   scheduleSave();
 }
@@ -1313,7 +1369,7 @@ async function sitesPhase(job, list, net) {
     return ap.ok;
   };
   try {
-    const tested = [];
+    const tested = []; // [proxy, sonucu alınamayan siteler]
     let run = 0;
     for (const p of cands) {
       if (job.cancelled || !(await route(p, urls))) break;
@@ -1331,26 +1387,34 @@ async function sitesPhase(job, list, net) {
       }
       if (job.cancelled || lostMidJob(job)) break;
       run = 0;
-      Object.assign(p, { sites: { ...keptSites(p, skip), ...sites }, sitesTs: Date.now() });
-      tested.push(p);
+      const missing = new Set(urls.filter((u) => !sites[u]));
+      Object.assign(p, { sites: { ...keptSites(p, [...skip, ...missing]), ...sites }, sitesTs: Date.now() });
+      tested.push([p, missing]);
       scheduleSave();
     }
-    // İkinci tur: yalnızca açılmayan siteler, aradan zaman geçtikten sonra.
-    const again = job.cancelled ? [] : tested.filter((p) => urls.some((u) => p.sites[u] && !p.sites[u].ok));
+    // İkinci tur: yalnızca açılmayan ya da sonucu alınamayan siteler, aradan zaman geçtikten sonra. Sonucu alınamayanlar
+    // önce gelir: yanıtı 503 olan bir siteyi yeniden sormak, tarayıcının o siteye koyduğu süreyi uzatır.
+    const open = ([p, missing]) => urls.filter((u) => missing.has(u) || !p.sites[u].ok);
+    const again = job.cancelled ? [] : tested.filter((x) => open(x).length).sort((a, b) => b[1].size - a[1].size);
     job.total += again.length;
-    for (const p of again) {
-      const fail = urls.filter((u) => p.sites[u] && !p.sites[u].ok);
+    for (const [p, missing] of again) {
+      const fail = open([p, missing]);
       if (job.cancelled || !(await route(p, fail))) break;
       p.checking = true;
       touch(p);
       const rs = await Promise.all(fail.map((u) => siteProbe(u, SITE_RETRY_TIMEOUT, job)));
       p.checking = false;
       if (job.cancelled || lostMidJob(job)) break;
-      p.sites = { ...p.sites, ...Object.fromEntries(fail.flatMap((u, i) => (rs[i].ok ? [[u, rs[i]]] : []))) };
+      // Sonucu olmayan site için sitenin kendi hata yanıtı da yazılır; bağlantı hatası kanıtsız olduğundan yazılmaz.
+      const got = fail.map((u, i) => [u, rs[i]]).filter(([u, r]) => r.ok || (missing.has(u) && /^http:/.test(r.err)));
+      p.sites = { ...p.sites, ...Object.fromEntries(got) };
+      for (const [u] of got) missing.delete(u);
       job.done++;
       touch(p);
       scheduleSave();
     }
+    const left = urls.map((u) => [u, tested.filter(([, missing]) => missing.has(u)).length]).filter(([, n]) => n);
+    if (left.length && !job.cancelled) log('warn', 'log.siteHeld', { n: left.reduce((sum, [, n]) => sum + n, 0), sites: left.map(([u]) => siteInfo(u).name).join(', ') });
   } finally {
     await applyProxy({});
   }
@@ -1438,10 +1502,17 @@ async function verifyRoute() {
       if (!ip) throw new Error('invalid');
       return { ip, ms: r.ms };
     });
+  // 5xx, sitenin kendi sorunudur: yanıt HTTPS ile siteden gelmiştir, proxy onu taşımıştır. 'held' de sitenin az önce
+  // art arda 5xx verdiğini gösterir (bkz. request).
   const site = () =>
-    fetchText(`https://www.wikipedia.org/?_=${rnd()}`, 12000).then((r) => {
-      if (!r.res.ok || r.text.length < 5000) throw new Error('invalid');
-    });
+    fetchText(`https://www.wikipedia.org/?_=${rnd()}`, 12000).then(
+      ({ res, text }) => {
+        if (res.status < 500 && (!res.ok || text.length < 5000)) throw new Error('invalid');
+      },
+      (e) => {
+        if (e?.message !== 'held') throw e;
+      },
+    );
   try {
     // "Yalnızca bu siteler" açıkken IP servisleri ve Vikipedi doğrudan gider; çıkış IP'si her durumda proxy'den
     // geçen doğrulama alan adıyla (Cloudflare trace) okunur, site denemesi atlanır.
@@ -1621,8 +1692,8 @@ async function watchActive() {
     if (!heldSince(epoch)) return void setFailed('control');
     if (pacFailed) return void setFailed('pac');
     // Test sunucusuna ne doğrudan ne başka bir proxy üzerinden ulaşılıyorsa sorun ağdadır: hiçbir şey işaretlenmez,
-    // geçiş yapılmaz.
-    if (noNet) return netLost();
+    // geçiş yapılmaz. İstek hiç gönderilmediyse ('held') ağ hakkında da bir şey bilinmiyor.
+    if (noNet) return void (r.error === 'held' || netLost());
     netDown = false;
     if (!bad) applyResult(p, r);
     else if (r.ok) Object.assign(p, { latency: r.ms, sslMs: r.ms, lastCheck: Date.now(), status: 'alive', ssl: true, error: null, streak: 0, exitIp: r.ip }), touch(p);

@@ -25,6 +25,7 @@ const online = (b, ...ids) => ids.forEach((id) => (b.net.proxies[id.replace(/^\w
 const count = (lines, key) => lines.filter((l) => l.startsWith(key)).length;
 const by = (st, id) => st.proxies.find((p) => p.id === id);
 const checks = (b, re = /__pxc=/) => b.requests.filter((q) => re.test(q.url));
+const isJudge = (u) => u.hostname === 'httpbin.org' && u.pathname !== '/ip'; // test adresi (yolu her istekte değişir)
 const VERIFY = /api\.ipify\.org|icanhazip\.com|www\.wikipedia\.org/; // bağlantı doğrulamasının istekleri
 const PLAIN = { id: 'custom-plain1', name: 'düz liste', custom: true, enabled: true, feeds: [{ type: 'http', url: 'http://lists.example/free.txt' }] };
 const MINE = { id: 'custom-mine1', name: 'sağlayıcı', custom: true, mine: true, enabled: true, feeds: [{ type: 'http', url: 'http://Provider.Example/list.txt?key=SECRET' }] };
@@ -693,7 +694,7 @@ test('K14: test sunucusu test sürerken düşerse hiçbir proxy ölü işaretlen
   online(b, P1, P2, P3, 'http://31.1.0.4:8080');
   // Test başındaki doğrudan yoklama geçer; ardından sunucu herkese (proxy'lerden gelen isteklere de) 503 verir.
   let probes = 0;
-  b.net.on('httpbin.org', (q) => (q.u.pathname === '/get' && (q.directive !== 'DIRECT' || probes++ > 0) ? { status: 503, body: 'down' } : null));
+  b.net.on('httpbin.org', (q) => (isJudge(q.u) && (q.directive !== 'DIRECT' || probes++ > 0) ? { status: 503, body: 'down' } : null));
   await b.cmd('test', { filter: 'all' });
   await b.advance(MIN);
   const st = await b.state();
@@ -1583,7 +1584,7 @@ test('K55: Durdur yeni istek başlatmaz (yarıda kesilen yoklama tanık proxy\'l
   const b = await mockBrowser(t, { local: local({ proxies: [...three(), px({ host: '31.1.0.4', ...FRESH })], settings: { ...QUIET, sslTest: false } }) });
   for (const hp of ['31.1.0.1:8080', '31.1.0.2:8080', '31.1.0.3:8080']) b.net.proxies[hp] = { delay: 3000 }; // tanık olabilecek proxy'ler
   // Test sunucusunun doğrudan yanıtı yavaş (1,2 sn): Durdur geldiğinde yoklama yoldadır.
-  b.net.on('httpbin.org', (q) => (q.directive === 'DIRECT' && q.u.pathname === '/get' ? { json: { origin: REAL_IP, headers: {} }, delay: 1200 } : null));
+  b.net.on('httpbin.org', (q) => (q.directive === 'DIRECT' && isJudge(q.u) ? { json: { origin: REAL_IP, headers: {} }, delay: 1200 } : null));
   await b.cmd('test', { ids: [P4] }); // P4 sahte ağda yok: hemen bağlantı hatası
   assert.ok(await b.until(() => checks(b).length >= 1, 20000));
   await b.advance(300);
@@ -1616,7 +1617,7 @@ test('K55: iş bittikten sonra onun adına istek çıkmaz (geç kalan tanık yok
   online(b, P1, P2, P3);
   b.net.proxies['31.1.0.5:8080'] = { delay: 400 };
   // Test sunucusuna doğrudan ulaşılamıyor: yoklama zaman aşımına dek asılı kalır, kanıtı P5'in yanıtı verir.
-  b.net.on('httpbin.org', (q) => (q.directive === 'DIRECT' && q.u.pathname === '/get' ? { hang: true } : null));
+  b.net.on('httpbin.org', (q) => (q.directive === 'DIRECT' && isJudge(q.u) ? { hang: true } : null));
   await b.cmd('test', { ids: [P4, P5] });
   assert.ok(await b.until(() => checks(b).length >= 2, 20000));
   await b.advance(1000);
@@ -1677,7 +1678,7 @@ for (const other of ['DIRECT', 'PROXY 203.0.113.9:3128']) {
     else online(b, P1, P2, P3);
     b.net.latency = 600; // her yanıt 0,6 sn sürer
     await b.cmd('test', { filter: 'all' });
-    assert.ok(await b.until(() => b.requests.some((q) => /httpbin\.org\/get/.test(q.url)), 20000)); // hazırlığın son yoklaması yolda
+    assert.ok(await b.until(() => b.requests.some((q) => isJudge(new URL(q.url))), 20000)); // hazırlığın son yoklaması yolda
     await b.advance(300);
     b.otherExtension(() => other);
     await b.advance(600); // denemeler bu sırada, başkasının rotasından çıkardı
@@ -2612,7 +2613,7 @@ for (const [phase, settings, sent, untouched] of [
 test('K88: kanıt beklenirken denetim kaybedilirse sonuç yazılmaz, iş durur (site aşaması)', async (t) => {
   const b = await mockBrowser(t, { local: sites(['31.11.0.1', '31.11.0.2']) });
   online(b, 'http://31.11.0.1:8080', 'http://31.11.0.2:8080', 'http://9.9.9.9:3128');
-  b.net.on('www.youtube.com', { status: 503, body: 'x' });
+  b.net.on('www.youtube.com', { status: 403, body: 'x' });
   await b.cmd('test', { filter: 'all' });
   assert.ok(await b.until(() => asked(b, YT).filter((q) => /31\.11\.0\.2/.test(q.directive) && q.done).length === 2, MIN));
   await b.advance(100);
@@ -2718,4 +2719,222 @@ test('K90: doğrudan kuralı kurulamazsa "Benim proxy\'lerim" listesi bağlı pr
   const st = await b.state();
   assert.deepEqual([asked(b, 'http://provider.example/').length, st.proxies.some((p) => p.host === '45.9.0.1')], [0, true]);
   assert.equal(st.sources.find((s) => s.id === MINE.id).error, 'apply');
+});
+
+// ---------------------------------------------------------------- K101: Chrome'un hiç göndermediği istekler
+
+// Chromium, 500/503/509 yanıtı veren adrese (sorgusuz) giden eklenti isteklerini bir süre göndermez; JavaScript bunu
+// bağlantı hatası olarak görür. Bu yanıtları test sunucusu değil, denenen proxy'ler de verir (b.unsent: gönderilmeyenler).
+const range = (net, n) => Array.from({ length: n }, (_, i) => `${net}.${i + 1}`);
+const HTTPBIN = (u) => u.pathname === '/get' || /^\/anything\/\w+$/.test(u.pathname);
+const judgeFarm = async (t, { judgeUrl, serves = HTTPBIN, bad, good, settings, badFirst, order, ...opts }) => {
+  const hosts = order || badFirst ? order || [...bad, ...good] : [...bad, ...good].map((_, i, all) => all[(i * 7) % all.length]);
+  const b = await mockBrowser(t, { local: local({ proxies: hosts.map((host) => px({ host, ...FRESH })), settings: { ...QUIET, sslTest: false, concurrency: 10, ...(judgeUrl && { judgeUrl }), ...settings } }), ...opts });
+  online(b, ...hosts.map((h) => `http://${h}:8080`));
+  for (const h of good) b.net.proxies[h + ':8080'].delay = 300;
+  b.net.on(judgeUrl ? 'judge.example' : 'httpbin.org', (q) => {
+    if (q.proxy && bad.includes(q.directive.replace(/^PROXY |:8080$/g, ''))) return { status: 503, body: 'busy' };
+    if (q.u.pathname === '/ip') return null;
+    return serves(q.u) ? { json: { origin: q.src, headers: { Host: q.u.host } } } : { status: 404, body: 'not found' };
+  });
+  return b;
+};
+const states = (st, hosts) => [...new Set(hosts.map((h) => { const p = by(st, `http://${h}:8080`); return p.error ? p.status + ' ' + p.error : p.status; }))].sort();
+
+const AZENV = { judgeUrl: 'http://judge.example/azenv.php', serves: (u) => u.pathname === '/azenv.php' };
+for (const [name, farm, refuses] of [
+  ['varsayılan test adresi', { badFirst: true }, 60],
+  ['httpbin uyumlu özel adres', { badFirst: true, judgeUrl: 'http://judge.example/get?x=1' }, 60],
+  ['başka türden özel adres', AZENV, 12],
+]) {
+  test(`K101: 503 yanıtı veren proxy'ler yüzünden çalışan proxy'ler hiç denenmeden ölü yazılmaz (${name})`, async (t) => {
+    const bad = range('31.21.0', refuses);
+    const good = range('31.22.0', 40);
+    const b = await judgeFarm(t, { ...farm, bad, good });
+    await b.cmd('test', { filter: 'all' });
+    await b.advance(20 * MIN);
+    const st = await b.state();
+    assert.deepEqual([states(st, good), states(st, bad), b.unsent.length, st.job], [['alive'], ['dead http:503'], 0, null]);
+  });
+}
+
+test('K101: test adresi uzun süre kapalı kalırsa kalan proxy\'lerin durumu değişmez, nedeni yazılır; kapalı süre geçince test yapılır', async (t) => {
+  const bad = range('31.21.0', 30);
+  const good = range('31.22.0', 30);
+  const b = await judgeFarm(t, { ...AZENV, bad, good, badFirst: true });
+  await b.cmd('test', { filter: 'all' });
+  await b.advance(20 * MIN);
+  let st = await b.state();
+  assert.ok(states(st, good).includes('new') && !states(st, good).some((s) => s.startsWith('dead')), JSON.stringify(states(st, good)));
+  assert.deepEqual([st.job, count(logsOf(st), 'log.judgeHeld'), count(logsOf(st), 'log.judgeUnsure'), b.unsent.length], [null, 1, 0, 0]);
+  await b.advance(20 * MIN);
+  await b.cmd('test', { ids: good.map((h) => `http://${h}:8080`) });
+  await b.advance(5 * MIN);
+  st = await b.state();
+  assert.deepEqual([states(st, good), st.job], [['alive'], null]);
+});
+
+test('K101: gönderilmeyen deneme, o sırada başka bir proxy yanıt verse de (kanıt varken) ölü yazılmaz', async (t) => {
+  const bad = range('31.21.0', 30);
+  const good = range('31.22.0', 30);
+  // İlk 35 istek birlikte çıkar: 503'ler hemen, beş çalışan proxy'nin yanıtı 1-4 sn sonra gelir; kalanlar gönderilemez.
+  const b = await judgeFarm(t, { ...AZENV, bad, good, order: [...good.slice(0, 5), ...bad, ...good.slice(5)], settings: { concurrency: 35 } });
+  good.slice(0, 5).forEach((h, i) => (b.net.proxies[h + ':8080'].delay = 1000 + 700 * i));
+  await b.cmd('test', { filter: 'all' });
+  await b.advance(MIN);
+  const st = await b.state();
+  assert.deepEqual([states(st, good.slice(0, 5)), states(st, good.slice(5)), states(st, bad), st.job], [['alive'], ['new'], ['dead http:503'], null]);
+});
+
+test("K101: httpbin uyumlu görünen (/get) ama başka yolu tanımayan test sunucusu da kullanılabilir", async (t) => {
+  const b = await judgeFarm(t, { judgeUrl: 'http://judge.example/get', serves: (u) => u.pathname === '/get', bad: range('31.21.0', 3), good: range('31.22.0', 20) });
+  await b.cmd('test', { filter: 'all' });
+  await b.advance(5 * MIN);
+  const st = await b.state();
+  assert.deepEqual([states(st, range('31.22.0', 20)), states(st, range('31.21.0', 3)), st.job], [['alive'], ['dead http:503'], null]);
+});
+
+test("K101: Firefox'ta böyle bir sınır yoktur: test beklemez, her proxy'nin sonucu yazılır", async (t) => {
+  const bad = range('31.21.0', 30);
+  const good = range('31.22.0', 30);
+  const b = await judgeFarm(t, { ...AZENV, bad, good, badFirst: true, firefox: true });
+  await b.cmd('test', { filter: 'all' });
+  await b.advance(15000);
+  const st = await b.state();
+  assert.deepEqual([states(st, good), states(st, bad), st.job], [['alive'], ['dead http:503'], null]);
+});
+
+test("K101: art arda 503 veren liste adresi: Chrome'un göndermediği istek \"bağlantı hatası\" diye gösterilmez", async (t) => {
+  const b = await mockBrowser(t, { local: local({ proxies: three(), sources: [PLAIN], settings: { ...QUIET, autoTestAfterDownload: false } }) });
+  b.net.on('lists.example', { status: 503, body: 'x' });
+  const errors = [];
+  for (let i = 0; i < 6; i++) {
+    await b.cmd('download', { ids: [PLAIN.id], test: false });
+    assert.ok(await b.until(() => b.requests.length + b.unsent.length > i, MIN));
+    await b.advance(400);
+    errors.push((await b.state()).sources.find((s) => s.id === PLAIN.id).error);
+  }
+  assert.ok(b.unsent.length > 0);
+  assert.deepEqual([...new Set(errors)].sort(), ['held', 'http:503']);
+});
+
+test('K101: Chrome test adresine istek göndermiyorken bağlı proxy hatalı sayılmaz, "ağ kesildi" de yazılmaz', async (t) => {
+  const good = range('31.22.0', 3);
+  const b = await judgeFarm(t, { ...AZENV, bad: range('31.21.0', 30), good, badFirst: true, settings: { concurrency: 40 } });
+  const id = `http://${good[0]}:8080`;
+  await b.cmd('test', { filter: 'all' });
+  await b.advance(MIN); // 30 tane 503: test adresi 15 dakika kapalı
+  await b.cmd('connect', { id });
+  await b.cmd('setAutoSwitch', { on: true });
+  const n = b.requests.length;
+  for (let i = 0; i < 3; i++) await b.fireAlarm('watch'), await b.advance(2 * MIN);
+  const st = await b.state();
+  assert.deepEqual([b.requests.slice(n).filter((q) => q.url.includes('judge.example')).length, b.unsent.length], [0, 0]);
+  assert.deepEqual([st.active.id, st.active.failed || null, by(st, id).status, count(logsOf(st), 'log.watchNetDown'), count(logsOf(st), 'log.watchFail')], [id, null, 'alive', 0, 0]);
+});
+
+// ---------------------------------------------------------------- K102: site testinde gönderilmeyen istekler
+
+// Test edilen site (AMZ) proxy'lerin çoğuna 503 verir, sonuncularda açılır; ikinci site (SLOW) her denemeyi 4 sn sürdürür.
+const AMZ = 'https://www.amazon.com/';
+const SLOW = 'https://discord.com/';
+const shop = async (t, { refuses = 14, opens = 6, sites: old, status = (i) => (i < refuses ? 503 : 200), slow = () => 4000, ...opts } = {}) => {
+  const hosts = range('31.23.0', refuses + opens);
+  const nth = (q) => hosts.indexOf(q.directive.replace(/^PROXY |:8080$/g, ''));
+  const b = await mockBrowser(t, { local: sites(hosts, { proxies: hosts.map((host, i) => px({ host, sslMs: 100 * (i + 1), ...(old && { sites: old }) })), settings: { geo: false, sslTest: false, siteTest: true, sites: [AMZ, SLOW] } }), ...opts });
+  const ids = hosts.map((h) => `http://${h}:8080`);
+  online(b, ...ids);
+  b.net.on('www.amazon.com', (q) => ({ status: status(nth(q)), body: 'x' }));
+  b.net.on('discord.com', (q) => ({ body: 'ok', delay: slow(nth(q)) }));
+  return { b, refused: ids.slice(0, refuses), opened: ids.slice(refuses) };
+};
+const siteStates = (st, ids, u) => [...new Set(ids.map((id) => { const r = by(st, id).sites?.[u]; return !r ? 'yok' : r.ok ? 'açıldı' : r.err; }))].sort();
+
+test('K102: Chrome 503 yanıtlarından sonra siteye istek göndermeyince site "açılmıyor" yazılmaz; alınamayan sonuç bildirilir', async (t) => {
+  const { b, refused, opened } = await shop(t);
+  await b.cmd('test', { filter: 'all' });
+  await b.advance(20 * MIN);
+  const st = await b.state();
+  assert.deepEqual([st.job, siteStates(st, refused, AMZ).filter((s) => s !== 'yok'), siteStates(st, opened, AMZ).filter((s) => !['yok', 'açıldı'].includes(s))], [null, ['http:503'], []]);
+  assert.deepEqual([siteStates(st, [...refused, ...opened], SLOW), b.unsent.length, count(logsOf(st), 'log.siteHeld')], [['açıldı'], 0, 1]);
+});
+
+test('K102: gönderilmeyen isteğin eski site sonucu yerinde kalır', async (t) => {
+  const { b, opened } = await shop(t, { sites: { [AMZ]: { ok: true, ms: 90 } } });
+  await b.cmd('test', { filter: 'all' });
+  await b.advance(20 * MIN);
+  assert.deepEqual(siteStates(await b.state(), opened, AMZ), ['açıldı']);
+});
+
+test('K102: çalışan yeniden başladıktan sonra da (sayfa açıkken Chrome sınırı sürer) gönderilmeyen istek "açılmıyor" yazılmaz', async (t) => {
+  const { b, opened } = await shop(t);
+  await b.openPort();
+  await b.cmd('test', { filter: 'all' });
+  assert.ok(await b.until(() => asked(b, AMZ).filter((q) => q.done).length >= 13, 5 * MIN)); // sınır artık 20 saniye
+  b.kill();
+  await b.cmd('test', { ids: opened });
+  await b.advance(15000);
+  assert.ok(b.unsent.length > 0);
+  assert.deepEqual(siteStates(await b.state(), opened, AMZ), ['yok']);
+  await b.advance(20 * MIN);
+  assert.equal((await b.state()).job, null);
+});
+
+test('K102: ilk turda gönderilemeyen istek, süre geçince ikinci turda yapılır ve sonucu yazılır', async (t) => {
+  // 9.-12. proxy'ler sınır sürerken sıraya gelir (ikinci site hemen yanıt verir); sonrakiler yavaştır, sınır o sırada biter.
+  const { b, opened } = await shop(t, { refuses: 8, opens: 12, status: (i) => (i < 8 ? 503 : i === 9 ? 403 : 200), slow: (i) => (i < 8 || i > 11 ? 4000 : 50) });
+  await b.cmd('test', { filter: 'all' });
+  assert.ok(await b.until(() => asked(b, SLOW).filter((q) => q.done).length >= 14, 5 * MIN));
+  assert.deepEqual(siteStates(await b.state(), opened.slice(0, 4), AMZ), ['yok']);
+  await b.advance(20 * MIN);
+  const st = await b.state();
+  assert.deepEqual([opened.map((id) => siteStates(st, [id], AMZ)[0]).join(' '), st.job], ['açıldı http:403' + ' açıldı'.repeat(10), null]);
+});
+
+test('K102: bağlandıktan sonraki site yoklamasında gönderilmeyen istek eski sonucu değiştirmez', async (t) => {
+  const { b, opened } = await shop(t, { sites: { [AMZ]: { ok: true, ms: 90 } } });
+  await b.cmd('test', { filter: 'all' });
+  assert.ok(await b.until(() => asked(b, AMZ).filter((q) => q.done).length >= 13, 5 * MIN)); // sınır artık 20 saniye
+  await b.cmd('stop');
+  await b.cmd('connect', { id: opened[0] });
+  await b.advance(15000);
+  const p = by(await b.state(), opened[0]);
+  assert.deepEqual([p.sites[AMZ], p.sites[SLOW].ok, asked(b, AMZ).filter((q) => q.t > b.now - 15000).length], [{ ok: true, ms: 90 }, true, 0]);
+});
+
+// ---------------------------------------------------------------- K103
+
+test('K103: test adresindeki "#" bölümü proxy işaretini gizlemez; proxy\'ler doğrudan bağlantıyla "çalışıyor" görünmez', async (t) => {
+  const b = await mockBrowser(t, { local: local({ realIp: null, proxies: [px({ host: '31.1.0.4', ...FRESH }), px({ host: '31.1.0.5', ...FRESH })], settings: { ...QUIET, sslTest: false, judgeUrl: 'http://judge.example/azenv.php?lang=en#top' } }) });
+  online(b, 'http://31.1.0.4:8080');
+  b.net.on('/ip', null);
+  b.net.on('ip-api.com', { status: 500, body: 'x' });
+  b.net.on('judge.example', (q) => ({ json: { origin: q.src, headers: {} } }));
+  await b.cmd('test', { filter: 'all' });
+  await b.advance(MIN);
+  const st = await b.state();
+  assert.deepEqual(st.proxies.map((p) => p.status).sort(), ['alive', 'dead']);
+  assert.deepEqual([...new Set(checks(b).map((q) => q.directive))].sort(), ['PROXY 31.1.0.4:8080', 'PROXY 31.1.0.5:8080']);
+});
+
+// ---------------------------------------------------------------- K104
+
+test('K104: Vikipedi\'nin kendi kesintisi (5xx) bağlantıyı hatalı göstermez ve adayları "yalnız HTTP" diye işaretlemez', async (t) => {
+  const b = await mockBrowser(t, { local: local({ proxies: three(), active: on(P1, { autoSwitch: true }) }) });
+  online(b, P2, P3); // bağlı P1 ölmüş
+  b.net.on('www.wikipedia.org', { status: 503, body: 'upstream connect error' });
+  await b.fireAlarm('watch');
+  await b.advance(MIN);
+  let st = await b.state();
+  assert.deepEqual([st.active.id, st.active.failed || null, by(st, P1).status, by(st, P2).ssl, by(st, P3).ssl], [P2, null, 'dead', true, true]);
+  // Art arda bağlanmalar: Chrome o siteye bir süre istek göndermez; bu da proxy hakkında bir şey söylemez.
+  for (const id of [P3, P2, P3, P2, P3]) assert.deepEqual([(await b.cmd('connect', { id })).ok, id], [true, id]);
+  assert.ok(b.unsent.length > 0);
+  // Sayfanın yerine gelen başka her yanıt yine başarısızlıktır: proxy sıradan bir siteyi açamıyor.
+  for (const answer of [{ status: 403, body: 'x' }, 'kısa']) {
+    b.net.on('www.wikipedia.org', answer);
+    await b.advance(20 * MIN);
+    st = await b.cmd('connect', { id: P2 });
+    assert.deepEqual([st.ok, st.error], [false, 'invalid']);
+  }
 });

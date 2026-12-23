@@ -5,7 +5,7 @@ rarely shows up as a crash. It shows up as a request that quietly leaves from th
 password that reaches the wrong server, or a list that calls dead proxies alive.
 
 This file records the rules the code keeps, why each one exists and which tests enforce it. It was
-written after the code audit of version 1.2.7; the findings (K1 to K100) are listed at the end.
+written after the code audit of version 1.2.7; the findings (K1 to K104) are listed at the end.
 [DEVELOPMENT.md](DEVELOPMENT.md) explains how things work; this file says what must not break.
 
 **Read it before changing anything under `extension/`, `tools/` or `.github/`.**
@@ -171,7 +171,9 @@ ignored and deleted at start-up. Guards: `pac` K2; `bg` K2, K43.
 
 **M2. A marker authorises one thing for one minute.** It expires after 60 s (`MARKER_TTL`) and is
 refused when it claims to be valid more than 10 minutes ahead. A `__pxd` marker is bound to the host
-it was made for. When a URL holds several, only the last one counts. Guard: `pac` K2.
+it was made for. When a URL holds several, only the last one counts. A PAC never sees what follows
+a `#`: `judgeAddress` leaves that part of the test address out, a marker behind it would be lost and
+every check would go direct. Guards: `pac` K2, `bg` K103.
 
 **M3. An invalid marker changes nothing.** A missing, broken, expired or forged marker is ignored
 and the request is routed like any other. Sending it to the black hole would let pages detect the
@@ -269,12 +271,29 @@ comparing with `undefined`. Guard: `bg` K18.
 **T7. A stopped download changes nothing it did not finish.** A source keeps its last result unless
 every one of its lists was fetched, and a fetch cut short by Stop is not a failure. Guard: `bg` K61.
 
+**T8. A request the browser did not send is no result.** After the third answer 500, 503 or 509
+from an address (the URL without its query) Chromium stops sending the extension's requests to it: for
+0.7 seconds, then 1.4 times longer with every further one, up to 15 minutes. JavaScript only sees
+the error of a failed connection. The proxies under test give such answers themselves, so a few of
+them had most working proxies marked dead without a single request.
+- Every check asks the judge at an address of its own where the server has one (`judgeAddress`:
+  `/anything/<random>` instead of `/get`). The default judge has; `firstProbe` finds out about another.
+- `lib/throttle.js` keeps Chromium's count and `request` feeds it with every answer, so all requests of
+  the background go through `request` or `fetchText`, never through `fetch` alone.
+- `waitTurn` waits until an address is open again, up to a limit; beyond it the result is `held`: not
+  written, and no evidence (T1). It runs before the marker is made, which lives only a minute (M2).
+- The site test drops a `held` answer: the earlier result stays, the second round asks again (those
+  without a result first), and what is still missing is logged.
+
+Guards: `bg` K101, K102, `tests/logic.test.mjs` K101.
+
 ### Connection and watchdog
 
 **C1. "Connected" means verified through the route.** `verifyRoute` reads the exit IP over HTTPS,
-opens an ordinary site, and fails with `direct` when the exit IP is the real one. Control of the
+opens an ordinary site, and fails with `direct` when the exit IP is the real one. A 5xx answer of that
+site is its own outage: it came over HTTPS, so the proxy did carry it. Control of the
 setting must have been ours without a break from the moment the route was installed until the
-result is stored, the location lookup included (`heldSince`). Guards: `bg` K16, K31, K57.
+result is stored, the location lookup included (`heldSince`). Guards: `bg` K16, K31, K57, K104.
 
 **C2. A watchdog result applies only to the connection it checked.** After every `await`,
 `watchActive` confirms that the same connection is still current (`same()`: `connectSeq`, enabled,
@@ -486,6 +505,7 @@ denetimi…").
 - Can a request or a wait start after Stop or after the job ended? Pass `job` to `fetchText` and
   wait with `pause` (T5).
 - Does a new request carry a marker made immediately before it is sent (M2)?
+- Is the same address asked for many proxies? Then Chromium may not send the request at all (T8).
 
 **`connect`, `watchActive`, `setEnabled`**
 - After each `await`: is this still the connection that was being checked, and was control of the
@@ -649,6 +669,10 @@ denetimi…").
 | K98 | A device without password sync replaced the copy that carried passwords and list addresses: a device that connected later never got them | `tests/background-sync.test.mjs` K98, `tests/sync.test.mjs` K98 |
 | K99 | A worker that stopped during a merge kept the new stamps without the values, or a change without its "to be sent" mark: the change was lost on that device, or never sent | `tests/background-sync.test.mjs` K99 |
 | K100 | An open page got what sync had brought only after it was saved: switching a source in that moment deleted the custom source that had just arrived, on every device | `tests/background-sync.test.mjs` K100 |
+| K101 | After three proxies had answered 500/503 themselves, Chrome held back the checks of the others: in a list with 80 such proxies, 230 of 300 working ones were marked dead without having been asked | `bg` K101, `tests/logic.test.mjs` K101 |
+| K102 | The site test recorded "does not open" for requests Chrome had not sent, after the site had answered other proxies with 503 | `bg` K102 |
+| K103 | A `#` in the test address hid the marker from the PAC: the checks went direct, so every proxy looked the same, dead ones included | `bg` K103 |
+| K104 | While Wikipedia itself was down, connecting failed, and auto-switch marked working proxies as HTTP-only | `bg` K104 |
 
 ## Known limits
 
@@ -666,6 +690,15 @@ trade-off.
   the proxy off gets a new version when the browser restarts. The waiting itself was checked in
   Firefox with a temporary add-on and a simulated update event; the update of a signed build from
   the store was not, because a temporary add-on cannot receive one.
+- **Chrome, Edge and Opera: replacing the extension while a proxy is connected** lets the requests of
+  some ten milliseconds out directly: the browser removes the extension's proxy setting and applies it
+  again. Seen when the extension is reloaded (one to three requests of a page that sends them without
+  a pause); an update by the store replaces the extension in the same way, but was not observed.
+  Unlike Firefox, Chromium installs an update as soon as the worker is idle and offers no way to
+  postpone it. A worker that merely stops leaves the setting in place.
+- **A site that answers 500 or 503 to most proxies gets few results on Chromium** (T8): the browser
+  sends only so many requests. The same holds for a test address of the user's own that is not
+  httpbin compatible.
 - **A dead connected proxy cannot be told from an outage** when the direct path is blocked and no
   other working proxy exists. In the same situation 400 results without proof stop a test.
 - **Checks already in flight when an outage starts** (at most the concurrency setting) can still

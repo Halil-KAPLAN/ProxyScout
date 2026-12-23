@@ -186,6 +186,7 @@ function createBrowser(opts) {
     apiDelay: {},
     badge: {},
     requests: [],
+    unsent: [],
     proxyLog: [],
     alarmLog: [],
     apiLog: [],
@@ -206,6 +207,7 @@ function createBrowser(opts) {
   let lastActivity = clock.now;
   let reqSeq = 0;
   const ports = new Set();
+  const backoff = new Map(); // adres → { n: 5xx sayacı, until } (bkz. doFetch)
   const hit = (map, label) => {
     for (const k of Object.keys(map)) if (label.startsWith(k)) return map[k];
   };
@@ -400,7 +402,7 @@ function createBrowser(opts) {
     const mandatory = !!p.value.pacScript.mandatory;
     try {
       if (p.pacBreak) throw new Error(p.pacBreak);
-      const seen = /^(https|wss):$/.test(u.protocol) ? `${u.protocol}//${u.host}/` : url;
+      const seen = /^(https|wss):$/.test(u.protocol) ? `${u.protocol}//${u.host}/` : url.replace(/#.*$/, '');
       const d = String(pacFn(p.value.pacScript.data)(seen, u.hostname.replace(/^\[|\]$/g, ''))).split(';')[0].trim();
       return { via: 'pac', directive: d, mandatory };
     } catch (e) {
@@ -545,6 +547,7 @@ function createBrowser(opts) {
     b.alive = false;
     clock.dropOwner('w' + b.gen);
     b.kills.push({ gen: b.gen, t: clock.now, reason });
+    if (!ports.size) backoff.clear(); // açık sayfa yoksa eklentinin süreci de biter
     for (const p of ports) p.open = false;
     ports.clear();
     ev = null;
@@ -739,7 +742,21 @@ function createBrowser(opts) {
     const i = (Array.isArray(v) ? v[0] : v) || { type: 'direct' }; // liste dönerse ilk öğe (yedekleme modellenmez)
     return i.type === 'direct' ? 'DIRECT' : `${i.type === 'http' || i.type === 'https' ? 'PROXY' : i.type === 'socks4' ? 'SOCKS' : 'SOCKS5'} ${i.host}:${i.port}`;
   };
+  // Chromium, eklentinin bir adrese (sorgusuz) isteklerini 500/503/509 yanıtlarından sonra bir süre hiç göndermez
+  // (extension_throttle_entry.cc, backoff_entry.cc); b.unsent: gönderilmeyen istekler.
+  const throttled = (url) => (backoff.get(url.replace(/[?#].*$/, '').toLowerCase())?.until || 0) > clock.now;
+  const answered = (url, status) => {
+    const key = url.replace(/[?#].*$/, '').toLowerCase();
+    const s = backoff.get(key) || { n: 0, until: 0 };
+    s.n = [500, 503, 509].includes(status) ? s.n + 1 : Math.max(0, s.n - 1);
+    if ([500, 503, 509].includes(status) && s.n > 2) s.until = Math.max(s.until, clock.now + Math.min(900000, 700 * 1.4 ** (s.n - 3) * (1 - 0.4 * Math.random())));
+    backoff.set(key, s);
+  };
   function doFetch(url, init, who) {
+    if (!who.page && !b.firefox && throttled(url)) {
+      b.unsent.push({ t: clock.now, url });
+      return new Promise((_, reject) => later(() => reject(init.signal?.aborted ? abortError() : new TypeError('Failed to fetch')), 1));
+    }
     const e = {
       t: clock.now, url, method: String(init.method || 'GET').toUpperCase(), headers: Object.fromEntries(new Headers(init.headers || {})),
       body: init.body == null ? null : typeof init.body === 'string' ? init.body : '[binary]',
@@ -777,6 +794,7 @@ function createBrowser(opts) {
           }
           const follow = p.redirect && !p.response && init.redirect !== 'manual';
           e.status = p.response ? p.response.status : follow ? (p.status ?? 302) : p.redirect ? 0 : (p.status ?? 200);
+          if (!who.page) answered(url, e.status);
           // İzlenen yönlendirmenin hedefi ayrı bir istektir: kendi rotasından geçer ve b.requests'e ayrıca yazılır.
           if (follow && init.redirect === 'error') return finish('neterror', () => reject(new TypeError('Failed to fetch')));
           if (follow) return finish('redirect', () => doFetch(new URL(p.redirect, url).href, init, who).then(resolve, reject));

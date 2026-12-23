@@ -11,12 +11,14 @@ const PAC = 'extension/lib/pac.js';
 const PARSE = 'extension/lib/parse.js';
 const SYNC = 'extension/lib/sync.js';
 const DRIVE = 'extension/lib/drive.js';
+const THROTTLE = 'extension/lib/throttle.js';
 const PLATFORM = 'extension/lib/platform.js';
 const SETTINGS = 'extension/lib/settings.js';
 const UI = 'extension/lib/ui.js';
 const MANIFEST = 'extension/manifest.json';
 const RELEASE = '.github/workflows/release.yml';
 const PUBLISH = 'tools/publish.mjs';
+const T_LOGIC = 'tests/logic.test.mjs';
 const T_BG = 'tests/background.test.mjs';
 const T_BGS = 'tests/background-sync.test.mjs';
 const T_WORLD = 'tests/sync-world.test.mjs';
@@ -93,7 +95,7 @@ export const MUTANTS = [
   ['K14-evidence-window', BG, 'if (okAt > since) return true;', 'if (Date.now() - okAt < 5000) return true;', T_BG, 'K14'],
   ['K14-verdict-lifted', BG, NEG, 'if (Date.now() - badAt < 10000) return false;', T_BG, 'K14'],
   ['K14-verdict-kept', BG, NEG, '', T_BG, 'K14'],
-  ['K14-unsure-max', BG, "if (++run >= UNSURE_MAX) abortJob(job, 'log.judgeLost', { judge });", '', T_BG, 'K14'],
+  ["K14-unsure-max", BG, "if (++run >= UNSURE_MAX) abortJob(job, r.error === 'held' ? why : 'log.judgeLost', { judge, n: unsure });", "", T_BG, "K14"],
   ['K14-unsure-https', BG, ' && !(await net.up(wasOk ? Date.now() : t0))) {', ' && false) {', T_BG, 'K14'],
   ['K14-unsure-sites', BG, 'if (Object.values(sites).every((x) => !x.ok) && !(await net.up(Date.now()))) {', 'if (false) {', T_BG, 'K14'],
 
@@ -311,7 +313,7 @@ export const MUTANTS = [
   ["K89-route", BG, "return routeRev !== rev || !heldSince(epoch);", "return !heldSince(epoch);", T_BG, "K89: bağlandıktan hemen sonra başlatılan"],
   ["K89-control", BG, "return routeRev !== rev || !heldSince(epoch);", "return routeRev !== rev;", T_BG, "K89: bağlandıktan sonraki site yoklaması"],
   ["K89-proxied", BG, "  const urls = all.filter((u) => findProxy(routeCfg, u, siteHostname(u)) === directiveFor(p));\n", "  const urls = all;\n", T_BG, "K89: bağlandıktan sonra yalnızca"],
-  ["K89-kept", BG, "{ sites: { ...keptSites(p, all.filter((u) => !urls.includes(u))), ...sites }, sitesTs: Date.now() }", "{ sites, sitesTs: Date.now() }", T_BG, "K89: bağlandıktan sonra yalnızca"],
+  ["K89-kept", BG, "{ sites: { ...keptSites(p, all), ...sites }, sitesTs: Date.now() }", "{ sites, sitesTs: Date.now() }", T_BG, "K89: bağlandıktan sonra yalnızca"],
   ["K89-evidence", BG, "  if (!opened && !probe.cancelled && !(await judgeAnswers(pickBest(new Set([p.id]))))) return;\n", "", T_BG, "K89: bağlandıktan hemen sonra ağ"],
   ["K90-abort", BG, "    for (const c of following) c.abort(); // yönlendirme bağlıyken izlenmez (bkz. downloadSources)\n", "", T_BG, "K90: indirme sürerken"],
   ["K90-again", BG, "          if (!group || seq === connectSeq) throw e;\n          return get();\n", "          throw e;\n", T_BG, "K90: indirme sürerken"],
@@ -351,6 +353,34 @@ export const MUTANTS = [
   ["K99-sources", BG, "{ user: true });\n    markDue();\n    const err = await trySave('sources', 'sync');\n", "{ user: true });\n    const err = await trySave('sources', 'sync');\n    if (markDue()) trySave('sync');\n", T_BGS, "K99: değişiklik ("],
   ["K99-job", BG, "      if (rowsRev !== rev) scheduleSyncPush(); // kayıttan önce: arada sonlanan çalışan sonuçları göndermeyi unutmasın\n      scheduleSave();\n      await saveNow();\n", "      scheduleSave();\n      await saveNow();\n      if (rowsRev !== rev) scheduleSyncPush();\n", T_BGS, "K99: biten testin"],
   ["K100-page-first", BG, "  if (rows.length || r.settings || r.sources) {\n    log('ok', 'log.syncPulled'", "  await saved;\n  if (rows.length || r.settings || r.sources) {\n    log('ok', 'log.syncPulled'", T_BGS, "K100"],
+  ["K101-own-path", BG, "const path = own ? u.pathname.replace(/\\/get$/, '/anything/' + rnd()) : u.pathname;", "const path = u.pathname;", T_BG, "K101: 503 yanıtı veren proxy'ler"],
+  ["K101-learn", BG, "  if (own) ownPaths.add(judge);\n", "", T_BG, "K101: 503 yanıtı veren proxy'ler"],
+  ["K101-learn-blind", BG, "if (own) ownPaths.add(judge);", "if (learn) ownPaths.add(judge);", T_BG, "K101: httpbin uyumlu görünen"],
+  ["K101-turn", BG, "waitTurn(judgeAddress(''), 60000, job)", "waitTurn(judgeAddress(''), 0, job)", T_BG, "K101: 503 yanıtı veren proxy'ler"],
+  ["K101-mirror", BG, "    if (!IS_FIREFOX) throttle.answered(url, res.status, performance.now());\n", "", T_BG, "K101: 503 yanıtı veren proxy'ler"],
+  ["K101-firefox", BG, "if (!IS_FIREFOX) throttle.answered", "throttle.answered", T_BG, "K101: Firefox'ta"],
+  ["K101-unsure", BG, ", ...(error === 'held' && { unsure: true }) };", " };", T_BG, "K101: gönderilmeyen deneme"],
+  ["K101-why", BG, "      if (r.error === 'held') why = 'log.judgeHeld';\n", "", T_BG, "K101: test adresi uzun süre"],
+  ["K101-watch", BG, "if (noNet) return void (r.error === 'held' || netLost());", "if (noNet) return netLost();", T_BG, "K101: Chrome test adresine"],
+  ["K101-code", BG, "throw e?.name !== 'AbortError' && throttle.until(url) > t0 ? held() : e;", "throw e;", T_BG, "K101: art arda 503 veren liste"],
+  ["K101-count-longest", THROTTLE, "until = Math.max(until, now + Math.min(LONGEST,", "until = Math.max(now, now + Math.min(LONGEST,", T_LOGIC, "K101"],
+  ["K101-count-key", THROTTLE, ".replace(/[?#].*$/, '').toLowerCase()", ".replace(/[?#].*$/, '')", T_LOGIC, "K101"],
+  ["K101-count-oldest", THROTTLE, "    this.#seen.delete(k); // en son görülen sona geçer\n", "", T_LOGIC, "K101"],
+  ["K101-count-max", THROTTLE, "    if (this.#seen.size > MAX) this.#seen.delete(this.#seen.keys().next().value);\n", "", T_LOGIC, "K101"],
+  ["K102-no-result", BG, ".filter(([, r]) => r.err !== 'held')", "", T_BG, "K102: Chrome 503"],
+  ["K102-retry", BG, "const siteFailed = (r) => !r.ok && r.err !== 'cancelled' && r.err !== 'held';", "const siteFailed = (r) => !r.ok && r.err !== 'cancelled';", T_BG, "K102: Chrome 503"],
+  ["K102-instant", BG, "err === 'connect' && !IS_FIREFOX && performance.now() - t0 < 5 ? 'held' : err", "err", T_BG, "K102: çalışan yeniden"],
+  ["K102-patience", BG, "const SITE_PATIENCE = 5000;", "const SITE_PATIENCE = 0;", T_BG, "K102: ilk turda"],
+  ["K102-kept", BG, "keptSites(p, [...skip, ...missing])", "keptSites(p, skip)", T_BG, "K102: gönderilmeyen isteğin"],
+  ["K102-kept-connected", BG, "{ sites: { ...keptSites(p, all), ...sites }, sitesTs: Date.now() }", "{ sites: { ...keptSites(p, all.filter((u) => !urls.includes(u))), ...sites }, sitesTs: Date.now() }", T_BG, "K102: bağlandıktan sonraki"],
+  ["K102-second-round", BG, "urls.filter((u) => missing.has(u) || !p.sites[u].ok)", "urls.filter((u) => p.sites[u] && !p.sites[u].ok)", T_BG, "K102: ilk turda"],
+  ["K102-missing-first", BG, ".filter((x) => open(x).length).sort((a, b) => b[1].size - a[1].size)", ".filter((x) => open(x).length)", T_BG, "K102: ilk turda"],
+  ["K102-missing-answer", BG, "r.ok || (missing.has(u) && /^http:/.test(r.err))", "r.ok", T_BG, "K102: ilk turda"],
+  ["K102-log", BG, "    if (left.length && !job.cancelled) log(", "    if (false) log(", T_BG, "K102: Chrome 503"],
+  ["K103-fragment", BG, "return `${u.origin}${path}${u.search ? u.search + '&' : '?'}", "return `${u.origin}${path}${u.search ? u.search + u.hash + '&' : '?'}", T_BG, "K103"],
+  ["K104-site-down", BG, "if (res.status < 500 && (!res.ok || text.length < 5000)) throw", "if (!res.ok || text.length < 5000) throw", T_BG, "K104"],
+  ["K104-site-held", BG, "        if (e?.message !== 'held') throw e;\n", "        throw e;\n", T_BG, "K104"],
+  ["K104-any-answer", BG, "if (res.status < 500 && (!res.ok || text.length < 5000)) throw", "if (res.status < 100) throw", T_BG, "K104"],
 
   // Korumaların koruması: silinen ya da listeden düşen test, yeri değişen korunan satır fark edilmelidir.
   ['GUARD-test-renamed', T_PAC, "test('K44: tarayıcının IPv4 diye okuyup", "test('tarayıcının IPv4 diye okuyup", T_SEC, 'SECURITY.md: gösterilen her koruma testi vardır'],
