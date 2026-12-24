@@ -86,7 +86,7 @@ export const operaManifest = (m) => ({ ...m, short_name: OPERA_SHORT_NAME });
 
 // MV3 manifestinden Firefox (MV2) manifesti üretir.
 export function firefoxManifest(m) {
-  const permissions = m.permissions.filter((p) => p !== 'webRequestAuthProvider');
+  const permissions = m.permissions.filter((p) => !['webRequestAuthProvider', 'declarativeNetRequestWithHostAccess'].includes(p));
   permissions.splice(permissions.indexOf('webRequest') + 1, 0, 'webRequestBlocking');
   const out = {
     manifest_version: 2,

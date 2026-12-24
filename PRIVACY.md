@@ -42,12 +42,14 @@ listedeki bir siteye giden kendi istekleriniz de test edilen proxy üzerinden ge
 yalnızca eklentinin kendi istekleri geçer. Ayrıntı: README → Sınırlamalar.
 
 **Windows oturumu isteyen proxy'ler:** Bir proxy, kullanıcı adı ve şifre yerine Windows oturumunuzu
-(NTLM ya da Negotiate) isteyebilir. Windows'ta Chrome, Edge ve Opera buna size sormadan kendiliğinden
-yanıt verir: proxy, Windows hesap adınızı ve şifrenizden hesaplanan bir yanıt alır (şifrenin kendisini
-değil; zayıf bir şifre bu yanıttan tahmin edilebilir). Bu, böyle bir proxy test edilirken de olabilir
-ve eklenti bunu bu tarayıcılarda engelleyemez; nasıl kapatılacağı README → Sınırlamalar'da yazar.
-Firefox'ta eklenti bu yanıtı testlerde ve sayfalarda keser; bağlı olduğunuz proxy onu Firefox'un kendi
-yaptığı bir istekten yine de alabilir (bunu kapatan ayarlar da aynı yerde yazar).
+(NTLM ya da Negotiate) isteyebilir. Windows'ta tarayıcılar buna size sormadan kendiliğinden yanıt
+verir: proxy, Windows hesap adınızı ve şifrenizden hesaplanan bir yanıt alır (şifrenin kendisini değil;
+zayıf bir şifre bu yanıttan tahmin edilebilir). Eklenti bu yanıtı testlerde ve sayfalarda engeller:
+Firefox'ta kendisi keser; Chrome, Edge ve Opera'da (Chromium 128 ve sonrası) yalnızca proxy açıkken ya da test
+sürerken var olan bir tarayıcı kuralıyla engeller. Kural yalnızca proxy'nin yanıt başlığına bakar;
+eklenti hangi siteleri açtığınızı bu yolla öğrenmez. Bağlı olduğunuz proxy bu yanıtı yine de tarayıcının
+ya da başka bir eklentinin kendi yaptığı bir istekten alabilir; bunu tümüyle kapatan ayarlar README →
+Sınırlamalar'da yazar.
 
 **WebRTC koruması (isteğe bağlı):** Siz açana kadar kapalıdır; kapalıyken siteler, bağlı olsanız bile
 WebRTC ile gerçek IP'nizi görebilir (bağlıyken popup ve yönetici bunu hatırlatır). Açarsanız eklenti
@@ -141,13 +143,14 @@ a listed site that was not open in a tab when the test started can also pass thr
 tested; in Firefox only the extension's own requests do. Details: README → Limitations.
 
 **Proxies that ask for a Windows sign-in:** instead of a user name and password, a proxy can ask
-for your Windows sign-in (NTLM or Negotiate). On Windows, Chrome, Edge and Opera answer by
-themselves, without asking you: the proxy receives your Windows account name and an answer
-computed from your password (not the password itself; a weak one can be guessed from it). This can
-also happen while such a proxy is being tested, and the extension cannot prevent it in these
-browsers; README → Limitations says how to switch it off. In Firefox the extension stops that answer
-in tests and on pages; the proxy you are connected to can still get it from a request Firefox makes for
-itself (the settings that switch that off are in the same place).
+for your Windows sign-in (NTLM or Negotiate). On Windows, browsers answer by themselves, without
+asking you: the proxy receives your Windows account name and an answer computed from your password
+(not the password itself; a weak one can be guessed from it). The extension prevents that answer in
+tests and on pages: in Firefox it cancels it; in Chrome, Edge and Opera (from Chromium 128 on) it uses a browser
+rule that exists only while a proxy is on or a test runs. The rule looks only at the header of the
+proxy's answer; the extension does not learn from it which sites you open. The proxy you are connected
+to can still get that answer from a request the browser or another extension makes for itself; README →
+Limitations names the settings that switch it off completely.
 
 **WebRTC protection (optional):** It is off until you turn it on; while it is off, websites can see your
 real IP through WebRTC even while you are connected (the popup and the manager then remind you). If

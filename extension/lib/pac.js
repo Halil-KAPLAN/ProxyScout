@@ -175,6 +175,7 @@ function pxDecide(cfg, url, host, now) {
   }
   if (pxInList(host, cfg.bypass, false)) return 'DIRECT';
   if (cfg.only && cfg.only.length && !pxInList(host, cfg.only, true)) return 'DIRECT';
+  if (cfg.hold && !(url.substring(0, 8) === 'https://' && pxInList(host, cfg.hold, false))) return 'PROXY 0.0.0.0:9';
   return act;
 }
 
@@ -340,7 +341,7 @@ function cleanDirective(d) {
 }
 
 function cleanConfig(cfg) {
-  const { token, active, bypass, hostMap, only, direct } = cfg || {};
+  const { token, active, hold, bypass, hostMap, only, direct } = cfg || {};
   const list = (a, fn) => (Array.isArray(a) ? a.map(fn).filter(Boolean) : []);
   const lower = (h) => String(h || '').toLowerCase();
   const map = {};
@@ -349,6 +350,7 @@ function cleanConfig(cfg) {
   return {
     token: typeof token === 'string' ? token : '',
     active: typeof active === 'string' && active ? cleanDirective(active) : null,
+    ...(Array.isArray(hold) && { hold: list(hold, lower) }), // bağlı proxy'ye yalnızca imzalı ad ve bu adresler (HTTPS) gider
     bypass: list(bypass, cleanBypassEntry),
     hostMap: map,
     only: sites.length ? sites : null,

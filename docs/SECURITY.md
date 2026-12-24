@@ -5,7 +5,7 @@ rarely shows up as a crash. It shows up as a request that quietly leaves from th
 password that reaches the wrong server, or a list that calls dead proxies alive.
 
 This file records the rules the code keeps, why each one exists and which tests enforce it. It was
-written after the code audit of version 1.2.7; the findings (K1 to K187) are listed at the end.
+written after the code audit of version 1.2.7; the findings (K1 to K192) are listed at the end.
 [DEVELOPMENT.md](DEVELOPMENT.md) explains how things work; this file says what must not break.
 
 **Read it before changing anything under `extension/`, `tools/` or `.github/`.**
@@ -275,14 +275,47 @@ weak password. One request through such a proxy is enough, so a test sends it to
 public list that asks. On Firefox `authLoop` cancels the answer of a proxy that is in the list, the
 proxy counts as refused (`auth`), and the requests Firefox makes for itself, which an add-on cannot
 cancel, go to the black hole while that proxy is connected (`signIn`). A proxy that is only in the
-browser's own settings (a company network) may ask. Chromium: see the known limits.
+browser's own settings (a company network) may ask.
+- **Chromium** lets no extension cancel an answer, so the browser itself does it: a dynamic
+  `declarativeNetRequest` rule (`lib/signin.js`) blocks every answer whose `Proxy-Authenticate` header
+  names one of the two. It is there exactly while our PAC script is in force and in our control: written
+  before the PAC, removed after it, never written while another extension or a policy holds the
+  setting, because a company's own proxy may ask. `applyRoute` therefore waits before it writes the PAC;
+  a call that was overtaken meanwhile (`applySeq`) writes nothing and answers with the newer one's result.
+- The rule needs Chromium 128. By its source, 122 to 127 accept a rule with a header condition and
+  ignore the condition, so that it would block every request; older ones refuse it. Never lower
+  `HEADER_RULES`, never move the rule to a static ruleset. All resource types are named: without them the
+  pages themselves (`main_frame`) are left out. A `redirect` rule instead of `block` does not stop the
+  sign-in (measured).
+- The rule does not see everything: requests of other extensions, of the Chrome Web Store and of the
+  browser itself pass it. So as soon as one of our own requests shows that the connected proxy asks
+  (`sawReply`, called by `request()` alone: never judge this from the result of a check, which may have
+  come from another of its requests), the connection is held (`hold` in its record): the PAC sends the
+  proxy only what the check needs, the signed names and, over HTTPS, the three ordinary addresses of the
+  verification (`VERIFY_HOSTS`). The rest goes to the black hole. The PAC and the record are saved, so
+  this also holds at the next start of the browser, before the extension runs. That a proxy asks is its
+  own word: it counts without the evidence T1 wants. It counts without the rule too (it could not be
+  written), but then only once the proxy refuses the sign-in: an answer 407 that Chrome satisfies by itself
+  is not reported to extensions (measured).
+- The hold ends only after a verification that asked all addresses of the checks, plain HTTP included, and
+  waited for each: none asked for the sign-in and at least one answered. It then ends also when the
+  verification fails for another reason. No answer at all proves nothing. An answer may come late: look
+  (`askedSince`) after the last `await`, never before it. A proxy that asks while auto-switch tries others
+  is remembered (`asks`) and comes back closed (`heldBack`).
+- The rule acts when the answer arrives, not when the request leaves, and the browser finishes a request
+  through the old proxy after the setting has changed (measured). So our own requests that are under way
+  are aborted before the rule goes (`routed`); an aborted one is no result. Until the browser has carried
+  out a new setting, every older one may still be in force (`inForce`).
+- A request the rule cut looks to `fetch()` like a failed connection; the reason follows a few ms later as
+  `webRequest` events. `request()` waits for it, and only the hosts of our checks are listened to: a
+  listener for all requests would keep the worker awake for ever.
 - A website can send such an answer as well (status 407 through a proxy that works). Taken for the
   proxy's, one page was enough to block all others. The proxy is marked only when the answer is certainly
   its own (`fromProxy`): an HTTPS request whose tunnel it refused, which the browser reports as not
   secure, or our own request to the test server. In every other case that one request is cut, and the
   connected proxy is checked a few seconds later.
 
-Guards: `bg` K128, K158.
+Guards: `bg` K128, K158, K188, K189, K190, K191, K192.
 
 ### Test results
 
@@ -787,6 +820,12 @@ denetimi…").
 
 ## Before you change…
 
+**`lib/signin.js`, `applyRoute`, `hearOwn`**
+- Is the rule written before the PAC and gone after it, on every way out: switched off during the
+  connecting, worker stopped between the two, control lost and given back (I9)?
+- Does a changed rule get a new `RULE_ID`? An installed rule is recognised by its number only.
+- Did you try it in Chrome **and** Edge, with a proxy that asks and with one that stops asking?
+
 **`lib/pac.js`, `applyProxy`, the Firefox listener**
 - Is the decision still made only in `pxDecide`? Does the new `px*` function follow R1?
 - Which path does a request take if this code throws, or if the browser cannot parse the result?
@@ -1017,7 +1056,7 @@ denetimi…").
 | K125 | The pages reloaded without end when the stored language was unknown or a new one could not be saved | `tests/i18n.test.mjs` K125 |
 | K126 | Country, city and exit address came from the plain-HTTP answer, which the proxy can write itself | `bg` K126 |
 | K127 | A public list could aim the test at thousands of ports of one address | `bg` K127 |
-| K128 | A proxy that asks for a Windows sign-in (NTLM, Negotiate) got the Windows account name and an answer computed from the password from the browser itself, during a test of a public list too. Stopped on Firefox, except for requests Firefox makes for itself; Chrome, Edge and Opera: see the known limits | `bg` K128 |
+| K128 | A proxy that asks for a Windows sign-in (NTLM, Negotiate) got the Windows account name and an answer computed from the password from the browser itself, during a test of a public list too. Stopped on Firefox, except for requests Firefox makes for itself; Chrome, Edge and Opera: K188 | `bg` K128 |
 | K129 | A proxy whose password stays on another device was tested without it, marked dead and, once synced, dead there as well; auto-switch picked it | `tests/background-sync.test.mjs` K129, `tests/sync.test.mjs` K129 |
 | K130 | The complete result of a test had the same time stamp as the half that was synced earlier, and was skipped as known | `tests/background-sync.test.mjs` K130, `tests/sync.test.mjs` K130 |
 | K131 | With password sync off, the rows of a deleted "My proxies" list were sent | `tests/background-sync.test.mjs` K131, `tests/sync.test.mjs` K131 |
@@ -1077,19 +1116,30 @@ denetimi…").
 | K185 | A connection to a proxy whose row did not fit on the disk switched itself off after some minutes: the pages went on with the real address | `bg` K185 |
 | K186 | A computer whose clock had been wrong for a while kept winning with its earlier choices after the clock was right again; of two choices made on a computer with a slow clock the first could come back | `tests/sync-world.test.mjs` K186, `tests/sync.test.mjs` K186 |
 | K187 | Three devices that use browser sync and Google Drive, one with a wrong clock, wrote to the accounts without end although nobody changed anything | `tests/sync-world.test.mjs` K187, `tests/sync.test.mjs` K187 |
+| K188 | Chrome, Edge and Opera sent the user's Windows sign-in to every tested or connected proxy that asked for one | `bg` K188 |
+| K189 | (guard for K188) A company's own proxy may ask for the Windows sign-in as soon as ProxyScout is off or not in control of the proxy setting | `bg` K189 |
+| K190 | (guard for K188) In a Chromium that does not know the header condition, or ignores it, the rule is not used: it would block every page | `bg` K190 |
+| K191 | A connected proxy that asks for the Windows sign-in still got it from requests the rule cannot see (other extensions, Edge itself), also at the start of the browser | `bg` K191 |
+| K192 | Switching off, or another extension taking the proxy setting, while a check was under way: the answer came after the protection had gone, and the browser sent the Windows sign-in | `bg` K192 |
 
 ## Known limits
 
 Accepted on purpose. Do not report them as new findings; do not "fix" one without discussing the
 trade-off.
 
-- **Chrome, Edge and Opera: a proxy that asks for a Windows sign-in gets it** (I9), from a computer that
-  runs Windows: the account name and an answer computed from the password. The browser does this by
-  itself, an extension without further permissions is neither asked nor told. A `declarativeNetRequest`
-  rule that blocks answers with `Proxy-Authenticate: NTLM` or `Negotiate` stops it (tried in Chrome,
-  from version 128), but needs a new permission, which is the owner's decision; Edge's own requests
-  are not covered by such a rule. Users can switch it off themselves: the browser policy `AuthSchemes`,
-  or in Windows the policy "Restrict NTLM: Outgoing NTLM traffic to remote servers".
+- **Chrome, Edge and Opera: the connected proxy can still get the Windows sign-in** (I9) from a request
+  the rule does not see (another extension, the Chrome Web Store, the browser itself), until one of our
+  checks has shown that it asks; one that asks only on such requests, or on everything but the addresses of
+  our checks, is never noticed. Not covered either are requests that are under way when ProxyScout is
+  switched off or loses the proxy setting (pages, list downloads, Google Drive sync: keeping the rule
+  longer would block a company's own proxy), the first moments after the browser starts (the saved PAC
+  script works a little earlier than the saved rule; measured in Chrome and Edge 159), and those after
+  another extension gives the proxy setting back: the browser uses our PAC again at once, the rule follows
+  a few ms later. Before Chromium 128 there is no rule at all. Users can switch the sign-in off themselves: the browser policy `AuthSchemes`,
+  or in Windows the policy "Restrict NTLM: Outgoing NTLM traffic to remote servers". A proxy that asks for
+  such a sign-in cannot be used through ProxyScout, the user's own included; nor can one that asks for a
+  password only but writes "NTLM" or "Negotiate" into its realm text (the pattern is wide on purpose: it
+  must not miss an unusual header).
 - **Firefox: the connected proxy can get the Windows sign-in from a request Firefox makes for itself**
   (tried in Firefox 160), until a test or a page has shown that it asks (I9); one that asks only on
   such requests is never noticed. Two settings in `about:config` switch it off (README → Limitations).

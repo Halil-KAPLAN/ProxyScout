@@ -154,16 +154,17 @@ To use your own Google client (for example in a fork), see
 - Free/public proxies are not trustworthy: they can see or modify unencrypted (`http://`) traffic.
   Do not use them for logins or sensitive tasks. HTTPS sites stay end-to-end encrypted.
 - Windows: a proxy can ask for your Windows sign-in (NTLM or Negotiate) instead of a user name and
-  password. Chrome, Edge and Opera answer that by themselves, without asking you: the proxy receives
-  your Windows account name and an answer computed from your password, from which a weak password can
-  be guessed. This can happen even while such a proxy is only being tested, and ProxyScout cannot
-  prevent it in these browsers. The browser policy `AuthSchemes`, set to `basic,digest`, switches it
-  off ([Chrome](https://chromeenterprise.google/policies/auth-schemes/),
+  password. Browsers answer that by themselves, without asking you: the proxy receives your Windows
+  account name and an answer computed from your password, from which a weak password can be guessed.
+  ProxyScout prevents that answer in tests and on pages (Chrome, Edge and Opera: from Chromium 128 on),
+  so a proxy that asks for a Windows sign-in, a company's included, does not work through ProxyScout;
+  while ProxyScout is off, your company's proxy works as usual. The proxy you are connected to can still
+  get the answer from a request the browser or another extension makes for itself, such as the search for
+  updates, until ProxyScout notices that it asks. To switch that off too: in Chrome and Edge set the
+  browser policy `AuthSchemes` to `basic,digest`
+  ([Chrome](https://chromeenterprise.google/policies/auth-schemes/),
   [Edge](https://learn.microsoft.com/deployedge/microsoft-edge-browser-policies/authschemes)); company
-  sites and proxies that rely on the Windows sign-in then stop working in that browser. In Firefox
-  ProxyScout stops the answer in tests and on pages, so a proxy that asks for a Windows sign-in does
-  not work there. The proxy you are connected to can still get it from a request Firefox makes for
-  itself, such as its search for updates: to switch that off too, set
+  sites and proxies that rely on the Windows sign-in then stop working in that browser. In Firefox set
   `network.automatic-ntlm-auth.allow-proxies` and `network.negotiate-auth.allow-proxies` to `false` in
   `about:config` (a company proxy that relies on the Windows sign-in then stops working in that Firefox).
 - Private windows are not routed through the proxy unless you allow the extension there: **Allow in

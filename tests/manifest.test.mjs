@@ -88,7 +88,7 @@ test('K6: eklenti sayfaları politikaya uyar: satır içi betik, olay özniteli�
 // Listeler bugünkü hâliyle sabitlenir: yeni bir izin kullanıcıya yeni bir uyarı, mağazalara yeni bir inceleme
 // demektir ve bilinçli bir karar olmalıdır (gerekçesi store/LISTING.md → İzin gerekçeleri'ne yazılır).
 test('İzin listeleri değişmedi (Chrome/Edge/Opera ve Firefox)', () => {
-  assert.deepEqual(src.permissions, ['proxy', 'storage', 'unlimitedStorage', 'alarms', 'webRequest', 'webRequestAuthProvider', 'identity']);
+  assert.deepEqual(src.permissions, ['proxy', 'storage', 'unlimitedStorage', 'alarms', 'webRequest', 'webRequestAuthProvider', 'declarativeNetRequestWithHostAccess', 'identity']);
   assert.deepEqual(src.optional_permissions, ['privacy']);
   assert.deepEqual(src.host_permissions, ['<all_urls>']);
   const op = operaManifest(src);

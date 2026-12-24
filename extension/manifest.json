@@ -15,6 +15,7 @@
     "alarms",
     "webRequest",
     "webRequestAuthProvider",
+    "declarativeNetRequestWithHostAccess",
     "identity"
   ],
   "optional_permissions": [

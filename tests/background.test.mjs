@@ -1816,19 +1816,24 @@ test('K57: bağlanma, konum sorgusu sürerken kaybedilen denetimi de görür (ya
 });
 
 test('K57: denetim kontrol sırasında gidip geldiyse sonuç sayılmaz; rota hemen yeniden doğrulanır', async (t) => {
-  const b = await mockBrowser(t, { local: local({ proxies: three(), active: on(P1) }) });
-  b.net.proxies['9.9.9.9:3128'] = {};
-  b.net.proxies['31.1.0.1:8080'] = { delay: 3000 };
-  await b.fireAlarm('watch');
-  await b.advance(500);
-  b.otherExtension(VPN);
-  await b.advance(500);
-  b.otherExtension(null); // düz kontrol hâlâ yolda
-  await b.advance(1500);
-  assert.equal((await b.state()).active.failed, 'control'); // dinleyicinin işareti, süren kontrol yüzünden kalkmadı
-  await b.advance(30000); // sıradaki alarmı beklemeden
-  const st = await b.state();
-  assert.deepEqual([st.active.failed ?? null, b.badge.icon, checks(b, VERIFY).length > 0], [null, 'icons/on16.png', true]);
+  // Yolda olan: proxy'den geçen istek (denetim gidince kesilir) ya da kanıt için doğrudan sorulan test sunucusu.
+  for (const way of ['proxy', 'DIRECT']) {
+    const b = await mockBrowser(t, { local: local({ proxies: three(), active: on(P1) }) });
+    b.net.proxies['9.9.9.9:3128'] = {};
+    b.net.proxies['31.1.0.1:8080'] = way === 'proxy' ? { delay: 3000 } : { failNext: 1 };
+    b.net.on((url, u) => isJudge(u), (q) => (way === q.directive ? { json: { origin: REAL_IP, headers: {} }, delay: 3000 } : null));
+    await b.fireAlarm('watch');
+    await b.advance(500);
+    b.otherExtension(VPN);
+    await b.advance(500);
+    b.otherExtension(null); // düz kontrol hâlâ yolda
+    await b.advance(1500);
+    assert.equal((await b.state()).active.failed, 'control'); // dinleyicinin işareti, süren kontrol yüzünden kalkmadı
+    await b.advance(30000); // sıradaki alarmı beklemeden
+    const st = await b.state();
+    assert.deepEqual([st.active.failed ?? null, b.badge.icon, checks(b, VERIFY).length > 0], [null, 'icons/on16.png', true]);
+    await b.close();
+  }
 });
 
 // ---------------------------------------------------------------- K58
@@ -2533,17 +2538,23 @@ test('K84: kapatma, kaydının yazılmasını beklemeden yürürlüğe girer: "k
 // ---------------------------------------------------------------- K85
 
 test('K85: bağlanırken bir an başka eklentiye geçen denetim geri gelmişse rota hemen yeniden doğrulanır (sıradaki yoklama beklenmez)', async (t) => {
-  const b = await mockBrowser(t, { local: local({ proxies: three(), settings: { ...QUIET, watchMinutes: 60 } }) });
-  b.net.proxies['9.9.9.9:3128'] = {};
-  b.net.proxies['31.1.0.1:8080'] = { delay: 3000 };
-  let reply;
-  b.send({ cmd: 'connect', id: P1 }).then((r) => (reply = r));
-  await b.advance(500);
-  b.otherExtension(VPN);
-  await b.advance(500);
-  b.otherExtension(null);
-  await b.advance(30000);
-  assert.deepEqual([reply.data.error, (await b.state()).active.failed, b.badge.icon], ['control', null, 'icons/on16.png']);
+  // Yolda olan: proxy'den geçen doğrulama (denetim gidince kesilir) ya da doğrudan sorulan konum.
+  for (const slow of ['doğrulama', 'konum']) {
+    const b = await mockBrowser(t, { local: local({ proxies: [px({ host: '31.1.0.1', city: undefined })], settings: { ...QUIET, watchMinutes: 60 } }) });
+    b.net.proxies['9.9.9.9:3128'] = {};
+    b.net.proxies['31.1.0.1:8080'] = slow === 'doğrulama' ? { delay: 3000 } : {};
+    b.net.on('ip-api.com', () => ({ delay: slow === 'konum' ? 5000 : 0, json: { status: 'success', country: 'Germany', countryCode: 'DE', city: 'Berlin', isp: 'x', query: '31.1.0.1' } }));
+    let reply;
+    b.send({ cmd: 'connect', id: P1 }).then((r) => (reply = r));
+    if (slow === 'konum') assert.ok(await b.until(() => b.requests.some((q) => /ip-api\.com\/json/.test(q.url)), 30000));
+    await b.advance(500);
+    b.otherExtension(VPN);
+    await b.advance(500);
+    b.otherExtension(null);
+    await b.advance(30000);
+    assert.deepEqual([reply.data.error, (await b.state()).active.failed, b.badge.icon], ['control', null, 'icons/on16.png'], slow);
+    await b.close();
+  }
 });
 
 test('K85: iş sürerken gidip gelen denetimin işareti, iş bitince hemen yeniden doğrulanır (sıradaki yoklama beklenmez)', async (t) => {
@@ -2911,13 +2922,13 @@ test('K101: Chrome test adresine istek göndermiyorken bağlı proxy hatalı say
 // Test edilen site (AMZ) proxy'lerin çoğuna 503 verir, sonuncularda açılır; ikinci site (SLOW) her denemeyi 4 sn sürdürür.
 const AMZ = 'https://www.amazon.com/';
 const SLOW = 'https://discord.com/';
-const shop = async (t, { refuses = 14, opens = 6, sites: old, status = (i) => (i < refuses ? 503 : 200), slow = () => 4000, ...opts } = {}) => {
+const shop = async (t, { refuses = 14, opens = 6, sites: old, status = (i) => (i < refuses ? 503 : 200), slow = () => 4000, site = AMZ, ...opts } = {}) => {
   const hosts = range('31.23.0', refuses + opens);
   const nth = (q) => hosts.indexOf(q.directive.replace(/^PROXY |:8080$/g, ''));
-  const b = await mockBrowser(t, { local: sites(hosts, { proxies: hosts.map((host, i) => px({ host, sslMs: 100 * (i + 1), ...(old && { sites: old }) })), settings: { geo: false, sslTest: false, siteTest: true, sites: [AMZ, SLOW] } }), ...opts });
+  const b = await mockBrowser(t, { local: sites(hosts, { proxies: hosts.map((host, i) => px({ host, sslMs: 100 * (i + 1), ...(old && { sites: old }) })), settings: { geo: false, sslTest: false, siteTest: true, sites: [site, SLOW] } }), ...opts });
   const ids = hosts.map((h) => `http://${h}:8080`);
   online(b, ...ids);
-  b.net.on('www.amazon.com', (q) => ({ status: status(nth(q)), body: 'x' }));
+  b.net.on(new URL(site).hostname, (q) => ({ status: status(nth(q)), body: 'x' }));
   b.net.on('discord.com', (q) => ({ body: 'ok', delay: slow(nth(q)) }));
   return { b, refused: ids.slice(0, refuses), opened: ids.slice(refuses) };
 };
@@ -2951,6 +2962,18 @@ test('K102: çalışan yeniden başladıktan sonra da (sayfa açıkken Chrome s�
   assert.deepEqual(siteStates(await b.state(), opened, AMZ), ['yok']);
   await b.advance(20 * MIN);
   assert.equal((await b.state()).job, null);
+});
+
+test('K102: gönderilmeyen istek, adresi bağlantı denetiminde de kullanılan bir sitede de "açılmıyor" yazılmaz', async (t) => {
+  const { b, opened } = await shop(t, { site: 'https://www.wikipedia.org/' });
+  await b.openPort();
+  await b.cmd('test', { filter: 'all' });
+  assert.ok(await b.until(() => asked(b, 'https://www.wikipedia.org/').filter((q) => q.done).length >= 13, 5 * MIN));
+  b.kill();
+  await b.cmd('test', { ids: opened });
+  await b.advance(15000);
+  assert.ok(b.unsent.length > 0);
+  assert.deepEqual(siteStates(await b.state(), opened, 'https://www.wikipedia.org/'), ['yok']);
 });
 
 test('K102: ilk turda gönderilemeyen istek, süre geçince ikinci turda yapılır ve sonucu yazılır', async (t) => {
@@ -4775,4 +4798,457 @@ test('K182: bağlantıların kapanmasını bekleyen test Durdur ile hemen biter'
   await b.cmd('stop');
   await b.advance(100);
   assert.deepEqual([(await b.state()).job, b.requests.length - before], [null, 0]);
+});
+
+// ---------------------------------------------------------------- K188–K192: Chrome'da Windows oturumu isteyen proxy
+
+// Eklentiye ve kurallarına görünmeyen istek: başka bir eklentinin, Edge'in kendisinin, Web Mağazası'nın.
+const unseen = async (b, url = 'https://edge.example/') => (await Promise.all([b.pageFetch(url, { tabId: -1, unseen: true }).catch(() => {}), b.advance(1000)]), b.requests.findLast((q) => q.url === url).directive);
+
+test("K188: Chrome'da Windows oturumu (NTLM, Negotiate) isteyen bir proxy'ye oturum bilgisi gitmez: sınanırken de bağlıyken de", async (t) => {
+  for (const asks of ['NTLM', 'Negotiate', 'Basic realm="x"\nntlm']) {
+    const b = await mockBrowser(t, { local: local({ proxies: [px({ host: '31.1.0.1', user: 'u', pass: 'p' }), px({ host: '31.1.0.2' })] }) });
+    b.net.proxies = { '31.1.0.1:8080': { signIn: asks }, '31.1.0.2:8080': {} };
+    await b.cmd('test', { filter: 'all' });
+    await b.advance(MIN);
+    const st = await b.state();
+    assert.deepEqual([st.job, by(st, P1).status, by(st, P1).error, by(st, P2).status, b.signedIn.length], [null, 'dead', 'auth', 'alive', 0], asks);
+    const r = await b.cmd('connect', { id: P1 });
+    assert.deepEqual([r.ok, r.error, (await visit(b))[0], (await visit(b, 'http://example.com/'))[0], b.signedIn.length], [false, 'auth', null, null, 0], asks);
+    await b.close();
+  }
+  // Bağlıyken istemeye başlayan proxy: sayfaların istekleri ilk andan kesilir, sonraki denetim nedenini gösterir.
+  const b = await mockBrowser(t, { local: local({ proxies: three(), active: on(P1) }) });
+  online(b, P1);
+  assert.equal((await visit(b))[0], 200);
+  b.net.proxies['31.1.0.1:8080'] = { signIn: 'NTLM' };
+  assert.deepEqual([(await visit(b))[0], (await visit(b, 'http://example.com/'))[0]], [null, null]);
+  assert.deepEqual([(await watch(b)).active.failed, b.signedIn.length], ['auth', 0]);
+});
+
+test('K188: koruma, proxy ayarından önce kurulur ve ondan sonra kalkar; kurulamazsa kayda yazılır, bağlantı engellenmez', async (t) => {
+  let b = await mockBrowser(t, { local: local({ proxies: three() }) });
+  online(b, P1);
+  await b.cmd('connect', { id: P1 });
+  await b.cmd('setEnabled', { enabled: false });
+  const ops = b.proxyLog.map((x) => x.op).filter((x, i, a) => x !== a[i - 1]);
+  assert.deepEqual([ops.slice(-4), b.proxy.value, b.rules], [['rule', 'set', 'clear', 'no rule'], null, []]);
+  await b.close();
+  b = await mockBrowser(t, { local: local({ proxies: three() }) });
+  online(b, P1);
+  b.apiFail['declarativeNetRequest.updateDynamicRules'] = 'Internal error.';
+  assert.equal((await b.cmd('connect', { id: P1 })).ok, true);
+  assert.equal(count(await b.logs(), 'log.guardFail'), 1);
+  // Sonraki denetim yeniden dener.
+  b.apiFail = {};
+  await watch(b);
+  await b.cmd('connect', { id: P1 });
+  assert.equal(b.rules.length, 1);
+});
+
+test('K188: bağlanırken hemen kapatılan bağlantı ne proxy ayarını ne de korumayı geride bırakır', async (t) => {
+  for (const ms of [1, 5, 20, 60]) {
+    const b = await mockBrowser(t, { local: local({ proxies: three() }) });
+    online(b, P1);
+    b.apiDelay['declarativeNetRequest'] = 30;
+    b.send({ cmd: 'connect', id: P1 });
+    await b.advance(ms);
+    b.send({ cmd: 'setEnabled', enabled: false });
+    await b.advance(20000);
+    assert.deepEqual([b.proxy.value, b.rules, (await b.state()).active.enabled], [null, [], false], `${ms} ms`);
+    await b.close();
+  }
+  // Çalışan, ayarı bıraktıktan hemen sonra durdurulduysa kalan kuralı sonraki açılış kaldırır.
+  const b = await mockBrowser(t, { rules: [{ id: 1, action: { type: 'block' }, condition: {} }], local: local({ proxies: three() }) });
+  assert.deepEqual(b.rules, []);
+});
+
+test("K189: ProxyScout kapalıyken ya da proxy ayarı başkasındayken kurumun proxy'si Windows oturumunu isteyebilir: o istek kesilmez", async (t) => {
+  const firm = () => 'PROXY 10.0.0.8:8080';
+  const b = await mockBrowser(t, { local: local({ proxies: three() }) });
+  online(b, P1);
+  b.net.proxies['10.0.0.8:8080'] = { signIn: 'Negotiate' };
+  b.proxy.system = firm;
+  const signs = async () => { const n = b.signedIn.length; await visit(b); return b.signedIn.length - n; };
+  assert.equal(await signs(), 1, 'hiç bağlanmadan');
+  await b.cmd('connect', { id: P1 });
+  assert.equal(await signs(), 0, 'bağlıyken');
+  await b.cmd('setEnabled', { enabled: false });
+  assert.equal(await signs(), 1, 'kapatınca');
+  await b.cmd('connect', { id: P1 });
+  for (const take of [b.policy, b.otherExtension]) {
+    take(firm);
+    await b.advance(1000);
+    assert.equal(await signs(), 1, 'denetim başkasındayken');
+    // Çalışan her uyanışında kuralı bir an bile kurmaz.
+    const from = b.proxyLog.length;
+    await b.restart();
+    await b.advance(1000);
+    assert.deepEqual([b.proxyLog.slice(from).filter((x) => x.op === 'rule').length, await signs()], [0, 1]);
+    take(null);
+    await b.advance(1000);
+    assert.equal(b.rules.length, 1, 'denetim geri gelince');
+  }
+});
+
+test("K190: başlık koşulunu tanımayan ya da yok sayan Chromium'da koruma sayfaları engellemez", async (t) => {
+  // 116–121 koşulu tanımaz; 122–127 kabul edip uygulamaz: kural orada bütün istekleri keserdi.
+  for (const chromium of [116, 121, 122, 127]) {
+    const b = await mockBrowser(t, { chromium, local: local({ proxies: three() }) });
+    online(b, P1);
+    assert.equal((await b.cmd('connect', { id: P1 })).ok, true, String(chromium));
+    assert.deepEqual([(await visit(b))[0], b.rules, count(await b.logs(), 'log.guardFail')], [200, [], 0], String(chromium));
+    await b.close();
+  }
+});
+
+test("K191: Chrome'da Windows oturumu istediği anlaşılan proxy'ye, eklentinin göremediği istekler de gitmez; tarayıcı yeniden açılırken de", async (t) => {
+  const b = await mockBrowser(t, { local: local({ proxies: three(), active: on(P1) }) });
+  online(b, P1);
+  assert.equal(await unseen(b), 'PROXY 31.1.0.1:8080');
+  b.net.proxies['31.1.0.1:8080'] = { signIn: 'NTLM' };
+  assert.equal((await watch(b)).active.failed, 'auth');
+  assert.deepEqual([await unseen(b), b.signedIn.length], [HOLE, 0]);
+  // Kayıtlı proxy ayarı tarayıcı açılırken, eklenti ve kuralı yüklenmeden önce yürürlüğe girer.
+  b.kill();
+  assert.deepEqual([await unseen(b), b.signedIn.length], [HOLE, 0]);
+  await b.restart();
+  assert.deepEqual([await unseen(b), (await watch(b)).active.failed, b.signedIn.length], [HOLE, 'auth', 0]);
+  // Aynı proxy'ye yeniden bağlanmak da ona yol açmaz.
+  b.send({ cmd: 'connect', id: P1 });
+  await b.advance(20);
+  assert.deepEqual([(await b.state()).connecting, await unseen(b), b.signedIn.length], [P1, HOLE, 0]);
+  await b.advance(20000);
+  // Bir denetime hiç yanıt vermemesi de.
+  b.net.proxies['31.1.0.1:8080'] = { dead: true };
+  assert.equal((await watch(b)).active.failed, 'connect');
+  b.net.proxies['31.1.0.1:8080'] = { signIn: 'NTLM' };
+  assert.deepEqual([await unseen(b), b.signedIn.length], [HOLE, 0]);
+  // Proxy artık istemiyorsa sonraki denetim sayfaları yeniden ondan geçirir; başka proxy'ye bağlanınca hiç beklenmez.
+  b.net.proxies['31.1.0.1:8080'] = {};
+  assert.equal((await watch(b)).active.failed || null, null);
+  assert.deepEqual([await unseen(b), (await visit(b))[0]], ['PROXY 31.1.0.1:8080', 200]);
+  b.net.proxies = { '31.1.0.1:8080': { signIn: 'NTLM' }, '31.1.0.2:8080': {} };
+  await b.cmd('connect', { id: P1 });
+  assert.equal(await unseen(b), HOLE);
+  const from = b.requests.length;
+  b.net.proxies['31.1.0.2:8080'] = { delay: 3000 };
+  b.send({ cmd: 'connect', id: P2 });
+  await b.advance(20);
+  assert.deepEqual([(await b.state()).connecting, b.route('https://edge.example/').directive], [P2, 'PROXY 31.1.0.2:8080']);
+  await b.advance(20000);
+  b.net.proxies['31.1.0.2:8080'] = {};
+  assert.ok(b.requests.slice(from).some((q) => q.url.startsWith('https://www.wikipedia.org/')), 'yeni proxy sıradan bir siteyle de doğrulanır');
+  assert.deepEqual([await unseen(b), b.signedIn.length], ['PROXY 31.1.0.2:8080', 0]);
+});
+
+test("K191: Chrome'da yalnızca şifre isteyen proxy ya da 407 veren bir site sayfaları kesmez", async (t) => {
+  const b = await mockBrowser(t, { local: local({ proxies: [px({ host: '31.1.0.1', user: 'u', pass: 'eski' }), px({ host: '31.1.0.2' })], active: on(P2) }) });
+  online(b, P2);
+  b.net.on('evil.example', { status: 407, headers: { 'Proxy-Authenticate': 'NTLM' } });
+  assert.deepEqual([(await visit(b, 'http://evil.example/'))[0], (await watch(b)).active.failed || null, await visit(b), b.signedIn.length], [null, null, [200, 'PROXY 31.1.0.2:8080'], 0]);
+  // Önce Windows oturumu, sonra yalnızca şifre isteyen proxy: ayar yeniden açılır.
+  b.net.proxies['31.1.0.1:8080'] = { signIn: 'NTLM' };
+  await b.cmd('connect', { id: P1 });
+  assert.equal(await unseen(b), HOLE);
+  b.net.proxies['31.1.0.1:8080'] = { auth: 'u:yeni' };
+  assert.equal((await watch(b)).active.failed, 'auth');
+  assert.deepEqual([await unseen(b), b.signedIn.length], ['PROXY 31.1.0.1:8080', 0]);
+});
+
+test("K191: otomatik geçiş çalışan bulamayıp Windows oturumu isteyen proxy'ye dönünce de ona hiçbir istek gitmez", async (t) => {
+  for (const go of [watch, (b) => b.cmd('connect', { id: P1 })]) {
+    const b = await mockBrowser(t, { local: local({ proxies: three(), active: on(P1, { autoSwitch: true }) }) });
+    // Adaylar bağlanır ama sıradan siteleri açmaz: her biri denenip bırakılır.
+    b.net.proxies = { '31.1.0.1:8080': { signIn: 'NTLM' }, '31.1.0.2:8080': {}, '31.1.0.3:8080': {} };
+    b.net.on('www.wikipedia.org', { status: 403 });
+    await go(b);
+    const st = await b.state();
+    assert.ok(b.proxyLog.some((x) => x.active === 'PROXY 31.1.0.2:8080'), 'aday denendi');
+    assert.deepEqual([st.active.id, st.active.failed, await unseen(b), b.signedIn.length], [P1, 'auth', HOLE, 0]);
+    await b.close();
+  }
+});
+
+test("K191: Windows oturumunu denetimin adresi dışında her istekte soran proxy, o adres açılıyor diye yeşile dönmez", async (t) => {
+  const b = await mockBrowser(t, { local: local({ proxies: three() }) });
+  b.net.proxies['31.1.0.1:8080'] = { signIn: (u) => !/^https:\/\/pxa/.test(u) && !u.includes('httpbin.org') && 'NTLM' };
+  await b.cmd('connect', { id: P1 });
+  for (let i = 0; i < 3; i++) {
+    assert.deepEqual([(await watch(b)).active.failed, await unseen(b), b.signedIn.length], ['auth', HOLE, 0], String(i));
+    if (i === 1) await b.cmd('connect', { id: P1 });
+  }
+  // Kapalı tutulan proxy'ye denetimin sorduğu adreslerin yalnızca HTTPS'i gider.
+  assert.equal(await unseen(b, 'http://www.wikipedia.org/'), HOLE);
+});
+
+test("K191: Windows oturumunu denetim isteklerinin yalnızca birinde, geç de istese proxy sayfalara kapatılır ve kapalı kalır", async (t) => {
+  const NOT = { status: 403, body: 'x' };
+  for (const [what, signIn, wiki, set] of [
+    ['yalnızca düz HTTP', (u) => /^http:/.test(u) && 'NTLM'],
+    ['yalnızca imzalı ad', (u) => /\/\/pxa/.test(u) && 'NTLM'],
+    ['IP adreslerinden biri', (u) => u.includes('ipify') && 'NTLM'],
+    ['sıradan site daha önce düşer', (u) => /ipify|icanhazip/.test(u) && 'NTLM', NOT, (b) => (b.net.proxies['31.1.0.1:8080'].delay = 800)],
+  ]) {
+    const b = await mockBrowser(t, { local: local({ proxies: three(), active: on(P1) }) });
+    b.net.proxies['31.1.0.1:8080'] = { signIn };
+    set?.(b);
+    if (wiki) b.net.on('www.wikipedia.org', wiki);
+    if (/^IP|^sıradan/.test(what)) await b.cmd('connect', { id: P1 });
+    for (let i = 0; i < 3; i++) {
+      const st = await watch(b);
+      assert.deepEqual([st.active.failed, st.active.hold, b.route('https://edge.example/').directive, b.badge.icon, b.signedIn.length], ['auth', true, HOLE, 'icons/bad16.png', 0], what + ' ' + i);
+      if (i === 1) await b.cmd('connect', { id: P1 }), await b.advance(2000);
+    }
+    const sets = b.proxyLog.filter((x) => x.op === 'set');
+    assert.ok(sets.slice(sets.findIndex((x) => x.hold)).every((x) => x.hold), what + ': bir an bile açılmaz');
+    await b.close();
+  }
+});
+
+test("K191: Windows oturumunu, denetim başka bir nedenle düştükten sonra isteyen proxy de kapanır ve kapalı kalır", async (t) => {
+  // Doğrulama hemen düşer; isteyen yanıt ondan sonra gelir: kanıt beklenirken ya da adaylar denenirken.
+  for (const [autoSwitch, go, late, up] of [[false, 'watch', 170], [false, 'watch', 600, 900], [true, 'watch', 300], [true, 'watch', 700], [true, 'connect', 170], [true, 'connect', 300]]) {
+    const b = await mockBrowser(t, { local: local({ proxies: three(), active: on(P1, { autoSwitch }) }) });
+    b.net.proxies = { '31.1.0.1:8080': { signIn: (u) => u.includes('icanhazip') && 'NTLM' }, '31.1.0.2:8080': {}, '31.1.0.3:8080': {} };
+    b.net.on('icanhazip.com', (q) => (q.directive === 'PROXY 31.1.0.1:8080' ? { body: 'x', delay: late } : null));
+    b.net.on('www.wikipedia.org', { status: 403, body: 'x' });
+    b.net.on((url) => /\/\/pxa/.test(url), { status: 502, body: 'x' });
+    if (up) b.net.on((url, u) => isJudge(u), (q) => (q.directive === 'DIRECT' ? { json: { origin: REAL_IP, headers: {} }, delay: up } : null));
+    for (let i = 0; i < 2; i++) {
+      if (go === 'watch') await watch(b);
+      else b.send({ cmd: 'connect', id: P1 }), await b.advance(60000);
+      const { active } = await b.state();
+      assert.deepEqual([active.id, active.failed, active.hold, b.route('https://edge.example/').directive, b.signedIn.length], [P1, 'auth', true, HOLE, 0], [autoSwitch, go, late, i].join());
+    }
+    await b.close();
+  }
+});
+
+test("K191: sayfalar yeniden açılırken Windows oturumunu yine isteyen proxy yeşil görünmez; onu yalnızca tam doğrulama açar", async (t) => {
+  const b = await mockBrowser(t, { local: local({ proxies: [px({ host: '31.1.0.1' })] }) });
+  b.net.proxies['31.1.0.1:8080'] = { signIn: 'NTLM' };
+  await b.cmd('connect', { id: P1 });
+  b.net.proxies['31.1.0.1:8080'] = {};
+  // Doğrulama geçer; açan ayar yazılırken IP sorgusu gider ve proxy oturumu ona sorar.
+  let opening = false;
+  b.apiDelay['proxy.settings.get'] = 3000;
+  b.apiFail['proxy.settings.set'] = (v) => void (opening ||= !v.pacScript.data.includes('"hold"'));
+  const r = b.send({ cmd: 'connect', id: P1 });
+  assert.ok(await b.until(() => opening, MIN));
+  b.net.proxies['31.1.0.1:8080'] = { signIn: 'NTLM' };
+  b.send({ cmd: 'checkIp' });
+  await b.advance(20000);
+  assert.equal((await r).data.error, 'auth');
+  let { active } = await b.state();
+  assert.deepEqual([active.failed, active.hold, b.route('https://edge.example/').directive], ['auth', true, HOLE]);
+  await b.close();
+  // Kayıtta kapalı ama hatasız kalmış bağlantı da tam doğrulanır.
+  const c = await mockBrowser(t, { local: local({ proxies: three(), active: on(P1, { hold: true }) }) });
+  c.net.proxies['31.1.0.1:8080'] = { signIn: (u) => u.includes('ipify') && 'NTLM' };
+  ({ active } = await watch(c));
+  assert.deepEqual([active.failed, active.hold], ['auth', true]);
+});
+
+test("K188: Windows oturumu koruması bağlanmayı ağırlaştırmaz: yanlış şifre hemen görünür, geçici hata 5 saniye sonra yeniden denenir", async (t) => {
+  const b = await mockBrowser(t, { local: local({ proxies: [px({ host: '31.1.0.1', user: 'u', pass: 'eski' })] }) });
+  b.net.proxies['31.1.0.1:8080'] = { auth: 'u:yeni' };
+  b.send({ cmd: 'connect', id: P1 });
+  await b.advance(150);
+  assert.equal(b.local.active.failed, 'auth');
+  await b.close();
+  const c = await mockBrowser(t, { local: local({ proxies: [px({ host: '31.1.0.1' })] }) });
+  c.net.proxies['31.1.0.1:8080'] = { failNext: 3 };
+  assert.equal((await c.cmd('connect', { id: P1 })).error, 'connect');
+  await c.advance(10000);
+  assert.equal((await c.state()).active.failed || null, null);
+});
+
+test("K191: Windows oturumunu isteyen proxy'nin doğrulaması denetim kaybıyla yarıda kalırsa proxy açılmaz", async (t) => {
+  const b = await mockBrowser(t, { local: local({ proxies: three() }) });
+  b.net.proxies['31.1.0.1:8080'] = { signIn: 'NTLM' };
+  await b.cmd('connect', { id: P1 });
+  b.net.proxies['31.1.0.1:8080'] = {};
+  b.net.on('www.wikipedia.org', { body: 'x'.repeat(6000), delay: 5000 });
+  b.send({ cmd: 'connect', id: P1 });
+  await b.advance(1500);
+  b.otherExtension(() => 'DIRECT');
+  await b.advance(1000);
+  assert.deepEqual([b.local.active.failed, b.local.active.hold], ['control', true]);
+});
+
+test("K191: Windows oturumunu artık istemeyen proxy, doğrulama başka nedenle geçmese de sayfalara yeniden açılır", async (t) => {
+  for (const [error, set] of [['direct', (b) => (b.net.proxies['31.1.0.1:8080'] = { exit: '203.0.113.9' })], ['invalid', (b) => ((b.net.proxies['31.1.0.1:8080'] = {}), b.net.on('www.wikipedia.org', { status: 403 }))], ['connect', (b) => ((b.net.proxies['31.1.0.1:8080'] = {}), b.net.on('www.wikipedia.org', { error: 'proxy' }))]]) {
+    const b = await mockBrowser(t, { local: local({ realIp: '203.0.113.9', proxies: three() }) });
+    b.net.proxies['31.1.0.1:8080'] = { signIn: 'NTLM' };
+    await b.cmd('connect', { id: P1 });
+    assert.equal(await unseen(b), HOLE);
+    set(b);
+    assert.deepEqual([(await watch(b)).active.failed, await unseen(b)], [error, 'PROXY 31.1.0.1:8080']);
+    await b.close();
+  }
+});
+
+test("K191: Windows oturumu istediği görülen proxy, test sunucusuna ulaşılamazken de kapatılır", async (t) => {
+  const b = await mockBrowser(t, { local: local({ proxies: [px({ host: '31.1.0.1' })], active: on(P1) }) });
+  online(b, P1);
+  b.net.on('httpbin.org', { error: 'offline' });
+  b.net.proxies['31.1.0.1:8080'] = { signIn: 'NTLM' };
+  const st = await watch(b);
+  assert.deepEqual([st.active.failed, by(st, P1).status, count(logsOf(st), 'log.watchNetDown'), await unseen(b), b.signedIn.length], ['auth', 'alive', 0, HOLE, 0]);
+});
+
+test("K191: sayfaları kapatan ya da açan ayar yazılamazsa bağlantı yeşil görünmez, sonraki denetim yeniden yazar", async (t) => {
+  for (const go of [(b) => b.cmd('connect', { id: P1 }), watch]) {
+    const b = await mockBrowser(t, { local: local({ proxies: three() }) });
+    b.net.proxies['31.1.0.1:8080'] = { signIn: 'NTLM' };
+    await b.cmd('connect', { id: P1 });
+    b.net.proxies['31.1.0.1:8080'] = {};
+    // Yalnızca sayfaları yeniden açan yazma başarısız olur.
+    b.apiFail['proxy.settings.set'] = (v) => !v.pacScript.data.includes('"hold"') && 'Internal error.';
+    await go(b);
+    assert.deepEqual([(await b.state()).active.failed, (await visit(b))[0]], ['apply', null]);
+    b.apiFail = {};
+    assert.deepEqual([(await watch(b)).active.failed || null, (await visit(b))[0]], [null, 200]);
+    await b.close();
+  }
+});
+
+test("K191: kural yazılamamışken Windows oturumunu reddedip yeniden soran proxy de sayfalara kapatılır", async (t) => {
+  const b = await mockBrowser(t, { local: local({ proxies: three() }) });
+  b.apiFail['declarativeNetRequest.updateDynamicRules'] = 'Internal error.';
+  b.net.proxies['31.1.0.1:8080'] = { signIn: 'NTLM', refuses: true };
+  await b.cmd('connect', { id: P1 });
+  assert.deepEqual([(await b.state()).active.failed, await unseen(b)], ['auth', HOLE]);
+});
+
+test("K189: proxy ayarını bir an bırakıp geri alan bir eklentinin ardından koruma kuralı onun proxy'sinin önünde kalmaz", async (t) => {
+  const b = await mockBrowser(t, { local: local({ proxies: three(), active: on(P1) }) });
+  online(b, P1);
+  await b.advance(1000);
+  // İki değişiklik aynı anda ulaşır (çalışan o sırada uyanıyordu).
+  b.proxy.other = () => 'PROXY 10.0.0.8:8080';
+  b.emit('proxyChange', { levelOfControl: 'controlled_by_this_extension' });
+  b.emit('proxyChange', { levelOfControl: 'controlled_by_other_extensions' });
+  await b.advance(1000);
+  assert.deepEqual(b.rules, []);
+});
+
+test("K188: proxy ayarı bırakılamazsa koruma da kalkmaz", async (t) => {
+  const b = await mockBrowser(t, { local: local({ proxies: three() }) });
+  online(b, P1);
+  await b.cmd('connect', { id: P1 });
+  b.net.proxies['31.1.0.1:8080'] = { signIn: 'NTLM' };
+  b.apiFail['proxy.settings.clear'] = 'Internal error.';
+  await b.cmd('setEnabled', { enabled: false }).catch(() => {});
+  await visit(b);
+  assert.deepEqual([b.rules.length, b.signedIn.length], [1, 0]);
+});
+
+test("K188: bırakılamayan proxy ayarı başka bir eklentiden geri gelince de koruma kalkmaz", async (t) => {
+  const b = await mockBrowser(t, { local: local({ proxies: three(), active: on(P1) }) });
+  online(b, P1);
+  await b.advance(1000);
+  b.apiFail['proxy.settings.clear'] = 'Internal error.';
+  await b.cmd('setEnabled', { enabled: false });
+  b.otherExtension(() => 'DIRECT');
+  await b.advance(1000);
+  b.otherExtension(null);
+  await b.advance(1000);
+  b.net.proxies['31.1.0.1:8080'] = { signIn: 'NTLM' };
+  await visit(b);
+  assert.deepEqual([b.rules.length, b.signedIn], [1, []]);
+});
+
+test("K188: denetim test başlarken geri gelir ve rota o anda yenilenirse ilk istekler de koruma kurulmadan gitmez", async (t) => {
+  const b = await mockBrowser(t, { local: local({ proxies: three() }) });
+  for (const id of [P1, P2, P3]) b.net.proxies[id.slice(7)] = { signIn: 'NTLM' };
+  b.apiDelay['declarativeNetRequest.updateDynamicRules'] = 400;
+  b.apiDelay['proxy.settings.get'] = 50;
+  b.otherExtension(() => 'DIRECT');
+  await b.advance(1000);
+  const sets = () => b.proxyLog.filter((x) => x.op === 'set').length;
+  b.send({ cmd: 'test', filter: 'all' });
+  assert.ok(await b.until(() => sets() === 1, MIN));
+  b.otherExtension(null);
+  b.send({ cmd: 'saveSettings', settings: { bypass: 'ic.example' } });
+  await b.advance(MIN);
+  assert.deepEqual([sets() > 1, b.requests.some((q) => q.directive === 'PROXY 31.1.0.1:8080'), b.signedIn], [true, true, []]);
+});
+
+test("K189: denetim başkasındayken onun proxy'sinin Windows oturumunu istemesi, bağlı proxy'ye yazılmaz", async (t) => {
+  const b = await mockBrowser(t, { local: local({ proxies: three(), active: on(P1) }) });
+  online(b, P1);
+  await b.advance(1000);
+  // İlk deneme düşer; ikincisi, kanıt beklenirken denetimi alan eklentinin proxy'sinden çıkar.
+  b.net.proxies['31.1.0.1:8080'] = { failNext: 1 };
+  b.net.proxies['10.0.0.8:8080'] = { signIn: 'NTLM', refuses: true };
+  b.net.on((url, u) => isJudge(u), (q) => (q.directive === 'DIRECT' ? { json: { origin: REAL_IP, headers: {} }, delay: 1000 } : null));
+  await b.fireAlarm('watch');
+  await b.advance(500);
+  b.otherExtension(() => 'PROXY 10.0.0.8:8080');
+  await b.advance(10000);
+  assert.ok(b.signedIn.includes('10.0.0.8:8080'));
+  b.otherExtension(null);
+  await b.advance(10000);
+  assert.deepEqual([(await b.state()).active.failed || null, b.route('https://edge.example/').directive, b.proxyLog.some((x) => x.hold)], [null, 'PROXY 31.1.0.1:8080', false]);
+});
+
+test("K189: proxy ayarı yazılamadıysa koruma kurumun proxy'sinin önünde kalmaz", async (t) => {
+  const b = await mockBrowser(t, { local: local({ proxies: three() }) });
+  b.proxy.system = () => 'PROXY 10.0.0.8:8080';
+  b.net.proxies['10.0.0.8:8080'] = { signIn: 'Negotiate' };
+  b.apiFail['proxy.settings.set'] = 'Internal error.';
+  assert.equal((await b.cmd('connect', { id: P1 })).error, 'apply');
+  await visit(b);
+  assert.deepEqual([b.rules, b.signedIn], [[], ['10.0.0.8:8080']]);
+});
+
+// ---------------------------------------------------------------- K192: koruma kalkarken yolda olan istekler
+
+test("K192: ProxyScout kapatılınca ya da ayarın denetimini kaybedince, yanıtı o an yolda olan kendi istekleri Windows oturumunu göndermez", async (t) => {
+  const lost = (b) => b.otherExtension(() => 'PROXY 10.0.0.8:8080');
+  const off = (b) => b.send({ cmd: 'setEnabled', enabled: false });
+  for (const [what, start, end] of [['bağlanırken', { cmd: 'connect', id: P1 }, off], ['bağlanırken', { cmd: 'connect', id: P1 }, lost], ['sınanırken', { cmd: 'test', filter: 'all' }, lost]]) {
+    const b = await mockBrowser(t, { local: local({ proxies: three() }) });
+    for (const id of [P1, P2, P3]) b.net.proxies[id.slice(7)] = { signIn: 'NTLM', delay: 3000 };
+    b.send(start);
+    await b.advance(1500);
+    const sent = b.requests.filter((q) => /31\.1\.0/.test(q.directive)).length;
+    end(b);
+    await b.advance(10000);
+    assert.deepEqual([sent > 0, b.rules, b.signedIn], [true, [], []], what);
+    // Yarıda kesilen istek proxy hakkında bir sonuç değildir.
+    assert.deepEqual((await b.state()).proxies.map((p) => p.status), ['alive', 'alive', 'alive'], what);
+    await b.close();
+  }
+  // Site testinin istekleri de: proxy yalnızca denenen siteye giderken ister.
+  const b = await mockBrowser(t, { local: siteLocal() });
+  online(b, P1, P2);
+  for (const id of [P1, P2]) b.net.proxies[id.slice(7)] = { signIn: (u) => u.startsWith(YT) && 'NTLM' };
+  b.net.on('www.youtube.com', { body: 'ok', delay: 3000 });
+  b.send({ cmd: 'test', filter: 'all' });
+  assert.ok(await b.until(() => b.requests.some((q) => q.url.startsWith(YT)), MIN));
+  lost(b);
+  await b.advance(10000);
+  assert.deepEqual([b.rules, b.signedIn], [[], []]);
+  await b.close();
+  // Denetim dışındaki istekler (IP sorgusu) ve kapatma sürerken, ayar henüz bırakılmadan çıkanlar da.
+  for (const late of [false, true, 'başka komut']) {
+    const c = await mockBrowser(t, { local: local({ proxies: three(), active: on(P1) }) });
+    online(c, P1);
+    await c.advance(1000);
+    for (const h of ['api.ipify.org', 'icanhazip.com', 'httpbin.org']) c.net.on(h, { status: 500, body: 'x', delay: late ? 100 : 0 });
+    c.net.proxies['31.1.0.1:8080'] = { signIn: (u) => u.includes(late ? '//pxa' : 'ifconfig.me') && 'NTLM' };
+    c.net.on(late ? 'cloudflareaccess.com' : 'ifconfig.me', { body: 'x', delay: 3000 });
+    c.apiDelay['proxy.settings.clear'] = 300;
+    c.send(late ? { cmd: 'connect', id: P1 } : { cmd: 'checkIp' });
+    await c.advance(late ? 60 : 1500);
+    off(c);
+    if (late === 'başka komut') await c.advance(5), c.send({ cmd: 'delete', ids: [P3] });
+    await c.advance(10000);
+    assert.ok(c.requests.some((q) => q.url.includes(late ? '//pxa' : 'ifconfig.me') && q.directive === 'PROXY 31.1.0.1:8080'), String(late));
+    assert.deepEqual([c.rules, c.signedIn], [[], []], String(late));
+    await c.close();
+  }
 });

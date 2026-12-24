@@ -5,7 +5,8 @@ import { DEFAULT_SETTINGS, sanitizeSettings, routeScope } from './lib/settings.j
 import { DEFAULT_SOURCES, enabledTypes } from './lib/sources.js';
 import { siteHost, siteHostname, siteInfo } from './lib/sites.js';
 import { parseProxyList, parseManualList, proxyId, isPublicIPv4, needsPassword } from './lib/parse.js';
-import { buildPac, findProxy, toProxyInfo, directiveFor, checkMarker, directMarker, markDirect, httpsCheckHost, activeCheckHost, cleanSiteEntry } from './lib/pac.js';
+import { buildPac, findProxy, toProxyInfo, directiveFor, checkMarker, directMarker, markDirect, httpsCheckHost, activeCheckHost, cleanSiteEntry, HTTPS_CHECK_DOMAIN } from './lib/pac.js';
+import { asksWindows, canGuard, guard, guarding } from './lib/signin.js';
 import { t, has, setLang, resolveLang, SETTING_ERRORS } from './lib/i18n.js';
 import { Throttle, OpenConnections } from './lib/throttle.js';
 import { loadGeo } from './lib/geoip.js';
@@ -284,24 +285,84 @@ async function waitTurn(url, patience, job) {
   }
 }
 
-// Proxy şifre ya da Windows oturumu istediği için kesilen kendi isteklerimizin adresleri. Firefox kesilen isteği bağlantı
-// hatası gibi bildirir; Chrome 407 yanıtı verir, reddedilen tünelde hata ancak gövdesi okunurken çıkardı.
-const authCut = new Set();
+// Proxy şifre (false) ya da Windows oturumu (true; bkz. hearOwn) istediği için kesilen kendi isteklerimiz. Firefox bunu
+// bağlantı hatası gibi bildirir; Chrome 407 yanıtı verir, reddedilen tünelde hata ancak gövdesi okunurken çıkardı.
+const authCut = new Map();
 
-async function request(url, opts) {
+// Chrome, kuralın kestiği isteği (bkz. lib/signin.js) fetch()'e bağlantı hatası gibi verir; nedenini birkaç ms sonra
+// olaylarla bildirir. Yalnızca denetimlerin adresleri dinlenir: her isteği dinlemek çalışanı hep ayakta tutardı.
+const VERIFY_HOSTS = ['api.ipify.org', 'icanhazip.com', 'www.wikipedia.org'];
+let heardJudge = null; // dinlenen test sunucusu; null: dinlenmiyor
+const isHeard = (u) => heardJudge !== null && (u.hostname === heardJudge || u.hostname.endsWith('.' + HTTPS_CHECK_DOMAIN) || VERIFY_HOSTS.includes(u.hostname));
+const outcomes = new Map(); // adres → nedeni gelince çağrılacak işlev
+const onAsked = (d) => void (asksWindows(d) && isOwn(d) && authCut.set(d.url, true));
+const onFailed = (d) => void (isOwn(d) && outcomes.get(d.url)?.());
+function hearOwn(want) {
+  const judge = want && canGuard() ? new URL(S.settings.judgeUrl).hostname : null;
+  if (judge === heardJudge) return;
+  const { onHeadersReceived, onErrorOccurred } = chrome.webRequest;
+  onHeadersReceived.removeListener(onAsked);
+  onErrorOccurred.removeListener(onFailed);
+  heardJudge = judge;
+  if (judge === null) return;
+  const filter = { urls: [judge, '*.' + HTTPS_CHECK_DOMAIN, ...VERIFY_HOSTS].map((h) => `*://${h}/` + '*'), types: ['xmlhttprequest'] };
+  onHeadersReceived.addListener(onAsked, filter, ['responseHeaders']);
+  onErrorOccurred.addListener(onFailed, filter);
+}
+// Yanıtı beklenen, bir proxy'den geçen isteklerimiz: koruma kalkarken kesilirler, 407 yanıtı ondan sonra da gelebilir.
+const routed = new Set();
+const inForce = new Set(); // tarayıcıda yürürlükte olabilecek rotalar, eskiden yeniye: son yazılan ve yazılmakta olanlar
+const routeOf = (cfg, u) => (canGuard() && cfg?.token ? findProxy(cfg, u.href, siteHostname(u.href)) : 'DIRECT');
+
+// Proxy'lerin isteklerimize son yanıtları (rota → performance.now()): Windows oturumunu istedi / istemeden yanıtladı.
+// İsteyen, o sırada bağlı olmasa da yazılır: otomatik geçiş aday bulamayınca ona dönebilir.
+const asks = new Map();
+let answered = { route: null, at: -Infinity };
+const askedSince = (p, t0) => (asks.get(directiveFor(p)) >= t0 ? true : answered.route === directiveFor(p) && answered.at >= t0 ? false : null);
+// Adaylar denendikten sonra dönülen proxy: bu sırada oturumu istediyse kapalı geri konur.
+const heldBack = (p, t0, hold, failed) => (askedSince(p, t0) ? { hold: true, failed: 'auth' } : { hold, failed });
+// İsteyen proxy sayfalara o anda kapatılır (bkz. applyRoute); yeniden açmaya bütün denetimler bitince bakılır.
+function sawReply(route, epoch, asked) {
+  if (route === 'DIRECT' || !heldSince(epoch)) return;
+  if (asked) asks.set(route, performance.now());
+  const act = S.active.enabled && S.proxies.get(S.active.id);
+  if (!act || route !== directiveFor(act)) return;
+  if (!asked) answered = { route, at: performance.now() };
+  if (!asked || S.active.hold) return;
+  S.active = { ...S.active, hold: true, ...(!S.connecting && { failed: 'auth' }) };
+  trySave('active');
+  applyProxy();
+  scheduleFlush();
+}
+
+// stay: istek koruma kalkarken de sürer (liste indirme: sayfaların isteklerinden farkı yoktur, bkz. docs/SECURITY.md).
+async function request(url, { stay, ...opts } = {}) {
   const t0 = performance.now();
-  const { href } = new URL(url);
+  const u = new URL(url);
+  const { href } = u;
+  const outcome = isHeard(u) && new Promise((r) => outcomes.set(href, r));
+  const epoch = controlEpoch;
+  const route = routeOf(routeCfg, u);
+  const cut = new AbortController();
+  let { signal } = opts;
+  if (!stay && (route !== 'DIRECT' || [...inForce].some((cfg) => routeOf(cfg, u) !== 'DIRECT'))) routed.add(cut), (signal = AbortSignal.any([cut.signal, ...(signal ? [signal] : [])]));
   try {
-    const res = await fetch(url, { cache: 'no-store', credentials: 'omit', ...opts });
+    const res = await fetch(url, { cache: 'no-store', credentials: 'omit', ...opts, signal });
     connections.answered(performance.now(), /close/i.test(res.headers.get('connection')));
     if (!IS_FIREFOX) throttle.answered(url, res.status, performance.now());
     if (authCut.has(href)) throw new Error('auth');
+    sawReply(route, epoch, false);
     return res;
   } catch (e) {
-    if (e?.name === 'AbortError') throw e;
-    throw authCut.has(href) ? new Error('auth') : throttle.until(url) > t0 ? held() : e;
+    if (e?.name === 'AbortError' || cut.signal.aborted) throw e;
+    const at = performance.now();
+    if (outcome && !authCut.has(href)) await Promise.race([outcome, sleep(200)]);
+    throw authCut.has(href) ? new Error('auth') : throttle.until(url) > t0 ? held() : Object.assign(e, { at });
   } finally {
+    if (authCut.has(href)) sawReply(route, epoch, authCut.get(href));
     authCut.delete(href);
+    outcomes.delete(href);
+    routed.delete(cut);
   }
 }
 
@@ -655,14 +716,17 @@ const onlyList = () => {
 
 // newHostMap (site testi haritası) ve newDirectHosts (doğrudan istenecek alan adları) verilirse hatırlanır.
 // Dönüş { ok, control, error }; ok = false: ayar yazılamadı ya da denetimi bu eklentide değil. Firefox'ta hep ok.
-async function applyProxy(newHostMap, newDirectHosts) {
+const applyProxy = (...args) => (lastApply = applyRoute(...args));
+let lastApply = null;
+let applySeq = 0;
+async function applyRoute(newHostMap, newDirectHosts) {
   if (newHostMap) hostMap = newHostMap;
   if (newDirectHosts) directHosts = newDirectHosts;
   const act = S.active.enabled && S.proxies.get(S.active.id);
   applyWebrtc(!!(act && S.settings.webrtcProtect));
   const want = !!(act || jobPac());
   // Her çağrıda yeni nesne (lib/pac.js temizlenmiş hâlini nesne başına saklar); listeleri pac.js kendisi temizler.
-  const cfg = { token: S.token, active: act ? directiveFor(act) : null, bypass: S.settings.bypass, only: onlyList(), hostMap, direct: directHosts };
+  const cfg = { token: S.token, active: act ? directiveFor(act) : null, hold: act && S.active.hold ? VERIFY_HOSTS : null, bypass: S.settings.bypass, only: onlyList(), hostMap, direct: directHosts };
   const key = want ? JSON.stringify(cfg) : '';
   if (key !== routeKey) (routeKey = key), routeRev++;
   routeCfg = cfg;
@@ -679,27 +743,57 @@ async function applyProxy(newHostMap, newDirectHosts) {
     updateBadge();
     return { ok: true, control: S.control };
   }
+  const seq = ++applySeq;
+  inForce.add(cfg);
+  const readControl = async () => {
+    try {
+      S.control = (await chrome.proxy.settings.get({})).levelOfControl;
+    } catch {}
+  };
+  hearOwn(want);
+  // Kural proxy ayarından önce kurulur. Ayar başkasınınsa hiç kurulmaz: kurumun kendi proxy'si Windows oturumunu isteyebilir.
+  if (want && canGuard() && !guarding()) {
+    await readControl();
+    if (seq === applySeq && !lostControl(S.control)) await protect(true);
+    if (seq !== applySeq) return lastApply; // bu sırada başka bir rota istendi: eskisi onun üzerine yazılmasın
+  }
   let error;
   try {
     // mandatory: proxy bağlıyken PAC hata verirse istekler doğrudan çıkacağına başarısız olur. Yalnızca test için
     // kurulan PAC'te (bağlı proxy yok) geri kalan trafik zaten doğrudandır.
     if (want) await chrome.proxy.settings.set({ value: { mode: 'pac_script', pacScript: { data: buildPac(cfg), mandatory: !!act } }, scope: 'regular' });
     else await chrome.proxy.settings.clear({ scope: 'regular' });
+    for (const old of inForce) if (old !== cfg) inForce.delete(old); else break;
   } catch (e) {
+    inForce.delete(cfg);
     error = e?.message || String(e);
     log('err', 'log.applyFail', { err: error });
   }
   // Ayarın kimin denetiminde olduğu yazdıktan sonra okunur: başka bir eklenti ya da kurum ilkesi öndeyse yazılan
   // PAC yürürlükte değildir.
-  try {
-    S.control = (await chrome.proxy.settings.get({})).levelOfControl;
-  } catch {}
+  await readControl();
+  // Yazma başarısızsa yürürlükteki neyse odur: eskisi bizimse koruması da kalır.
+  if (seq === applySeq) await protect(error ? S.control === 'controlled_by_this_extension' : want && !lostControl(S.control));
+  if (seq !== applySeq) return lastApply; // koruması da kurulmuş olsun: çağıran bunun ardından istek gönderir
   const other = S.control === 'controlled_by_other_extensions';
   if (other && !warnedOtherExt) log('err', 'log.otherExt');
   warnedOtherExt = other;
   updateBadge();
   return { ok: !error && !(want && lostControl(S.control)), control: S.control, error };
 }
+
+// Kural yazılamazsa bağlantı engellenmez (yalnızca kayda yazılır); sonraki uygulama yeniden dener.
+async function protect(on) {
+  if (!on) for (const c of routed) c.abort(held()); // kesilen istek bir sonuç değildir
+  try {
+    await guard(on);
+    guardErr = null;
+  } catch (e) {
+    const err = e?.message || String(e);
+    if (err !== guardErr) log('err', 'log.guardFail', { err: (guardErr = err) });
+  }
+}
+let guardErr = null;
 
 // Yalnızca tarayıcının açıkça bildirdiği bu iki durum "denetim yok" sayılır: değeri hiç ya da başka biçimde
 // bildiren tarayıcıda (ör. mobil) bağlantı boş yere reddedilmesin.
@@ -718,6 +812,7 @@ if (!IS_FIREFOX)
     await ready;
     if (lostControl(d?.levelOfControl)) controlEpoch++;
     if (d?.levelOfControl && d.levelOfControl !== S.control) (S.control = d.levelOfControl), scheduleFlush();
+    protect(d?.levelOfControl === 'controlled_by_this_extension' || (routeKey !== '' && inControl())); // bırakılamamış ayar da
     // Bağlanma sürerken sonucu connect() kendisi değerlendirir.
     if (S.connecting || !(S.active.enabled && S.proxies.has(S.active.id))) return;
     if (inControl()) return void (S.active.failed === 'control' && !S.job && watchActive());
@@ -781,7 +876,7 @@ function updateBadge() {
 const authTries = new Map();
 const cutAuth = (d) => {
   if (authCut.size > 5000) authCut.clear();
-  if (isOwn(d)) authCut.add(d.url);
+  if (isOwn(d)) authCut.set(d.url, !!authCut.get(d.url)); // reddedilen Windows oturumundan sonra şifre de sorulur
   return { cancel: true };
 };
 function proxyAuth(details) {
@@ -819,14 +914,13 @@ async function fromProxy(d) {
   return isOwn(d) && siteHostname(d.url) === siteHostname(S.settings.judgeUrl);
 }
 function authLoop(d) {
-  const { requestId, statusCode, responseHeaders, proxyInfo } = d;
+  const { requestId, statusCode, proxyInfo } = d;
   const at = proxyInfo ? proxyInfo.host + ':' + proxyInfo.port : '';
   const n = statusCode === 407 ? (refusals.get(requestId) || 0) + 1 : 0;
   if (refusals.size > 5000) refusals.clear();
   if (n) refusals.set(requestId, n);
   else refusals.delete(requestId);
-  const asks = n && responseHeaders?.some((h) => /^proxy-authenticate$/i.test(h.name) && /ntlm|negotiate/i.test(h.value ?? String.fromCharCode(...(h.binaryValue || []))));
-  if (asks && S.proxies.has('http://' + at)) {
+  if (asksWindows(d) && S.proxies.has('http://' + at)) {
     if (S.active.id === 'http://' + at) checkSoon();
     return fromProxy(d).then((yes) => yes && signIn.add(at), () => {}).then(() => cutAuth(d));
   }
@@ -930,7 +1024,7 @@ async function downloadSources(job, ids) {
         const group = s.mine && redirect === 'follow' ? following : null;
         if (s.mine && ruleFailed && S.active.enabled) throw Object.assign(new Error('apply'), { code: 'apply' });
         try {
-          return await fetchText(f.url, 25000, { headers: { Accept: 'text/plain,text/html,*/*' }, max: LIST_MAX, redirect, group }, job);
+          return await fetchText(f.url, 25000, { headers: { Accept: 'text/plain,text/html,*/*' }, max: LIST_MAX, redirect, group, stay: true }, job);
         } catch (e) {
           if (!group || seq === connectSeq) throw e;
           return get();
@@ -1544,7 +1638,7 @@ async function siteProbe(url, timeout, job, patience = SITE_PATIENCE) {
   } catch (e) {
     const err = errCode(e, job);
     // Anında düşen istek de gönderilmemiştir: çalışan yeniden başlarsa sayaç sıfırlanır, Chromium'daki sınır sürer.
-    return { ok: false, err: err === 'connect' && !IS_FIREFOX && performance.now() - t0 < 5 ? 'held' : err };
+    return { ok: false, err: err === 'connect' && !IS_FIREFOX && e.at - t0 < 5 ? 'held' : err };
   } finally {
     clearTimeout(timer);
     ctrl.abort();
@@ -1771,11 +1865,19 @@ async function verifyRoute(p) {
         if (e?.message !== 'held') throw e;
       },
     );
+  // Windows oturumu istediği için kapalı tutulan proxy bütün denetimlerin adresleriyle sorulur ve hepsi beklenir: yalnızca
+  // bir kısmında ya da geç isteyen proxy, kalanları yanıtladı diye açılmasın.
+  const all = S.active.hold && [checkHttp(p), trace(activeCheckHost(S.token, randomHex(4)))];
   // Bağlı proxy'den geçmeyen (ya da rotası bu sırada değişen) adresin yerine imzalı ad sorulur.
-  let trace;
-  const through = async (u, ask) => {
+  let signed;
+  const through = (u, ask) => {
+    const r = route(u, ask);
+    all && all.push(r);
+    return r;
+  };
+  const route = async (u, ask) => {
     const r = viaProxy(p, u) && (await ask(u).then((v) => ({ v }), (e) => ({ e })));
-    if (!r || !viaProxy(p, u)) return (trace ||= one(traceUrl()));
+    if (!r || !viaProxy(p, u)) return (signed ||= one(traceUrl()));
     if (r.e) throw r.e;
     return r.v;
   };
@@ -1790,6 +1892,8 @@ async function verifyRoute(p) {
     const errs = e.errors || [e];
     const auth = needsPassword(p) || errs.some((x) => x?.message === 'auth');
     return { ok: false, error: auth ? 'auth' : errs.some((x) => x?.message === 'invalid') ? 'invalid' : errs.some((x) => x?.name === 'AbortError') ? 'timeout' : 'connect' };
+  } finally {
+    if (all) await Promise.allSettled(all);
   }
 }
 
@@ -1809,13 +1913,15 @@ async function connect(id) {
   const p = S.proxies.get(id);
   if (!p) throw new Error('e.notFound');
   const before = activeNow(); // kaydedilemeyen bağlanma buna döner
+  const hold = S.active.id === id && !!S.active.hold; // Windows oturumu isteyen proxy doğrulanana dek kapalı kalır
   const seq = ++connectSeq;
   const gone = () => seq !== connectSeq; // bu sırada kapatıldı ya da başka bir proxy seçildi
   const awake = keepAwake();
   S.connecting = id;
+  errWaits = false;
   flush();
   try {
-    S.active = { ...S.active, enabled: true, id, since: Date.now(), failed: null };
+    S.active = { ...S.active, enabled: true, id, since: Date.now(), failed: null, hold };
     for (const c of following) c.abort(); // yönlendirme bağlıyken izlenmez (bkz. downloadSources)
     // Yeni eklenmiş proxy de kayıtta olsun: tarayıcı hemen kapanırsa bağlantı proxy'siz kalırdı.
     if (unsaved.has('proxies')) await saveNow();
@@ -1847,6 +1953,8 @@ async function connect(id) {
       return gone() ? { ok: false, superseded: true } : { ok: false, error };
     }
     log('info', 'log.connecting', base);
+    const t0 = performance.now();
+    const { hold: held } = S.active;
     let r = await verifyRoute(p);
     // Konum, sonuç yazılmadan önce sorulur: bu bekleme sırasında kaybedilen denetim de görülsün.
     const db = await loadGeo();
@@ -1856,6 +1964,12 @@ async function connect(id) {
       geo = await geoOne(r.ip);
       if (gone()) return { ...r, superseded: true };
     }
+    let again = null; // bu arada yeniden yazılan rota
+    if (held && askedSince(p, t0) === false && heldSince(epoch)) (S.active = { ...S.active, hold: false }), (again = await applyProxy());
+    // Proxy oturumu, açan ayar yazılırken de istemiş olabilir: sawReply onu yeniden kapatır.
+    if (askedSince(p, t0)) (r = { ok: false, error: 'auth' }), (again = await lastApply);
+    if (again && gone()) return { ...r, superseded: true };
+    if (again?.error) r = { ok: false, error: 'apply' };
     // Bu sırada denetim bir an bile kaybedildiyse sonuç bu proxy'ye ait değildir.
     if (!heldSince(epoch)) r = { ok: false, error: 'control' };
     S.active = { ...S.active, failed: r.ok ? null : r.error };
@@ -1883,6 +1997,7 @@ async function connect(id) {
     if (!gone()) S.connecting = null;
     flush();
     recheckRoute();
+    if (errWaits && !gone() && S.active.failed) checkSoon();
   }
 }
 
@@ -1939,16 +2054,18 @@ async function watchActive() {
   const t0 = performance.now();
   const epoch = controlEpoch;
   const same = () => seq === connectSeq && S.active.enabled && S.active.id === cur.id;
-  const setFailed = (failed) => {
-    if ((S.active.failed || null) === failed) return;
-    S.active = { ...S.active, failed };
+  const setFailed = (failed, hold = !!S.active.hold) => {
+    const held = !!S.active.hold;
+    if ((S.active.failed || null) === failed && held === hold) return;
+    S.active = { ...S.active, failed, hold };
     trySave('active');
+    if (held !== hold) applyProxy().then((ap) => ap.error && same() && !S.active.failed && setFailed('apply'));
     scheduleFlush();
   };
   try {
     // Kayıtlı bir hata varsa (ör. bağlanırken HTTPS doğrulaması geçemedi) önce ayar yeniden kurulur, sonra aynı
     // doğrulama yinelenir: daha zayıf olan düz HTTP kontrolü bozuk bir rotayı yeşile çeviremez.
-    const bad = !!S.active.failed;
+    const bad = !!(S.active.failed || S.active.hold);
     if (bad) {
       const ap = await applyProxy();
       if (!same()) return;
@@ -1964,14 +2081,19 @@ async function watchActive() {
     // yalnızca başarısı sayılır.
     let sure = false;
     const verify = async () => ((sure = await upHttps()), verifyRoute(p));
-    const r = bad ? await verify() : await checkActive(p, up, verify);
+    let r = bad ? await verify() : await checkActive(p, up, verify);
     // Kontrol sırasında PAC hata verdiyse sonuç proxy'ye ait değildir (kanıt da aranmaz).
     const pacFailed = !r.ok && pacErrAt >= t0;
     const noNet = !r.ok && !pacFailed && !(sure && (await upHttps()));
+    const asked = askedSince(p, t0); // son beklemeden sonra bakılır: geç gelen yanıt da sayılsın
+    if (asked) r = { ...r, ok: false, error: 'auth' };
     if (!same()) return;
     // Bu sırada denetim bir an bile kaybedildiyse sonuç bu proxy'ye ait değildir (dinleyicinin işareti silinmez).
     if (!heldSince(epoch)) return void setFailed('control');
     if (pacFailed) return void setFailed('pac');
+    if (asked === false) setFailed(S.active.failed || null, false);
+    // Windows oturumunu isteyen, proxy'nin kendisidir: test sunucusunun yanıtı aranmaz (bkz. sawReply).
+    if (noNet && asked) return void setFailed('auth');
     // Test sunucusuna ne doğrudan ne başka bir proxy üzerinden ulaşılıyorsa sorun ağdadır: hiçbir şey işaretlenmez,
     // geçiş yapılmaz.
     if (noNet) return void netLost();
@@ -1983,6 +2105,7 @@ async function watchActive() {
     rowsRev = rev;
     setFailed(r.ok ? null : r.error);
     if (r.ok) return;
+    const { hold } = S.active;
     log('err', 'log.watchFail', { addr: fmt(p), err: '@err.' + r.error });
     if (!S.active.autoSwitch) return;
     // stop: adayları denemeyi kesen neden ('net': ağ çalışmıyor; 'control' / 'apply': sorun proxy ayarında; 'off':
@@ -2032,10 +2155,11 @@ async function watchActive() {
       touch(c);
     }
     // Hiçbir aday doğrulanamadı: son denenen değil, kullanıcının proxy'si (hatasıyla) etkin kalır.
-    const failed = stop === 'control' || stop === 'apply' ? stop : r.error;
+    const back = heldBack(p, t0, hold, r.error);
+    const failed = stop === 'control' || stop === 'apply' ? stop : back.failed;
     if (cur !== p && same() && S.proxies.has(p.id)) {
       cur = p;
-      S.active = { ...S.active, id: p.id, since: Date.now(), failed };
+      S.active = { ...S.active, id: p.id, since: Date.now(), hold: back.hold, failed };
       const err = await commitActive();
       if (err) log('err', 'log.jobError', { label: 'active', err: errParam(err) });
     } else if (cur === p && same()) setFailed(failed);
@@ -2056,7 +2180,9 @@ async function watchActive() {
 // Proxy hatası: 5 sn sonra bağlı proxy'yi kontrol et. Kontrolün kendi başarısız isteği de bu olayı üretir: kontrol
 // sürerken ve bitişinden sonraki 60 sn içinde gelenler yok sayılır (yoksa ölü proxy 5 saniyede bir yoklanır).
 let errDebounce = null;
+let errWaits = false; // hata bağlanırken geldi: bağlanma başarısız biterse bakılır
 function checkSoon() {
+  if (S.connecting) errWaits = true;
   if (S.job || S.connecting || !S.active.enabled || errDebounce || watching || performance.now() - watchEnded < 60000) return;
   errDebounce = setTimeout(() => {
     errDebounce = null;
@@ -2688,7 +2814,9 @@ const handlers = {
 
   // Seçilen proxy doğrulamada yanıt vermezse ve Otomatik geçiş açıksa sıradaki en iyi adaylar denenir.
   connect: async ({ id }) => {
+    const t0 = performance.now();
     const r = await connect(id);
+    const { hold } = S.active;
     if (r.ok || r.superseded || !S.active.autoSwitch) return r;
     // Sorun proxy'de değil tarayıcının proxy ayarındaysa başka proxy denemek bir şey değiştirmez.
     if (r.error === 'control' || r.error === 'apply') return r;
@@ -2711,7 +2839,7 @@ const handlers = {
     }
     // Adayların hiçbiri yanıt vermedi: son denenen aday değil, kullanıcının seçtiği proxy (hatasıyla) etkin kalır.
     if (S.active.id !== id && S.proxies.has(id)) {
-      S.active = { ...S.active, enabled: true, id, since: Date.now(), failed: r.error };
+      S.active = { ...S.active, enabled: true, id, since: Date.now(), ...heldBack(S.proxies.get(id), t0, hold, r.error) };
       const err = await commitActive();
       if (err) log('err', 'log.jobError', { label: 'active', err: errParam(err) });
       flush();

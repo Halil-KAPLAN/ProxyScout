@@ -150,6 +150,9 @@ The returned `b`:
   - `b.webrtc`: the WebRTC setting in force; `b.rtcShows('page' | 'frame' | 'early')`: whether a page, an
     empty frame in it or a tab opened before the connection can read the real address with it, as
     measured in the real browsers.
+  - `b.rules`: the dynamic `declarativeNetRequest` rules (kept when the worker or the browser ends; option
+    `chromium: 122` for the version: 116 to 121 refuse a header condition, 122 to 127 ignore it).
+    `b.pageFetch(url, { unseen: true })`: a request no rule sees (another extension, the browser itself).
   - `b.signedIn`: the proxies the browser sent a Windows sign-in to; `b.knownAuth`: the proxy passwords
     the browser remembers.
   - `b.errors`: errors the background code threw in an event listener or a timer (`close()` fails the
@@ -158,7 +161,8 @@ The returned `b`:
   - `up`, `realIp`, `latency`.
   - `proxies['host:port'] = { exit, anon, dead, hang, https, delay, failNext, type, signIn, auth }`:
     `anon` is `'elite'`, `'anonymous'` or `'transparent'`, `https: false` a proxy without HTTPS,
-    `signIn: 'NTLM'` one that asks for a Windows sign-in, `auth: 'user:password'` one that wants this
+    `signIn: 'NTLM'` one that asks for a Windows sign-in (or a function of the URL; `refuses: true`: it
+    refuses the one it gets and asks again), `auth: 'user:password'` one that wants this
     password: a refused request ends as in the browser (Chrome gives the extension an answer with status
     407, over HTTPS one whose body cannot be read; Firefox, and a page: a network error). A website can ask
     for a sign-in as well:
@@ -384,8 +388,15 @@ row), and it answers a proxy that wants a Windows sign-in (NTLM, Negotiate) with
 account (the request is cancelled and the proxy counts as "login required"). A website can send the same
 answer through a proxy that works. The proxy is blamed only when it certainly spoke itself: for HTTPS
 when there was no secure connection yet (`webRequest.getSecurityInfo` says `insecure`; `secure` for a
-website), for plain HTTP only in our own request to the test server. In Chrome, Edge and Opera
-an extension cannot see or stop the second one; see the known limits in [SECURITY.md](SECURITY.md).
+website), for plain HTTP only in our own request to the test server.
+
+Chrome, Edge and Opera do not let an extension cancel an answer. There a dynamic
+`declarativeNetRequest` rule (`lib/signin.js`) blocks every answer that asks for a Windows sign-in, from
+Chromium 128 on, and only while our PAC script is in force. Requests the rule cannot see (other
+extensions, Edge's own) are kept away from a proxy that is known to ask: the PAC sends everything but our
+checks to the black hole (`hold`). To see the rule in a running browser, in the console of the service worker:
+`await chrome.declarativeNetRequest.getDynamicRules()`. Details and limits: I9 in
+[SECURITY.md](SECURITY.md).
 
 **WebRTC protection** (off by default, optional "privacy" permission) sets
 `privacy.network.webRTCIPHandlingPolicy` while a proxy is connected: `disable_non_proxied_udp` in Chrome,
@@ -704,6 +715,7 @@ extension/
   manifest.json          Manifest V3 (Chrome/Edge/Opera; the Firefox MV2 manifest is generated)
   background.js          download, test, connect, auto switch, sync (service worker / Firefox background page)
   lib/pac.js             routing decision (shared by the PAC script and Firefox proxy.onRequest), signed test markers
+  lib/signin.js          the rule that keeps the Windows sign-in from a proxy in Chrome, Edge and Opera
   lib/throttle.js        which requests Chromium does not send at the moment (after 500/503 answers), and how
                          many connections a test may keep open
   lib/settings.js        default settings, validation of settings (stored, from the form, from sync), device-local settings

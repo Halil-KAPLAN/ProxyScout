@@ -124,9 +124,9 @@ test('Firefox manifesti: MV2, kalıcı arka plan, Firefox izinleri, kimlik ve ve
   assert.deepEqual(m.background, { page: 'background.html', persistent: true });
   assert.equal(m.version, src.version);
   assert.ok(m.permissions.includes('webRequestBlocking'));
-  assert.ok(!m.permissions.includes('webRequestAuthProvider'));
+  assert.ok(!m.permissions.includes('webRequestAuthProvider') && !m.permissions.some((p) => p.startsWith('declarativeNetRequest')));
   assert.ok(m.permissions.includes('<all_urls>'));
-  for (const p of src.permissions.filter((p) => p !== 'webRequestAuthProvider')) assert.ok(m.permissions.includes(p), p);
+  for (const p of src.permissions.filter((p) => p !== 'webRequestAuthProvider' && !p.startsWith('declarativeNetRequest'))) assert.ok(m.permissions.includes(p), p);
   assert.equal(m.host_permissions, undefined);
   assert.equal(m.action, undefined);
   assert.deepEqual(m.browser_action, src.action);

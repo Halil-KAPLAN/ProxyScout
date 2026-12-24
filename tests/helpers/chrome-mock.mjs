@@ -208,6 +208,8 @@ function createBrowser(opts) {
     unsent: [],
     knownAuth: {}, // tarayıcının hatırladığı proxy şifreleri, 'ip:port' → 'ad:şifre'
     fileMs: 0, // eklentinin kendi dosyalarının (ülke veritabanı) okunma süresi
+    chromium: opts.chromium ?? 159, // Chromium sürümü; 116–121 başlık koşulunu tanımaz, 122–127 kabul edip yok sayar
+    rules: clone(opts.rules || []), // dinamik declarativeNetRequest kuralları: çalışan ve tarayıcı kapanınca da kalır
     signedIn: [], // tarayıcının kendiliğinden Windows oturumu açtığı proxy'ler (b.net.proxies[…].signIn: istediği yöntem)
     proxyLog: [],
     alarmLog: [],
@@ -261,12 +263,13 @@ function createBrowser(opts) {
   patch(globalThis, 'CompressionStream', syncStream(clock, (buf) => zlib.gzipSync(buf), () => b.packMs));
   patch(globalThis, 'DecompressionStream', syncStream(clock, (buf) => zlib.gunzipSync(buf)));
   patch(globalThis, 'fetch', (input, init) => doFetch(String(input?.url ?? input), init || {}, { gen: b.gen, tabId: -1 }));
+  patch(navigator, 'userAgent', b.firefox ? 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:145.0) Gecko/20100101 Firefox/145.0' : `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${b.chromium}.0.0.0 Safari/537.36`);
   patch(globalThis, 'chrome', undefined);
   patch(globalThis, 'browser', undefined);
   active = b;
 
   // ---- olaylar ve API çağrıları
-  const EVENTS = ['installed', 'startup', 'updateAvailable', 'connect', 'message', 'alarm', 'proxyError', 'proxyChange', 'proxyRequest', 'authRequired', 'headersReceived', 'storageChanged', 'command', 'permAdded', 'permRemoved'];
+  const EVENTS = ['installed', 'startup', 'updateAvailable', 'connect', 'message', 'alarm', 'proxyError', 'proxyChange', 'proxyRequest', 'authRequired', 'headersReceived', 'errorOccurred', 'storageChanged', 'command', 'permAdded', 'permRemoved'];
   const makeEvent = () => {
     const ls = [];
     return { ls, addListener: (f) => void ls.push(f), removeListener: (f) => void (ls.includes(f) && ls.splice(ls.indexOf(f), 1)), hasListener: (f) => ls.includes(f), hasListeners: () => ls.length > 0 };
@@ -501,9 +504,9 @@ function createBrowser(opts) {
               const same = JSON.stringify(b.proxy.value) === JSON.stringify(v); // aynı değeri yeniden yazmak olay üretmez
               b.proxy.value = v;
               const cfg = pacConfig(v);
-              b.proxyLog.push({ t: clock.now, gen: b.gen, op: 'set', mandatory: v?.pacScript?.mandatory, active: cfg?.active ?? null, hostMap: cfg?.hostMap, direct: cfg?.direct, only: cfg?.only, bypass: cfg?.bypass });
+              b.proxyLog.push({ t: clock.now, gen: b.gen, op: 'set', mandatory: v?.pacScript?.mandatory, active: cfg?.active ?? null, hold: !!cfg?.hold, hostMap: cfg?.hostMap, direct: cfg?.direct, only: cfg?.only, bypass: cfg?.bypass });
               if (!same && !b.proxy.other && !b.proxy.policy) proxyChanged();
-            });
+            }, v);
           },
           clear: () =>
             ipc('proxy.settings.clear', () => {
@@ -520,13 +523,11 @@ function createBrowser(opts) {
         // Firefox: yalnızca engelleyen bir onHeadersReceived dinleyicisi sürerken yanıt verir.
         ...(b.firefox && { getSecurityInfo: async (id) => (tls.has(id) ? { state: tls.get(id) } : Promise.reject(new Error('getSecurityInfo: unknown request'))) }),
         onAuthRequired: ev.authRequired,
-        onHeadersReceived: {
-          ...ev.headersReceived,
-          addListener: (f, filter, extra = []) => {
-            if (!b.firefox && extra.includes('blocking')) throw new Error("You do not have permission to use blocking webRequest listeners. Be sure to declare the webRequestBlocking permission in your manifest.");
-            ev.headersReceived.addListener((d) => f(extra.includes('responseHeaders') ? d : { ...d, responseHeaders: undefined }));
-          },
-        },
+        onHeadersReceived: filtered(ev.headersReceived, (d, extra) => {
+          if (!b.firefox && extra.includes('blocking')) throw new Error("You do not have permission to use blocking webRequest listeners. Be sure to declare the webRequestBlocking permission in your manifest.");
+          return extra.includes('responseHeaders') ? d : { ...d, responseHeaders: undefined };
+        }),
+        onErrorOccurred: filtered(ev.errorOccurred),
       },
       [b.firefox ? 'browserAction' : 'action']: button,
       tabs: {
@@ -569,10 +570,53 @@ function createBrowser(opts) {
       clear: () => ipc('privacy.webrtc.clear', () => void (b.webrtc = null)),
     };
     Object.defineProperty(chrome, 'privacy', { get: () => (b.privacy ? { network: { webRTCIPHandlingPolicy } } : undefined) });
+    if (!b.firefox) chrome.declarativeNetRequest = dnr;
     if (opts.browserSync !== false) chrome.storage.sync = area('sync');
     if (b.firefox) chrome.runtime.getBrowserInfo = () => Promise.resolve({ name: 'Firefox', vendor: 'Mozilla', version: '145.0' });
     return chrome;
   };
+
+  // Süzgeç: '<all_urls>' ya da '*://alan-adı/*', '*://*.alan-adı/*'.
+  const inFilter = (urls, url) => urls.some((f) => {
+    const host = f === '<all_urls>' ? null : /^\*:\/\/([^/]+)\/\*$/.exec(f)?.[1];
+    if (host === undefined) throw new Error(`'${f}' is not a valid URL pattern.`);
+    const h = new URL(url).hostname;
+    return host === null || (host.startsWith('*.') ? h === host.slice(2) || h.endsWith(host.slice(1)) : h === host);
+  });
+  const filtered = (e, shape = (d) => d) => {
+    const own = new Map();
+    return {
+      ...e,
+      addListener: (f, filter, extra = []) => {
+        if (own.has(f)) return;
+        const g = (d) => (inFilter(filter.urls, d.url) ? f(shape(d, extra)) : undefined);
+        own.set(f, g), e.addListener(g);
+      },
+      removeListener: (f) => (e.removeListener(own.get(f)), own.delete(f)),
+      hasListener: (f) => own.has(f),
+    };
+  };
+  // Bildirimsel kurallar (Chrome): yalnızca block; koşul resourceTypes ve responseHeaders (değerde * ve ?).
+  const RESOURCES = ['main_frame', 'sub_frame', 'stylesheet', 'script', 'image', 'font', 'object', 'xmlhttprequest', 'ping', 'csp_report', 'media', 'websocket', 'webtransport', 'webbundle', 'other'];
+  const glob = (v) => new RegExp('^' + v.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.') + '$', 'i');
+  const dnr = {
+    ResourceType: Object.fromEntries(RESOURCES.map((r) => [r.toUpperCase(), r])),
+    getDynamicRules: () => ipc('declarativeNetRequest.getDynamicRules', () => clone(b.rules)),
+    updateDynamicRules: ({ removeRuleIds = [], addRules = [] } = {}) => {
+      if (b.chromium < 122 && addRules.some((r) => r.condition.responseHeaders)) throw new TypeError("Error at property 'condition': Unexpected property: 'responseHeaders'.");
+      return ipc('declarativeNetRequest.updateDynamicRules', () => {
+        const kept = b.rules.filter((r) => !removeRuleIds.includes(r.id));
+        if (addRules.some((r) => kept.some((k) => k.id === r.id))) throw new Error('Rule with id 1 does not have a unique ID.');
+        b.rules = [...kept, ...clone(addRules)];
+        b.proxyLog.push({ t: clock.now, gen: b.gen, op: b.rules.length ? 'rule' : 'no rule' });
+      });
+    },
+  };
+  // Kural isteği keser mi? values: proxy'nin (ya da sitenin) istediği yöntemler; null: istek henüz gönderilmedi.
+  // Görünmeyen istek (who.unseen: başka eklentinin, tarayıcının kendisinin) hiçbir kurala takılmaz.
+  const blocked = (who, values) => !b.firefox && !who.unseen && b.rules.some(({ condition: c }) =>
+    c.resourceTypes?.includes(who.page ? 'main_frame' : 'xmlhttprequest') &&
+    (b.chromium < 128 ? values === null : !!values && c.responseHeaders.some((h) => h.header === 'proxy-authenticate' && h.values.some((v) => values.some((x) => glob(v).test(x))))));
 
   // ---- çalışan
   // Betiği çalıştırır: dönüşte üst düzey kod bitmiş, dinleyiciler kaydedilmiş, init() ilk depo okumasında beklemektedir.
@@ -867,16 +911,25 @@ function createBrowser(opts) {
         e.tDone = clock.now;
         if (heard()) fn();
       };
-      const onAbort = () => finish('aborted', () => reject(abortError()));
+      const onAbort = () => finish('aborted', () => reject(init.signal.reason));
       if (init.signal?.aborted) return onAbort();
       init.signal?.addEventListener('abort', onAbort);
       const from = who.page ? who.originUrl && { originUrl: who.originUrl } : b.firefox ? { originUrl: OWN_BG, documentUrl: OWN_BG } : { initiator: 'chrome-extension://' + EXT_ID };
+      // Chrome, kendi isteğinin neden düştüğünü eklentiye fetch() hatasından birkaç ms sonra olaylarla bildirir (ölçüldü).
+      const fail = (error, asked) => {
+        if (!b.firefox && heard() && !who.page) {
+          if (asked) later(() => heard() && fire('headersReceived', [{ ...about, statusCode: 407, responseHeaders: asked.map((value) => ({ name: 'Proxy-Authenticate', value })) }]), 2);
+          later(() => heard() && fire('errorOccurred', [{ ...about, error }]), 3);
+        }
+        finish('neterror', () => reject(new TypeError('Failed to fetch')));
+      };
       const about = { url, tabId: who.tabId, method: e.method, requestId: 'q' + ++reqSeq, ...from };
       const go = async (r) => {
         if (e.done) return;
         e.via = r.via;
         e.directive = r.directive;
         if (r.pacError) proxyError({ fatal: false, error: 'net::ERR_PAC_SCRIPT_FAILED', details: r.pacError });
+        if (blocked(who, null)) return fail('net::ERR_BLOCKED_BY_CLIENT');
         const hp = /^PROXY (\S+)$/.exec(r.directive)?.[1];
         // Eklenti vazgeçerse Chrome eklentiye 407 yanıtını verir, reddedilen tünelde gövdesi okunamaz (ölçüldü); sayfa ve
         // Firefox ağ hatası alır.
@@ -889,19 +942,30 @@ function createBrowser(opts) {
           if (p.error) {
             // Chrome, proxy'ye bağlanılamayınca (ağ kesikken de) onProxyError olayını üretir.
             if ((p.error === 'proxy' || (p.error === 'offline' && r.directive !== 'DIRECT')) && !b.firefox) proxyError({ fatal: true, error: 'net::ERR_PROXY_CONNECTION_FAILED', details: '' });
-            return finish('neterror', () => reject(new TypeError('Failed to fetch')));
+            return fail('net::ERR_PROXY_CONNECTION_FAILED');
           }
           const follow = p.redirect && !p.response && init.redirect !== 'manual';
           // Windows oturumu isteyen proxy: eklenti yanıtı kesmezse tarayıcı oturum bilgisini sormadan gönderir. Sitenin
           // kendisi de 407 ile isteyebilir (plan: status 407 ve başlığı): düz HTTP'de tarayıcı onu proxy'nin sanır.
-          const asks = hp && b.net.proxies[hp]?.signIn;
+          const wants = hp && b.net.proxies[hp]?.signIn;
+          const asks = typeof wants === 'function' ? wants(url) : wants;
           const site = !asks && hp && p.status === 407 && p.headers?.['Proxy-Authenticate'];
           if (b.firefox) {
             const cut = headers({ ...about, statusCode: asks ? 407 : (p.status ?? 200), responseHeaders: asks || site ? [{ name: 'Proxy-Authenticate', value: asks || site }] : [], proxyInfo: hp ? { host: hp.replace(/:\d+$/, ''), port: +hp.replace(/^.*:/, ''), type: 'http' } : null }, !asks && /^https:/.test(url) ? 'secure' : 'insecure');
             if (cut && (cut === true || (await cut))) return finish('cancelled', () => reject(new TypeError('NetworkError')));
             if (e.done) return;
           }
-          if (asks || (site && !/^https:/.test(url))) return b.signedIn.push(hp), finish('neterror', () => reject(new TypeError('Failed to fetch')));
+          const asked = String(asks || (/^https:/.test(url) ? '' : site) || '').split('\n').filter(Boolean);
+          if (blocked(who, asked)) return fail('net::ERR_BLOCKED_BY_CLIENT', asked);
+          if (asks || (site && !/^https:/.test(url))) {
+            b.signedIn.push(hp);
+            // Gönderilen oturumu da reddeden proxy: Chrome başlığı bildirir, sonra şifreyi eklentiye sorar (ölçüldü).
+            if (!b.firefox && !who.page && b.net.proxies[hp].refuses) {
+              fire('headersReceived', [{ ...about, statusCode: 407, responseHeaders: asked.map((value) => ({ name: 'Proxy-Authenticate', value })) }]);
+              await b.auth({ ...about, host: hp.replace(/:\d+$/, ''), port: +hp.replace(/^.*:/, '') });
+            }
+            return finish('neterror', () => reject(new TypeError('Failed to fetch')));
+          }
           e.status = p.response ? p.response.status : follow ? (p.status ?? 302) : p.redirect ? 0 : (p.status ?? 200);
           if (!who.page) answered(url, e.status);
           // İzlenen yönlendirmenin hedefi ayrı bir istektir: kendi rotasından geçer ve b.requests'e ayrıca yazılır.
@@ -918,7 +982,8 @@ function createBrowser(opts) {
       } else go(b.route(url));
     });
   }
-  b.pageFetch = (url, { tabId = 1, originUrl, ...init } = {}) => doFetch(String(url), init, { page: true, gen: 0, tabId, originUrl });
+  // unseen: başka bir eklentinin ya da tarayıcının kendi isteği (Chrome'da eklentiye ve kurallarına görünmez).
+  b.pageFetch = (url, { tabId = 1, originUrl, unseen, ...init } = {}) => doFetch(String(url), init, { page: true, gen: 0, tabId, originUrl, unseen });
   // Bir site WebRTC ile gerçek IP'yi görebilir mi? from: proxy'den açılmış 'page', içindeki boş 'frame', bağlanmadan önce
   // açılmış 'early' sekme. Firefox'un 'disable_non_proxied_udp' değeri yalnızca ilkini kapsar (gerçek tarayıcılarda ölçüldü).
   b.rtcShows = (from) => !(b.webrtc === 'proxy_only' || (b.webrtc === 'disable_non_proxied_udp' && (!b.firefox || from === 'page')));

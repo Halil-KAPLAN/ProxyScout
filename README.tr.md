@@ -153,16 +153,17 @@ Kendi Google istemcinizi kullanmak için (ör. bir çatalda):
   değiştirebilirler. Şifre girdiğiniz ya da hassas işlem yaptığınız sitelerde kullanmayın. HTTPS siteler
   uçtan uca şifreli kalır.
 - Windows: bir proxy, kullanıcı adı ve şifre yerine Windows oturumunuzu (NTLM ya da Negotiate)
-  isteyebilir. Chrome, Edge ve Opera buna size sormadan kendiliğinden yanıt verir: proxy, Windows hesap
-  adınızı ve şifrenizden hesaplanan bir yanıt alır; zayıf bir şifre bu yanıttan tahmin edilebilir. Bu,
-  böyle bir proxy yalnızca test edilirken de olabilir ve ProxyScout bunu bu tarayıcılarda engelleyemez.
-  Tarayıcının `AuthSchemes` ilkesi `basic,digest` yapılırsa kapanır
-  ([Chrome](https://chromeenterprise.google/policies/auth-schemes/),
+  isteyebilir. Tarayıcılar buna size sormadan kendiliğinden yanıt verir: proxy, Windows hesap adınızı ve
+  şifrenizden hesaplanan bir yanıt alır; zayıf bir şifre bu yanıttan tahmin edilebilir. ProxyScout bu
+  yanıtı testlerde ve sayfalarda engeller (Chrome, Edge ve Opera'da Chromium 128 ve sonrası). Bu yüzden Windows
+  oturumu isteyen bir proxy, kurumunuzunki de olsa, ProxyScout üzerinden çalışmaz; ProxyScout kapalıyken
+  kurumunuzun proxy'si her zamanki gibi çalışır. Bağlı olduğunuz proxy bu yanıtı, istediğini ProxyScout
+  fark edene kadar, tarayıcının ya da başka bir eklentinin kendi yaptığı bir istekten (örneğin güncelleme
+  denetimi) yine de alabilir. Onu da kapatmak için Chrome ve Edge'de tarayıcının `AuthSchemes` ilkesini
+  `basic,digest` yapın ([Chrome](https://chromeenterprise.google/policies/auth-schemes/),
   [Edge](https://learn.microsoft.com/deployedge/microsoft-edge-browser-policies/authschemes));
   Windows oturumuyla açılan kurum siteleri ve proxy'leri o zaman bu tarayıcıda çalışmaz. Firefox'ta
-  ProxyScout bu yanıtı testlerde ve sayfalarda keser; bu yüzden Windows oturumu isteyen bir proxy orada
-  çalışmaz. Bağlı olduğunuz proxy bunu Firefox'un kendi yaptığı bir istekten (örneğin güncelleme
-  denetimi) yine de alabilir: onu da kapatmak için `about:config` sayfasında
+  `about:config` sayfasında
   `network.automatic-ntlm-auth.allow-proxies` ve `network.negotiate-auth.allow-proxies` ayarlarını
   `false` yapın (Windows oturumuyla çalışan bir kurum proxy'si o zaman bu Firefox'ta çalışmaz).
 - Gizli pencereler, eklentiye orada izin vermedikçe proxy'den geçmez: Chrome ve Opera'da eklentinin
