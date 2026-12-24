@@ -80,7 +80,7 @@ ProxyScout, onlarca kaynaktan ücretsiz proxy listelerini indirir, her birini ge
 ■ TÜM TARAYICILARINIZDA AYNI LİSTE
 • Chrome senkronu: kurulum gerektirmez, varsayılan olarak açıktır; Ayarlar'dan kapatabilirsiniz.
 • Google Drive: "Google ile bağlan" deyin; liste Drive'ınızda yalnızca eklentinin erişebildiği gizli bir klasörde tutulur — Chrome, Edge, Brave… hepsinde aynı liste.
-• Kendi proxy'lerinizin kullanıcı adı ve şifreleri ile kendi liste adresleriniz yalnızca siz açarsanız senkronlanır.
+• Kendi proxy'lerinizin kullanıcı adı ve şifreleri ile Benim proxy'lerim liste adresleriniz yalnızca siz açarsanız senkronlanır.
 
 ■ DİĞER
 • Türkçe ve İngilizce arayüz (tarayıcı diline göre otomatik).
@@ -143,7 +143,7 @@ ProxyScout downloads free proxy lists from dozens of sources, really tests every
 ■ THE SAME LIST IN ALL YOUR BROWSERS
 • Chrome sync: no setup needed, on by default; you can turn it off in Settings.
 • Google Drive: click "Sign in with Google"; the list is kept in a hidden app folder in your Drive that only the extension can access — the same list in Chrome, Edge, Brave…
-• Usernames and passwords of your own proxies and the addresses of your own lists are synced only if you turn that on.
+• Usernames and passwords of your own proxies and the addresses of your My proxies lists are synced only if you turn that on.
 
 ■ MORE
 • English and Turkish interface (follows your browser language).
@@ -166,7 +166,7 @@ ProxyScout downloads free proxy lists from dozens of sources, really tests every
 | İzin / Permission | Gerekçe / Justification |
 | --- | --- |
 | `proxy` | Core feature: applies the user-selected proxy to the browser (PAC script) and turns it off again. Also used to route individual test requests to the proxy being tested. |
-| `storage`, `unlimitedStorage` | Stores the proxy list (thousands of entries), test results, favorites and settings locally. |
+| `storage`, `unlimitedStorage` | Stores the proxy list (thousands of entries), test results, favorites and settings locally. Browser sync (on by default, can be turned off in Settings) keeps a summary of the list, source choices and settings in `chrome.storage.sync`. |
 | `alarms` | Periodically checks whether the connected proxy still works (auto switch), refreshes the list addresses the user added as "My proxies" once an hour, runs the optional periodic re-test and schedules sync. |
 | `webRequest`, `webRequestAuthProvider` | Supplies the username/password of private HTTP proxies the user adds when the proxy asks for authentication (`onAuthRequired`). Only proxies in the user's list are answered: with their stored credentials, or, for a listed proxy that has none, by cancelling the challenge so that no login prompt opens during tests. A challenge from any other proxy is left to the browser. While a proxy is on or a test runs, `onHeadersReceived` and `onErrorOccurred` are listened to for the hosts of the extension's own test requests only, to tell a proxy that asks for a Windows sign-in from one that does not answer. The content of requests is not read, logged or modified. |
 | `declarativeNetRequestWithHostAccess` | Protects the user's Windows account. A proxy can answer with `Proxy-Authenticate: NTLM` or `Negotiate`; the browser then sends it the Windows account name and a response computed from the password, without asking the user. One dynamic rule blocks exactly these answers. It exists only while the extension's own proxy setting is in force (a proxy is on or a test runs) and is removed afterwards, so a company's own proxy keeps working. No other request is blocked, redirected or changed, and the extension does not learn which requests the rule matched. |
@@ -183,6 +183,7 @@ ProxyScout downloads free proxy lists from dozens of sources, really tests every
 İşaretlenecekler / Check:
 - **Authentication information** — usernames/passwords of private proxies the user adds and the addresses of "My proxies" lists (stored locally; written to the user's own browser sync storage or Google Drive app folder only if the user also turns on credential sync, which is off on new installs).
 - **Personally identifiable information** — only the e-mail address of the Google account, shown as "Connected as …", when the user turns on Google Drive sync.
+- **Location** — only if the form names "IP address" among its examples: the user's IP address is stored locally to recognise proxies that reveal it, and sent to ip-api.com for the country/city shown in "Show my IP".
 
 Hepsini onaylayın / Certify all three:
 - I do not sell or transfer user data to third parties, outside of the approved use cases.

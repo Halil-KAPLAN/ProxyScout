@@ -60,6 +60,10 @@ const list = (clean, max) => (v) => {
   return [...out];
 };
 
+// "Yalnızca bu siteler" girişi: tek satıra yazılmış siteler ("a.com, b.com") ayrılır, noktasız parçalar atılır;
+// geçerli bir giriş bölünmez.
+const siteEntries = (x) => (typeof x !== 'string' ? [] : cleanSiteEntry(x) ? [x] : x.split(/[\s,;]+/).filter((p) => p.includes('.')));
+
 const parses = (url) => {
   try {
     return !!new URL(url);
@@ -96,7 +100,7 @@ const RULES = {
   driveClientId: (v) => (typeof v === 'string' && v.trim().length <= 200 ? v.trim() : undefined),
   webrtcProtect: bool,
   routeOnly: bool,
-  onlySites: list(cleanSiteEntry, 500),
+  onlySites: (v) => list(cleanSiteEntry, 500)(Array.isArray(v) ? v.slice(0, 5000).flatMap(siteEntries) : v),
   syncCreds: bool,
 };
 
@@ -133,7 +137,7 @@ export const fieldMatches = (field, v) => (field.type === 'checkbox' ? field.che
  * @returns {Record<string, unknown>}
  */
 export function collectSettings(dirty, field, defaults = DEFAULT_SETTINGS) {
-  const lines = (text, clean) => [...new Set(String(text).split(/\r?\n/).map(clean).filter(Boolean))];
+  const lines = (text, clean, split = (x) => [x]) => [...new Set(String(text).split(/\r?\n/).flatMap(split).map(clean).filter(Boolean))];
   const out = {};
   for (const k of dirty) {
     const inp = Object.hasOwn(DEFAULT_SETTINGS, k) ? field(k) : null;
@@ -144,7 +148,7 @@ export function collectSettings(dirty, field, defaults = DEFAULT_SETTINGS) {
       const v = String(inp.value).trim() === '' ? NaN : Number(inp.value);
       out[k] = Number.isFinite(v) ? v : (defaults[k] ?? DEFAULT_SETTINGS[k]);
     } else if (k === 'bypass') out[k] = lines(inp.value, cleanBypassEntry);
-    else if (k === 'onlySites') out[k] = lines(inp.value, cleanSiteEntry);
+    else if (k === 'onlySites') out[k] = lines(inp.value, cleanSiteEntry, siteEntries);
     else out[k] = String(inp.value).trim();
   }
   return out;

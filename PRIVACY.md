@@ -1,6 +1,6 @@
 # ProxyScout — Gizlilik Politikası / Privacy Policy
 
-_Son güncelleme / Last updated: 23.12.2026_
+_Son güncelleme / Last updated: 24.12.2026_
 
 ## Türkçe
 
@@ -60,8 +60,8 @@ ayar eski haline döner. Bu izin başka hiçbir veriye erişmek için kullanılm
 **Senkronizasyon:**
 - _Tarayıcı senkronu_ **varsayılan olarak açıktır**; Ayarlar → Senkronizasyon'dan kapatabilirsiniz.
   Özet (çalışan proxy'ler, favoriler ve yıldızını kaldırdıklarınız, kendi proxy'leriniz, kaynak
-  seçimleri, ayarlar) tarayıcıya giriş
-  yaptığınız hesabın senkron alanında (`chrome.storage.sync`) saklanır: Chrome'da Google hesabınız,
+  seçimleri — "Benim proxy'lerim" açılmadan eklediğiniz listelerin adı ve adresi dahil —, ayarlar)
+  tarayıcıya giriş yaptığınız hesabın senkron alanında (`chrome.storage.sync`) saklanır: Chrome'da Google hesabınız,
   Edge'de Microsoft hesabınız, Firefox'ta Mozilla hesabınız (Firefox Sync). Tarayıcı bu veriyi yalnızca
   hesabınıza giriş yaptıysanız ve kendi senkronu açıksa hesabınıza yükler. Opera'da ve Android için
   Firefox'ta tarayıcı senkronu yoktur. Özet, onu yazan kurulumun rastgele bir kimliğini de taşır
@@ -161,8 +161,8 @@ other data.
 
 **Sync:**
 - _Browser sync_ is **on by default**; you can turn it off in Settings → Sync. A summary (working
-  proxies, favorites and those whose star you removed, your proxies, source choices, settings) is stored
-  in the sync storage
+  proxies, favorites and those whose star you removed, your proxies, source choices including the
+  name and address of lists you added without "My proxies", settings) is stored in the sync storage
   (`chrome.storage.sync`) of the account you are signed in to the browser with: your Google account in
   Chrome, your Microsoft account in Edge, your Mozilla account in Firefox (Firefox Sync). The browser
   uploads it only if you are signed in and the browser's own sync is on. Opera and Firefox for Android

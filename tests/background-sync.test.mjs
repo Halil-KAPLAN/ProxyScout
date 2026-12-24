@@ -202,7 +202,38 @@ test('K21: yükseltilen kurulumun ayar damgası, ayarların hepsi varsayılanda 
   const b = await mockBrowser(t, { local: local({ settings: {}, proxies: [fav('31.1.0.1')], sync: old }) });
   await b.cmd('syncNow');
   const snap = b.syncSnapshot();
-  assert.deepEqual([snap.settingsTs, snap.keyTs, snap.sourcesTs, snap.srcTs], [T, {}, T, {}]);
+  // Yönlendirme ayarları varsayılanda da damgalıdır (K193), ötekiler değil.
+  assert.deepEqual([snap.settingsTs, snap.keyTs, snap.sourcesTs, snap.srcTs], [T, { bypass: T, routeOnly: T, onlySites: T }, T, {}]);
+});
+
+test('K193: 1.2.7\'de varsayılana döndürülen yönlendirme ayarı yükseltmeden sonra da öyle kalır: başka cihazın eski değeri bağlıyken siteleri doğrudan bağlantıya çıkarmaz', async (t) => {
+  const T = START - 60 * MIN;
+  const start = () => mockBrowser(t, { local: local({
+    settings: QUIET, proxies: [px({ host: '31.1.0.1' })], active: { enabled: true, id: P1, autoSwitch: false, since: 1 },
+    sync: { deviceId: 'dev-A', settingsTs: T, chrome: { lastCheck: START } }, // 1.2.7: damga haritaları yok
+  }) });
+  const old = { routeOnly: true, onlySites: ['netflix.com'], bypass: ['*.example'] };
+  const seen = async (b) => {
+    await b.advance(500);
+    const { settings: s } = await b.state();
+    return [s.routeOnly, s.onlySites, s.bypass.includes('*.example'), b.route('https://banka.example/').directive];
+  };
+  const kept = [false, [], false, 'PROXY 31.1.0.1:8080'];
+  // Öteki cihaz hâlâ 1.2.7'de (tek damga) ya da yükseltilmiş (ayar başına damga): seçimi buradakinden eski.
+  let b = await start();
+  const { keyTs, srcTs, acks, partial, ...snap } = remoteSnap({ at: b.now, settings: { ...DEFAULT_SETTINGS, ...old }, settingsTs: T - MIN });
+  await arrive(b, { pxs_meta: { ts: snap.ts, device: snap.device, parts: 1, count: 0 }, pxs_0: await compress(snap) });
+  assert.deepEqual(await seen(b), kept);
+  await b.close();
+  b = await start();
+  await arrive(b, await remoteItems({ at: b.now, settings: old, keyTs: { routeOnly: T - MIN, onlySites: T - MIN, bypass: T - MIN } }));
+  assert.deepEqual(await seen(b), kept);
+  // Buradaki karar özete damgasıyla girer; öteki cihaz da onu alır.
+  await b.cmd('syncNow');
+  assert.deepEqual([b.syncSnapshot().settings.routeOnly, b.syncSnapshot().keyTs.routeOnly], [false, T]);
+  // Yükseltmeden sonra ya da buradaki karardan sonra yapılan seçim ise alınır.
+  await arrive(b, await remoteItems({ at: b.now, settings: old, keyTs: { routeOnly: T + MIN, onlySites: T + MIN, bypass: T - MIN } }));
+  assert.deepEqual(await seen(b), [true, ['netflix.com'], false, 'DIRECT']);
 });
 
 test('senkron: elle "ölü" işaretleme, içe aktarma ve biten test de bir dakika sonra gönderim kurar', async (t) => {

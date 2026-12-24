@@ -588,15 +588,19 @@ export function stampSources(prev, next, srcTs, srcDel, now = Date.now()) {
   return { srcTs: out, srcDel: tombList(dels), changed };
 }
 
+// Yükseltmede varsayılanda da damga alırlar: başka cihazın eski değeri siteleri doğrudan bağlantıya çıkarmasın.
+const ROUTING = ['bypass', 'routeOnly', 'onlySites'];
+
 // 1.2.7'den yükseltme (damga haritaları yok): varsayılandan farklı her ayar ve kaynak seçimi ile kullanıcı kaynakları
 // o sürümün tek damgasını alır (yoksa 1: değiştirilmemişten yeni, her gerçek değişiklikten eski).
 export function initSyncMeta({ settings, settingsTs, sources, sourcesTs, keyTs, srcTs } = {}) {
   if (!isObj(keyTs)) {
     keyTs = {};
-    const t = stamp(settingsTs, Infinity) || 1;
+    const known = stamp(settingsTs, Infinity);
+    const t = known || 1;
     for (const [k, def] of Object.entries(DEFAULT_SETTINGS)) {
       if (LOCAL_ONLY_SETTINGS.includes(k) || !isObj(settings) || !Object.hasOwn(settings, k)) continue;
-      if (JSON.stringify(settings[k]) !== JSON.stringify(def)) keyTs[k] = t;
+      if ((known && ROUTING.includes(k)) || JSON.stringify(settings[k]) !== JSON.stringify(def)) keyTs[k] = t;
     }
   }
   if (!isObj(srcTs)) {

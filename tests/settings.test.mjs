@@ -110,6 +110,21 @@ test('"yalnızca bu siteler" listesi: site girişleri gibi temizlenir (baştaki 
   assert.equal(one('onlySites', Array.from({ length: 800 }, (_, i) => `h${i}.example`)).length, 500);
 });
 
+test('K194: "yalnızca bu siteler" listesinde tek satıra yazılan siteler de geçerlidir: liste boşalıp bütün trafik sessizce proxy\'ye girmez', () => {
+  // 1.2.7 böyle bir satırı tek giriş olarak saklıyordu.
+  for (const line of ['netflix.com, www.youtube.com', 'netflix.com youtube.com', 'netflix.com;youtube.com,', ' netflix.com ,,\tyoutube.com ']) {
+    assert.deepEqual(one('onlySites', [line]), ['netflix.com', 'youtube.com'], line);
+    const f = { onlySites: { type: 'textarea', value: `${line}\n*.example.org` } };
+    assert.deepEqual(collectSettings(['onlySites'], (k) => f[k]), { onlySites: ['netflix.com', 'youtube.com', '*.example.org'] }, line);
+  }
+  // Bozuk giriş siteye dönüşmez.
+  assert.deepEqual(one('onlySites', ['a b', 'netflix.com # film']), ['netflix.com']);
+  // Kendi başına geçerli bir giriş bölünmez (adresin yolundaki virgül).
+  assert.deepEqual(one('onlySites', ['https://www.netflix.com/a,b.com']), ['netflix.com']);
+  // Çok büyük bir dizi (senkrondan) sınırlı sürede işlenir.
+  assert.equal(one('onlySites', Array.from({ length: 200000 }, (_, i) => `h${i}.example, k${i}.example`)).length, 500);
+});
+
 test('Drive istemci kimliği: kırpılmış metin, en çok 200 karakter', () => {
   assert.equal(one('driveClientId', '  123-abc.apps.googleusercontent.com \n'), '123-abc.apps.googleusercontent.com');
   assert.equal(one('driveClientId', 'x'.repeat(200)).length, 200);

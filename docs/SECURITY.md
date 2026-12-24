@@ -5,7 +5,7 @@ rarely shows up as a crash. It shows up as a request that quietly leaves from th
 password that reaches the wrong server, or a list that calls dead proxies alive.
 
 This file records the rules the code keeps, why each one exists and which tests enforce it. It was
-written after the code audit of version 1.2.7; the findings (K1 to K192) are listed at the end.
+written after the code audit of version 1.2.7; the findings (K1 to K194) are listed at the end.
 [DEVELOPMENT.md](DEVELOPMENT.md) explains how things work; this file says what must not break.
 
 **Read it before changing anything under `extension/`, `tools/` or `.github/`.**
@@ -559,8 +559,11 @@ sources. Guards: `tests/sync.test.mjs` K10, K66, K73.
 
 **Y2. Merging is per item.** Each setting and each source has its own stamp (`keyTs`, `srcTs`),
 deleted sources leave a tombstone (`srcDel`), and stamps from the future are clamped. A new device
-that changed one setting used to wipe the settings and sources of every other device.
-Guards: `tests/sync.test.mjs` K21, K10, K53; `bg` K10; `tests/background-sync.test.mjs` K72.
+that changed one setting used to wipe the settings and sources of every other device. An installation
+upgraded from 1.2.7 gives that version's one stamp to what differs from the default, and to the routing
+settings (`bypass`, `routeOnly`, `onlySites`) also at their default: otherwise an older choice of another
+device would send sites around the connected proxy.
+Guards: `tests/sync.test.mjs` K21, K10, K53; `bg` K10; `tests/background-sync.test.mjs` K72, K193.
 
 **Y3. Passwords leave the device only by a choice made on this device.** `syncCreds` is off unless
 the user switched it on (or the installation had already synced before the setting existed), and on
@@ -1121,6 +1124,8 @@ denetimi…").
 | K190 | (guard for K188) In a Chromium that does not know the header condition, or ignores it, the rule is not used: it would block every page | `bg` K190 |
 | K191 | A connected proxy that asks for the Windows sign-in still got it from requests the rule cannot see (other extensions, Edge itself), also at the start of the browser | `bg` K191 |
 | K192 | Switching off, or another extension taking the proxy setting, while a check was under way: the answer came after the protection had gone, and the browser sent the Windows sign-in | `bg` K192 |
+| K193 | After the upgrade from 1.2.7, "only these sites" or a bypass list the user had put back to the default was switched on again by an older copy of another device: while connected, sites left with the real IP | `tests/background-sync.test.mjs` K193 |
+| K194 | Several sites typed on one line of "only these sites" were dropped: the list was empty and all traffic went through the proxy without a word | `tests/settings.test.mjs` K194 |
 
 ## Known limits
 
@@ -1222,6 +1227,9 @@ trade-off.
   hours; a device with a change of its own overwrites it at once (Y8). Two copies in a row that were
   mixed from two writes can therefore take six hours to be repaired.
 - **Bypass entries saved by an older version** are rewritten into the cleaned form at the upgrade.
+- **A setting or built-in source put back to its default under 1.2.7** can take another device's older
+  choice after the upgrade; only the routing settings are protected (Y2). A change 1.2.7 never sent waits
+  for the next change or finished test on that device.
 - **Clocks up to five minutes apart are compared as they are:** within that time the choice of the clock
   that runs ahead wins. With more than five minutes between them the stamps are converted (Y19), and an
   older choice can still win in two cases: when both were made before the first one had reached the other

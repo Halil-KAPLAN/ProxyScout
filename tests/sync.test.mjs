@@ -725,13 +725,16 @@ test('K21: 1.2.7\'den yükseltilen kurulumun damgaları (initSyncMeta)', () => {
   const settings = sanitizeSettings({ ...CUSTOM_SETTINGS, driveClientId: 'kimlik', syncChrome: false });
   const sources = [custom('custom-a'), ...toggle(defaults(), 'spys', true).map((s) => (s.id === 'roosterkid' ? { ...s, types: undefined } : s))];
   const m = initSyncMeta({ settings, settingsTs: 500, sources, sourcesTs: 700 });
-  // Varsayılandan farklı her ayar o sürümün tek damgasını alır; cihaza özgü ayarlar ve varsayılanda kalanlar almaz.
+  // Varsayılandan farklı her ayar o sürümün tek damgasını alır; cihaza özgü ayarlar ve varsayılanda kalanlar almaz
+  // (yönlendirme ayarları varsayılanda da alır, bkz. K193).
   assert.deepEqual(m.keyTs, Object.fromEntries(Object.keys(CUSTOM_SETTINGS).map((k) => [k, 500])));
   assert.deepEqual(m.srcTs, { 'custom-a': 700, spys: 700, roosterkid: 700 });
   // Damga hiç yoksa 1: değiştirilmemişten (0) yeni, gerçek her değişiklikten eski.
   const z = initSyncMeta({ settings, settingsTs: 0, sources, sourcesTs: undefined });
   assert.ok(Object.values(z.keyTs).every((t) => t === 1) && Object.values(z.srcTs).every((t) => t === 1));
-  assert.deepEqual(initSyncMeta({ settings: sanitizeSettings(), settingsTs: 500, sources: defaults(), sourcesTs: 700 }), { keyTs: {}, srcTs: {} });
+  assert.deepEqual(initSyncMeta({ settings: sanitizeSettings(), settingsTs: 500, sources: defaults(), sourcesTs: 700 }), { keyTs: { bypass: 500, routeOnly: 500, onlySites: 500 }, srcTs: {} });
+  // Hiç değiştirilmemiş kurulumda (damga yok) onlar da damgasızdır.
+  for (const settingsTs of [0, undefined]) assert.deepEqual(initSyncMeta({ settings: sanitizeSettings(), settingsTs, sources: defaults(), sourcesTs: 700 }).keyTs, {});
   // Var olan haritalar aynen döner.
   const keyTs = { lang: 9 };
   const srcTs = {};
