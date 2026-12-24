@@ -8,7 +8,7 @@ import { formatProxy, needsPassword } from './lib/parse.js';
 import { collectSettings, fieldMatches, shownSetting, routeScope } from './lib/settings.js';
 import { sourceTypes, enabledTypes, sourceHome } from './lib/sources.js';
 import { siteInfo, siteList, normalizeSiteUrl, shortMs } from './lib/sites.js';
-import { IS_FIREFOX, credsSyncAllowed, requestCredsSync, storeReviewUrl, incognitoAllowed } from './lib/platform.js';
+import { IS_FIREFOX, RTC_SHUT, credsSyncAllowed, requestCredsSync, storeReviewUrl, incognitoAllowed } from './lib/platform.js';
 
 const langSetting = await initLang();
 if (IS_FIREFOX) document.querySelector('[data-i18n="set.syncChrome"]')?.setAttribute('data-i18n', 'set.syncFirefox');
@@ -736,7 +736,7 @@ async function webrtcBlocked() {
   if (!pol) return null;
   try {
     const d = await pol.get({});
-    return d.value === 'disable_non_proxied_udp';
+    return d.value === RTC_SHUT;
   } catch {
     return null;
   }

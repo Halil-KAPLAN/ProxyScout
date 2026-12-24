@@ -34,3 +34,26 @@ export class Throttle {
     return this.#seen.get(key(url))?.until || 0;
   }
 }
+
+// Binlerce açık bağlantı tarayıcının (macOS: 8192 dosya) ya da bilgisayarın (Windows: 16.384 yerel port) sınırına
+// dayanırsa kullanıcının kendi sayfaları da açılmaz.
+const OPEN_MAX = 6000;
+const KEPT = 300; // sn: yanıt gelen bağlantı yaklaşık bu kadar açık kalır (Chrome'da proxy kapatana dek)
+const CLOSED = 120; // sn: kapanan bağlantının portunu Windows bu kadar sonra yeniden verir
+
+export class OpenConnections {
+  #ends = new Map(); // boşalacağı saniye → bağlantı sayısı
+  #n = 0;
+
+  answered(now, closed) {
+    const s = Math.ceil(now / 1000) + (closed ? CLOSED : KEPT);
+    this.#ends.set(s, (this.#ends.get(s) || 0) + 1);
+    this.#n++;
+  }
+
+  // Yeni bir bağlantıdan önce beklenecek süre (ms).
+  wait(now) {
+    for (const [s, n] of this.#ends) if (s * 1000 <= now) this.#ends.delete(s), (this.#n -= n);
+    return this.#n < OPEN_MAX ? 0 : Math.ceil(Math.min(...this.#ends.keys()) * 1000 - now);
+  }
+}

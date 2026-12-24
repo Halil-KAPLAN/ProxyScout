@@ -24,8 +24,9 @@ const MAX_ACKS = 32; // onay haritasındaki cihaz (en yenileri)
 // Gelen her damga en çok bu kadar ileride sayılır (pay: küçük saat farkları ve dakikaya yuvarlama); yoksa saati
 // ileride bir cihazın damgası yerelde kalıcı olur, o tarihe dek hiçbir değişiklik üstün gelemezdi.
 const FUTURE_MS = 5 * 60000;
-// Geçerli (sonlu, pozitif) damga, en çok max; değilse 0.
-const stamp = (v, max) => (Number.isFinite(v) && v > 0 ? Math.min(v, max) : 0);
+const SAME_MS = 60 * 60000;
+// Geçerli (sonlu, pozitif) damga, en çok max (işlevse onun çevirdiği an); değilse 0.
+const stamp = (v, max) => (Number.isFinite(v) && v > 0 ? (typeof max === 'function' ? max(v) : Math.min(v, max)) : 0);
 // Başka cihazdan gelen bir anı (ör. storage.sync'teki özet anı) aynı kuralla sınırlar.
 export const clampTs = (ts, now = Date.now()) => stamp(ts, now + FUTURE_MS);
 
@@ -117,7 +118,9 @@ function unpackProxy(r, max, old) {
     const ct = stamp(Math.round(num(cts) * 60000), max);
     if (ct) p.credTs = ct;
   } else if (fl & 4) p.needsAuth = true;
-  if (favTs !== undefined || (old && p.mine)) p.favTs = old ? p.flagTs : stamp(Math.round(num(favTs) * 60000), max);
+  const fav = stamp(Math.round(num(favTs) * 60000), max);
+  // Saat farkı çevrilirken eklemeden önce verilmiş favori kararı öne geçmesin (sıraları, şifresiz yeniden eklemeyi gösterir).
+  if (favTs !== undefined || (old && p.mine)) p.favTs = old ? p.flagTs : num(favTs) < num(fts) ? Math.min(fav, Math.max(0, p.flagTs - 1)) : fav;
   return p;
 }
 
@@ -181,9 +184,9 @@ function tombstones(list, max = Infinity) {
 }
 const tombList = (m) => [...m].sort((a, b) => b[1] - a[1]).slice(0, MAX_TOMBSTONES);
 
-// state: { proxies, settings, settingsTs, sources, sourcesTs, device } ve isteğe bağlı keyTs, srcTs, srcDel, creds.
+// state: { proxies, settings, settingsTs, sources, sourcesTs, device } ve isteğe bağlı keyTs, srcTs, srcDel, acks, whole, seen, pairs, creds.
 // creds = false: kullanıcı adı/şifreler ve "Benim proxy'lerim" kaynakları yazılmaz. Eski sürüm yalnızca *Ts'ye bakar.
-export function buildSnapshot({ proxies, settings, settingsTs, sources, sourcesTs, device, keyTs, srcTs, srcDel, acks, creds = true }, maxProxies) {
+export function buildSnapshot({ proxies, settings, settingsTs, sources, sourcesTs, device, keyTs, srcTs, srcDel, acks, whole, seen, pairs, creds = true }, maxProxies) {
   const s = { ...settings };
   for (const k of LOCAL_ONLY_SETTINGS) delete s[k];
   // Varsayılan kaynaklar için yalnızca seçimler; kullanıcı kaynakları bilinen alanlarıyla.
@@ -203,6 +206,7 @@ export function buildSnapshot({ proxies, settings, settingsTs, sources, sourcesT
   const top = (base, ...ts) => Math.max(stamp(base, Infinity), ...ts);
   // Şifre ya da liste adresi dışarıda kaldıysa özet bunu söyler: onları paylaşan bir cihaz yeniden yazar.
   const partial = !creds && (src.length < all.length || list.some((p) => p.user));
+  const [merged, full] = [acks, whole ?? acks].map((m) => mergeAcks(m, {}, Infinity));
   return {
     v: SNAPSHOT_VERSION,
     ts: Date.now(),
@@ -219,7 +223,12 @@ export function buildSnapshot({ proxies, settings, settingsTs, sources, sourcesT
     ...(dels && { srcDel: dels }),
     ...(partial && { partial }),
     // Boş harita da gider: haritası olmayan özet eski sürümdendir ve hiçbir şey söylemez (bkz. lacksPush).
-    acks: mergeAcks(acks, {}, Infinity),
+    acks: merged,
+    // Şifreleri ve liste adresleriyle birlikte alınmış olanlar, farklıysa (eksik kopya için söylenecek bir şey yok).
+    ...(!partial && JSON.stringify(full) !== JSON.stringify(merged) && { whole: full }),
+    // Yazanın kendisinin aldığı son özetler, kimlikleriyle: onay anı kırpılır, saati ileri cihaz kendini orada bulamazdı.
+    ...(seen?.length && { seen }),
+    ...(isObj(pairs) && Object.keys(pairs).length && { pairs }),
     proxies: list.map((p) => packProxy(p, creds)),
   };
 }
@@ -228,9 +237,9 @@ export function buildSnapshot({ proxies, settings, settingsTs, sources, sourcesT
 // gider; alan cihaz, kendi son gönderiminin özeti yazan cihaza ulaşıp ulaşmadığını buradan anlar.
 function mergeAcks(mine, snap, max) {
   const all = new Map();
-  const put = (k, v) => typeof k === 'string' && SOURCE_ID.test(k) && stamp(v, max) > (all.get(k) || 0) && all.set(k, stamp(v, max));
-  for (const m of [mine, snap.acks]) if (isObj(m)) for (const k of Object.keys(m).slice(0, MAX_ACKS * 2)) put(k, m[k]);
-  put(snap.device, snap.ts);
+  const put = (k, t) => typeof k === 'string' && SOURCE_ID.test(k) && t > (all.get(k) || 0) && all.set(k, t);
+  for (const [m, cap] of [[mine, Infinity], [snap.acks, max]]) if (isObj(m)) for (const k of Object.keys(m).slice(0, MAX_ACKS * 2)) put(k, tsOf(m, k, cap));
+  put(snap.device, stamp(snap.ts, max));
   return Object.fromEntries([...all].sort((a, b) => b[1] - a[1]).slice(0, MAX_ACKS));
 }
 
@@ -238,7 +247,20 @@ function mergeAcks(mine, snap, max) {
 // haritadan düşüp yeniden göndermesin.
 const acked = (acks, device) => (Object.hasOwn(acks, device) || Object.keys(acks).length < MAX_ACKS ? tsOf(acks, device) : Infinity);
 // Özeti yazan cihaz, bu cihazın sent anındaki gönderimini almamış mı? Harita taşımayan (eski sürüm) özette bilinmez.
-export const lacksPush = (snap, device, sent) => sent > 0 && isObj(snap?.acks) && acked(snap.acks, device) < sent;
+const took = (snap, device, ts) => Array.isArray(snap.seen) && snap.seen.includes(snapshotId({ device, ts }));
+export const lacksPush = (snap, device, sent, acks = snap?.acks) => sent > 0 && isObj(snap?.acks) && !took(snap, device, sent) && acked(acks, device) < sent;
+// Bu cihazın gönderdiği şifreler ve liste adresleri özette eksik mi? Yazan onları koymamış ya da bu cihazın gönderimini
+// yalnızca onları koymayan bir cihazın kopyası üzerinden almış olabilir.
+const wholeOf = (snap) => (isObj(snap.whole) ? snap.whole : snap.acks);
+export const lacksSecrets = (snap, device, sent) => snap.partial === true || lacksPush(snap, device, sent, wholeOf(snap));
+// Kimliği (cihaz@an) verilen kopyadaki her şey bu özette de var mı: aynı cihazın ondan eski olmayan özeti ya da onu almış
+// bir cihazınki. Bilinmiyorsa yok sayılır.
+export function holdsCopy(snap, id) {
+  const at = id.lastIndexOf('@');
+  const [device, ts] = [id.slice(0, at), +id.slice(at + 1)];
+  if (snap.device === device) return snap.ts >= ts;
+  return isObj(snap.acks) && (took(snap, device, ts) || tsOf(wholeOf(snap), device) >= ts);
+}
 
 /**
  * Saati bir süre ileride kalmış cihazın kendi damgalarını şimdiye çeker: yoksa saat düzelince de her birleştirmeyi
@@ -255,7 +277,7 @@ export function clampLocalStamps(local, now = Date.now()) {
   for (const d of Array.isArray(local.srcDel) ? local.srcDel : []) if (Array.isArray(d)) meta = fix(d, 1) || meta;
   for (const k of ['settingsTs', 'sourcesTs']) meta = fix(local, k) || meta;
   // İlerideki onay silinir: bu cihazın almadığı bir gönderimi "alındı" gösterip yeniden gönderilmesini engellerdi.
-  if (isObj(local.acks)) for (const k of Object.keys(local.acks)) if (local.acks[k] > max) meta = delete local.acks[k];
+  for (const m of [local.acks, local.whole]) if (isObj(m)) for (const k of Object.keys(m)) if (m[k] > max) meta = delete m[k];
   // Görülen özet anı sıfırlanır: ileride kalırsa diğer cihazların özetleri "eski" sayılıp hiç alınmaz.
   for (const s of Array.isArray(local.status) ? local.status : []) {
     if (isObj(s)) for (const k of ['seenTs', 'lastPush', 'lastPull', 'lastCheck', 'sent', 'healAt', 'failedAt']) meta = fix(s, k, k === 'seenTs' ? 0 : now) || meta;
@@ -269,29 +291,87 @@ export function clampLocalStamps(local, now = Date.now()) {
   return { ids, meta };
 }
 
+// Doğrudan alınan kopyaların saatleri: cihaz → [yazıldığı an (onun saati), alındığı an (bu cihazın saati)].
+const pairOf = (map, k) => {
+  const p = isObj(map) && Object.hasOwn(map, k) ? map[k] : null;
+  return Array.isArray(p) && stamp(p[0], Infinity) && stamp(p[1], Infinity) ? p : [0, 0];
+};
+function withPair(map, { device, ts }, now) {
+  if (typeof device !== 'string' || !SOURCE_ID.test(device) || !stamp(ts, Infinity) || pairOf(map, device)[0] === ts) return map;
+  return Object.fromEntries(Object.entries({ ...map, [device]: [ts, now] }).sort((a, b) => b[1][1] - a[1][1]).slice(0, MAX_ACKS));
+}
+
+// Saatleri ayrı cihazların damgaları bu cihazın saatine çevrilir: ileri saatlinin farkı kopyasının anından bilinir, geri
+// saatlininki bu cihazın (me) son gönderimini hangi anda aldığından. Eski sürümün kopyası bunları söylemez.
+function clockOf(snap, me, now, pairs) {
+  const limit = now + FUTURE_MS;
+  const ts = stamp(snap.ts, Infinity);
+  const ahead = isObj(snap.acks) && ts > limit ? ts - now : 0;
+  const [sent, taken] = pairOf(snap.pairs, me);
+  // Ondan sonra alınan bir kopyası daha kısa sürede geldiyse saati düzelmiştir: eski fark geçersizdir.
+  const [wrote, got] = pairOf(pairs, snap.device);
+  const at = sent <= now && !(got >= sent && got - wrote < sent - taken) ? taken : 0;
+  const gap = at && Math.max(0, sent - at);
+  const holds = gap > 0 && ts + gap <= limit; // saati o gönderimden sonra düzelmemiş
+  const cap = (t) => (ahead && t > now ? Math.min(Math.max(t - ahead, 1), now) : Math.min(t, limit));
+  const read = (t) => (holds && t > at ? Math.min(t + gap, now) : cap(t));
+  // Uzaktaki damga yeniyse saklanacak an, değilse 0. Gönderimi almadan önceki damga çevrilmez, yazanın saatinde
+  // karşılaştırılır: çevrilseydi eski karar her kopyada biraz daha yeni görünürdü.
+  const stampOf = (theirs, ours) => {
+    if (theirs > ours) return theirs;
+    const raw = holds ? theirs <= at : ours <= sent;
+    return gap && raw && ours > at && theirs > ours - (ours % STEP) - gap ? Math.max(Math.min(theirs + gap, now), ours + STEP) : 0;
+  };
+  const apart = ahead > 0 || gap > 0;
+  // same: değer aynı. Çevrilen damga teslim süresi kadar şaşar; saatten azıyla yeni görünen, aynı kararın kendisidir.
+  const newer = (theirs, ours = 0, same = false) => {
+    const t = stampOf(theirs, ours);
+    return same && apart && ours && t - ours < SAME_MS ? 0 : t;
+  };
+  return { cap, read, newer, apart };
+}
+
 const TEST_FIELDS = ['status', 'anon', 'ssl', 'sslMs', 'latency', 'lastCheck', 'ok', 'fail', 'country', 'city'];
 
 /**
  * Uzak özeti yerel duruma uygular; değişen nesneler ve damgalar local üzerinde güncellenir (çağıran geri almalıdır).
  * @param {object} local { proxies: Map, settings, settingsTs, keyTs, sources, sourcesTs, srcTs, srcDel, acks }
  * @param {object} snap Uzak özet; kendi anı (ts) da yerinde sınırlanır (çağıran onu "görüldü" işareti olarak saklar).
- * @param {{ now?: number, maxProxies?: number }} [opts] now: sınama için saat.
- * @returns {{ added, updated, healed, settings: boolean, sources: boolean }} healed: yalnızca damgası düzeltilen proxy'ler.
+ * @param {{ now?: number, maxProxies?: number, device?: string }} [opts] now: sınama için saat; device: bu cihazın kimliği.
+ * @returns {{ added, updated, healed, settings: boolean, sources: boolean, differs?: true }} healed: yalnızca damgası
+ *   düzeltilen proxy'ler; differs: saat çevirisi kararı değiştirdi, birleşik durum yeniden gönderilmeli.
  */
 export function mergeSnapshot(local, snap, opts) {
-  const res = { added: [], updated: [], healed: [], settings: false, sources: false };
-  if (!isObj(snap) || snap.v !== SNAPSHOT_VERSION) return res;
+  if (!isObj(snap) || snap.v !== SNAPSHOT_VERSION) return { added: [], updated: [], healed: [], settings: false, sources: false };
   const now = opts?.now ?? Date.now();
-  const max = now + FUTURE_MS;
-  snap.ts = stamp(snap.ts, max);
+  const clock = clockOf(snap, opts?.device, now, local.pairs);
+  // Saati yazanınkinden ayrı olmayan (ya da farkı bilmeyen) cihaz bu kopyayı ham damgalarıyla okur. O başka karar verirse
+  // buradaki sonuç söylenmelidir: kimse yazmazsa cihazlar ayrı değerlerde kalırdı.
+  const plain = clock.apart && structuredClone(Object.fromEntries(MERGED.map((k) => [k, local[k]])));
+  if (plain) merge(plain, { ...snap }, opts, now, clockOf({ ts: snap.ts }, '', now));
+  const res = merge(local, snap, opts, now, clock);
+  if (plain && valuesOf(plain) !== valuesOf(local)) res.differs = true;
+  return res;
+}
+
+const MERGED = ['proxies', 'settings', 'settingsTs', 'keyTs', 'sources', 'sourcesTs', 'srcTs', 'srcDel', 'acks', 'whole', 'pairs'];
+// Kullanıcının gördüğü değerler (damgalar ve test ayrıntıları dışında).
+const valuesOf = ({ settings, sources, proxies }) => JSON.stringify([settings, sources, [...proxies.values()].map((p) => [p.id, !!p.fav, !!p.mine, p.user, p.pass, p.needsAuth, p.status])]);
+
+function merge(local, snap, opts, now, { cap, read, newer }) {
+  const res = { added: [], updated: [], healed: [], settings: false, sources: false };
+  if (isObj(snap.acks)) local.pairs = withPair(local.pairs, snap, now);
+  snap.ts = stamp(snap.ts, cap);
   res.healed = clampLocalStamps(local, now).ids;
-  const acks = mergeAcks(local.acks, snap, max);
-  if (Object.keys(acks).length) local.acks = acks;
+  // Onaylar yalnızca geri çevrilir: ileri alınan onay, ulaşmamış bir gönderimi alınmış gösterirdi.
+  const acks = mergeAcks(local.acks, snap, cap);
+  const whole = mergeAcks(local.whole ?? local.acks, { ...snap, acks: snap.partial === true ? null : wholeOf(snap) }, cap);
+  if (Object.keys(acks).length) Object.assign(local, { acks, whole });
   // Bu cihazın eksiksiz indirdiği "Benim proxy'lerim" listesinden eski kayıt eklenmez: listede olsaydı burada da
   // olurdu (diğer cihazın henüz yenilemediği liste, buradan çıkarılan adresleri geri getirirdi).
   const lists = new Map((Array.isArray(local.sources) ? local.sources : []).filter((s) => s?.custom && s.mine && s.lastFull > 0).map((s) => [s.id, s.lastFull]));
   for (const row of Array.isArray(snap.proxies) ? snap.proxies.slice(0, MAX_ROWS) : []) {
-    const r = unpackProxy(row, max, !isObj(snap.acks));
+    const r = unpackProxy(row, read, !isObj(snap.acks));
     if (!r) continue; // geçersiz satır
     const l = local.proxies.get(r.id);
     if (!l) {
@@ -302,10 +382,23 @@ export function mergeSnapshot(local, snap, opts) {
       continue;
     }
     let changed = false;
-    // Şifre bilinmeden yapılan test, şifresi olan proxy hakkında bir şey söylemez (407 alan proxy "ölü" görünür).
+    const sameUser = r.user === l.user && r.pass === l.pass;
+    const sameLock = l.user ? sameUser || r.needsAuth : !r.user && r.needsAuth === l.needsAuth;
+    const flagTs = newer(r.flagTs, l.flagTs, !r.fav === !l.fav && !r.mine === !l.mine && sameLock);
+    // Şifre gerekip gerekmediğini kaydı en son ekleyen bilir (damgası eklemenindir, favori kararının değil); kayıt burada
+    // da eklendiyse eski kopya onu kilitlemez.
+    const adds = r.mine && r.flagTs > favTsOf(r);
+    const added = adds && flagTs;
+    const lock = added ? r.needsAuth : l.needsAuth ?? (!l.mine || (adds && r.flagTs === l.flagTs) ? r.needsAuth : undefined);
+    // Şifre bilinmeden yapılan test, şifresi olan proxy hakkında bir şey söylemez (407 alan proxy "ölü" görünür): şifreyi
+    // ya da gerektiğini şimdi öğrenen eski sonucu da alır, iki taraf da şifresizse yenisi geçerlidir.
     const blind = (p) => !p.user && p.needsAuth === undefined;
-    if (blind(r) === blind(l) ? r.lastCheck > (l.lastCheck || 0) : blind(l) && r.lastCheck > 0) {
+    const learns = blind(l) && (r.user || lock);
+    const open = !l.user && !lock && blind(r);
+    const lastCheck = learns ? r.lastCheck : (open || blind(r) === blind(l)) && newer(r.lastCheck, l.lastCheck, TEST_FIELDS.every((k) => k === 'lastCheck' || r[k] === undefined || r[k] === l[k]));
+    if (lastCheck > 0) {
       for (const k of TEST_FIELDS) if (r[k] !== undefined) l[k] = r[k];
+      l.lastCheck = lastCheck;
       if (r.status === 'alive') (l.error = null), (l.streak = 0);
       changed = true;
     } else if (r.lastCheck > 0 && r.lastCheck === l.lastCheck) {
@@ -313,54 +406,56 @@ export function mergeSnapshot(local, snap, opts) {
       if (l.ssl == null && r.ssl != null) Object.assign(l, { ssl: r.ssl, sslMs: r.sslMs }), (changed = true);
       for (const k of ['country', 'city']) if (r[k] && !l[k]) (l[k] = r[k]), (changed = true);
     }
-    // Şifre gerekip gerekmediğini kaydı en son ekleyen bilir; o kayıt burada da ekliyse eski kopya onu kilitlemez.
-    const added = r.mine && r.flagTs > Math.max(l.flagTs || 0, favTsOf(r));
-    const lock = added ? r.needsAuth : l.needsAuth ?? (!l.mine || r.flagTs === l.flagTs ? r.needsAuth : undefined);
     if (!l.user && !r.user && lock !== l.needsAuth) (l.needsAuth = lock), (changed = true);
     const decided = favTsOf(l);
-    // "Benim" işareti birleştirmeyle kalkmaz: orada yalnızca genel listeden gelmiş kaydın favoriye alınması bunu istemez.
-    if (r.flagTs > (l.flagTs || 0)) Object.assign(l, { mine: l.mine || r.mine, flagTs: r.flagTs, favTs: decided }), (changed = true);
-    if (favTsOf(r) > decided) Object.assign(l, { fav: r.fav, favTs: favTsOf(r) }), (changed = true);
+    const favTs = newer(favTsOf(r), decided, !r.fav === !l.fav);
+    // "Benim" işareti birleştirmeyle kalkmaz. Başka cihazda şifresiz eklenmişse damga, buradaki şifrenin eklendiği an
+    // olarak kalır: yoksa bu cihazın kopyası "şifre gerekli"yi yeni ekleme gibi gösterirdi.
+    if (flagTs && !(added && blind(r) && l.user && l.mine)) Object.assign(l, { mine: l.mine || r.mine, flagTs, favTs: decided }), (changed = true);
+    // Kararın iki damgası eşit kalır: ayrılsalar "kullanıcı yeniden ekledi" anlamına gelirdi.
+    if (favTs) Object.assign(l, { fav: r.fav, favTs: flagTs && r.flagTs === favTsOf(r) ? flagTs : favTs }), (changed = true);
     // Kimlik bilgisi: yerelde yoksa ya da uzaktaki daha yeni değiştirildiyse alınır. Damgasız satır (eski sürüm)
     // yereldekinin yerini almaz; eskiden damga hiç yoktu ve değişen şifre diğer cihazlara hiç ulaşmıyordu.
-    if (r.user && (!l.user || (r.credTs || 0) > (l.credTs || 0))) {
+    const credTs = newer(r.credTs || 0, l.credTs, sameUser);
+    if (r.user && (!l.user || credTs)) {
       if (r.user !== l.user || r.pass !== l.pass) changed = true;
-      Object.assign(l, { user: r.user, pass: r.pass }, r.credTs && { credTs: r.credTs });
+      Object.assign(l, { user: r.user, pass: r.pass }, r.credTs && { credTs: credTs || r.credTs });
     }
     if (changed) res.updated.push(r.id);
   }
-  mergeSettings(local, snap, max, res);
-  mergeSources(local, snap, max, res);
+  mergeSettings(local, snap, read, res, newer);
+  mergeSources(local, snap, read, res, newer);
   return res;
 }
 
 // Ayarlar tek tek birleştirilir: uzaktaki ayar, damgası yereldekinden yeniyse alınır. Hiç değiştirilmemiş ayarın
 // damgası yoktur (0): değiştirilmiş bir değerin yerini alamaz, kendisi her değiştirilmiş değeri kabul eder.
-function mergeSettings(local, snap, max, res) {
+function mergeSettings(local, snap, read, res, newer) {
   const keyTs = isObj(local.keyTs) ? local.keyTs : (local.keyTs = {});
   const rs = snap.settings;
   if (!isObj(rs)) return;
   // keyTs göndermeyen cihaz eski sürümdür: tek damgası, gönderdiği her ayarın damgası sayılır.
   const perKey = isObj(snap.keyTs) ? snap.keyTs : null;
-  const block = stamp(snap.settingsTs, max);
+  const block = stamp(snap.settingsTs, read);
   const taken = {};
   let top = 0;
   for (const [k, def] of Object.entries(DEFAULT_SETTINGS)) {
     // Yalnızca bilinen ve cihaza özgü olmayan ayarlar.
     if (LOCAL_ONLY_SETTINGS.includes(k) || !Object.hasOwn(rs, k)) continue;
-    const t = perKey ? tsOf(perKey, k, max) : block;
-    if (t <= tsOf(keyTs, k)) continue;
     // Önce tür (liste ise metin listesi), sonra ayarın kendi kuralı: aralık dışı sayı sınıra çekilir, listenin
     // bozuk girişleri atılır, geçersiz değer hiç alınmaz.
     const v = rs[k];
     if (Array.isArray(def) ? !(Array.isArray(v) && v.every((x) => typeof x === 'string')) : typeof v !== typeof def) continue;
     const c = cleanSetting(k, v);
     if (c === undefined) continue;
-    keyTs[k] = t;
-    top = Math.max(top, t);
     // Her adrese uyan bir atlama girişi kopyadan alınmaz: bağlı cihazın bütün trafiği doğrudan çıkardı.
     const value = k === 'bypass' ? c.filter((x) => /[a-z0-9]/.test(x) && !x.endsWith('/0')) : c;
-    if (JSON.stringify(value) !== JSON.stringify(local.settings[k])) taken[k] = value;
+    const same = JSON.stringify(value) === JSON.stringify(local.settings[k]);
+    const t = newer(perKey ? tsOf(perKey, k, read) : block, tsOf(keyTs, k), same);
+    if (!t) continue;
+    keyTs[k] = t;
+    top = Math.max(top, t);
+    if (!same) taken[k] = value;
   }
   if (Object.keys(taken).length) {
     local.settings = { ...local.settings, ...taken };
@@ -373,13 +468,14 @@ const DEFAULT_IDS = new Set(DEFAULT_SOURCES.map((s) => s.id));
 
 // Kaynaklar tek tek birleştirilir: varsayılanlarda seçim damgası yeni olandan alınır. Kullanıcı kaynakları
 // birleşimdir: uzakta olmayan yerel kaynak silinmez; silme yalnızca silme kaydıyla (srcDel) taşınır.
-function mergeSources(local, snap, max, res) {
+function mergeSources(local, snap, read, res, newer) {
   // srcTs göndermeyen cihaz eski sürümdür: liste damgası, gönderdiği her kaynağın damgası sayılır.
   const perSrc = isObj(snap.srcTs) ? snap.srcTs : null;
-  const block = stamp(snap.sourcesTs, max);
+  const block = stamp(snap.sourcesTs, read);
   const srcTs = isObj(local.srcTs) ? local.srcTs : (local.srcTs = {});
   const dels = tombstones(local.srcDel);
-  const rdels = tombstones(snap.srcDel, max);
+  const rdels = tombstones(snap.srcDel, read);
+  const cuts = tombstones(snap.srcDel);
   const list = Array.isArray(local.sources) ? local.sources : [];
   const byId = new Map(list.map((s) => [s.id, s]));
   const customs = list.filter((s) => s.custom).length;
@@ -388,32 +484,37 @@ function mergeSources(local, snap, max, res) {
   const gone = new Set();
   const seen = new Set();
   let top = 0;
+  let delChanged = false;
   for (const raw of Array.isArray(snap.sources) ? snap.sources.slice(0, MAX_SOURCES) : []) {
     const rs = cleanSource(raw);
     if (!rs || seen.has(rs.id)) continue;
     seen.add(rs.id);
-    const t = perSrc ? tsOf(perSrc, rs.id, max) : block;
     const ls = byId.get(rs.id);
+    let t = perSrc ? tsOf(perSrc, rs.id, read) : block;
     // Kimlik çakışması (varsayılan kaynağın kimliğini taşıyan kullanıcı kaynağı ya da tersi) ve bu sürümde
     // olmayan varsayılan kaynak alınmaz.
     if (ls ? !ls.custom !== !rs.custom : !rs.custom || DEFAULT_IDS.has(rs.id)) continue;
     if (rs.custom) {
-      // Gönderenin kendi silme kaydı bu hâlinden eski değilse kaynak onda da silinmiştir.
-      if (rdels.has(rs.id) && rdels.get(rs.id) >= t) continue;
+      // Gönderenin kendi silme kaydı bu hâlinden eski değilse kaynak onda da silinmiştir; eskiyse silinip yeniden eklenmiştir.
+      // Kendi damgalarıyla karşılaştırılır: bu cihazın saatine çevrilince sıraları değişebilir.
+      if (cuts.get(rs.id) >= (perSrc ? tsOf(perSrc, rs.id) : stamp(snap.sourcesTs, Infinity))) continue;
+      if (rdels.has(rs.id)) rdels.set(rs.id, Math.min(rdels.get(rs.id), t - 1));
       if (!ls) {
         // Burada silinmiş kaynak, silindikten sonra değiştirilmediyse geri gelmez.
-        if (dels.has(rs.id) && dels.get(rs.id) >= t) continue;
+        if (dels.has(rs.id) && !(t = newer(t, dels.get(rs.id)))) continue;
         if (customs + fresh.length >= MAX_SOURCES) continue; // toplam da sınırlıdır: her özet bin kaynak ekleyemez
+        if (dels.delete(rs.id)) delChanged = true;
         fresh.push(rs);
         if (t) srcTs[rs.id] = t;
         top = Math.max(top, t);
         continue;
       }
     }
-    if (t <= tsOf(srcTs, rs.id)) continue;
+    const same = form(ls) === JSON.stringify(rs);
+    if (!(t = newer(t, tsOf(srcTs, rs.id), same))) continue;
     srcTs[rs.id] = t;
     top = Math.max(top, t);
-    if (form(ls) === JSON.stringify(rs)) continue;
+    if (same) continue;
     if (rs.custom) {
       const next = { ...rs };
       for (const k of SOURCE_STATS) if (k in ls) next[k] = ls[k];
@@ -424,17 +525,18 @@ function mergeSources(local, snap, max, res) {
       swap.set(rs.id, next);
     }
   }
-  let delChanged = false;
   for (const [id, t] of rdels) {
     const ls = byId.get(id);
     // Silme, kaynağın yereldeki son hâlinden yeniyse geçerlidir (silindikten sonra düzenlenen kaynak kalır).
-    if (ls && ls.custom && t > tsOf(srcTs, id)) {
+    const off = ls?.custom ? newer(t, tsOf(srcTs, id)) : 0;
+    if (off) {
       gone.add(id);
       delete srcTs[id];
     }
-    if (t > (dels.get(id) || 0)) {
-      dels.set(id, t);
-      top = Math.max(top, t);
+    const del = Math.max(off, newer(t, dels.get(id), true));
+    if (del) {
+      dels.set(id, del);
+      top = Math.max(top, del);
       delChanged = true;
     }
   }
@@ -561,8 +663,16 @@ export function chunk(str, size = SYNC_ITEM_BYTES) {
   return out;
 }
 
+// Özetin söylediklerinin kısa izi; yazan, an ve onaylar dışında.
+export function saying({ device, ts, acks, whole, seen, pairs, ...rest }) {
+  const text = JSON.stringify(rest);
+  let h = 0;
+  for (let i = 0; i < text.length; i++) h = (Math.imul(h, 31) + text.charCodeAt(i)) | 0;
+  return h;
+}
+
 // Özeti chrome.storage.sync'e sığacak şekilde (gerekirse proxy sayısını azaltarak) paketler.
-// Dönüş: { items: { pxs_meta, pxs_0.. }, count, bytes }
+// Dönüş: { items: { pxs_meta, pxs_0.. }, count, bytes, ts, says }
 export async function packForChromeSync(state, maxProxies = 2000) {
   let n = maxProxies;
   for (;;) {
@@ -572,7 +682,7 @@ export async function packForChromeSync(state, maxProxies = 2000) {
       const parts = chunk(data);
       const items = { [SYNC_PREFIX + 'meta']: { ts: snap.ts, device: snap.device, parts: parts.length, count: snap.proxies.length } };
       parts.forEach((p, i) => (items[SYNC_PREFIX + i] = p));
-      return { items, count: snap.proxies.length, bytes: data.length, ts: snap.ts };
+      return { items, count: snap.proxies.length, bytes: data.length, ts: snap.ts, says: saying(snap) };
     }
     n = Math.floor(n * 0.75);
   }

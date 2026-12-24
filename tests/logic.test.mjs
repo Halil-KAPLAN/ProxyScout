@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import { parseProxyList, parseManualList, formatProxy } from '../extension/lib/parse.js';
 import { buildPac, checkMarker, markDirect, directiveFor, activeCheckHost, cleanSiteEntry } from '../extension/lib/pac.js';
-import { Throttle } from '../extension/lib/throttle.js';
+import { Throttle, OpenConnections } from '../extension/lib/throttle.js';
 
 test('düz liste, önekler ve hatalı satırlar', () => {
   const txt = '1.2.3.4:8080\n5.6.7.8:3128:Indonesia\nsocks5://9.9.9.9:1080\n999.1.1.1:80\n0.0.0.0:80\n1.2.3.4:8080\n10.0.0.1 8000\n11.0.0.1 8000\n';
@@ -138,6 +138,16 @@ test('PAC: HTTPS test alan adı proxy bilgisini taşır', async () => {
   assert.ok(hostOf({ type: 'http', host: '255.255.255.255', port: 65535 }).split('.')[0].length <= 63);
   // Başka bir token ile üretilen ad bu kurulumda yönlendirilmez (aktif proxy'ye gider).
   assert.equal(F(`https://${httpsCheckHost('ffffffffffffffff', { type: 'http', host: '6.6.6.6', port: 80 }, 'a')}/`), 'PROXY 9.9.9.9:1');
+});
+
+test('K182: açık kalan bağlantı 5 dakika, kapanan 2 dakika sayılır; 6000 bağlantı dolunca ilk boşalana dek beklenir', () => {
+  const c = new OpenConnections();
+  for (let i = 0; i < 3000; i++) c.answered(1000 + i, true), c.answered(1000 + i);
+  assert.equal(c.wait(4000), 117000); // ilk saniyede kapananların portu boşalana dek
+  for (const [now, wait] of [[120999, 1], [121000, 0], [250000, 0]]) assert.equal(c.wait(now), wait, String(now));
+  for (let i = 0; i < 3000; i++) c.answered(250000);
+  assert.deepEqual([c.wait(250000), c.wait(300999), c.wait(301000)], [51000, 1, 0]);
+  assert.equal(new OpenConnections().wait(0), 0);
 });
 
 test("K101: Chromium'un adres başına istek sınırı aynı kurallarla sayılır", () => {

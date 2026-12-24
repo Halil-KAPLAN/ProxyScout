@@ -117,7 +117,8 @@ sağlayıcısı ip-api.com'dan gelir.
 
 Bir tarayıcıda oluşturduğunuz liste diğer tarayıcılarınızda da görünür (**Ayarlar → Senkronizasyon**).
 Çalışan proxy'ler, favoriler ve kendi eklediğiniz proxy'ler (bu ikisi durumu ne olursa olsun), kaynaklar
-ve ayarlar taşınır; diğer ölü ve test edilmemiş proxy'ler taşınmaz. Kendi proxy'lerinizin kullanıcı
+ve ayarlar taşınır; diğer ölü ve test edilmemiş proxy'ler taşınmaz (böyle birinin yıldızını
+kaldırırsanız yalnızca bu bilgi iletilir). Kendi proxy'lerinizin kullanıcı
 adı/şifresi ve **Benim proxy'lerim** liste adresleri yalnızca kimlik bilgisi senkronunu da açarsanız
 taşınır (**Kendi proxy'lerimin kullanıcı adı / şifresini ve Benim proxy'lerim liste adreslerini de
 senkronla**); kapalıyken bu listelerin indirdiği proxy'ler de (favoriler dışında) cihazda kalır. Bu
@@ -139,6 +140,10 @@ senkronlanmaz: tarayıcı senkronu anahtarı, WebRTC koruması ve kendi Google i
   bu dosyayı siler ve Google'dan ProxyScout'un erişimini iptal etmesini ister; dosya silinemezse (ör.
   çevrimdışıyken) kayıtta belirtilir.
 
+Aynı tarayıcıda ikisini birden kullanabilirsiniz. O tarayıcı değişiklikleri birinden ötekine aktarır:
+yalnızca tarayıcı senkronunu kullanan ikinci bir Chrome ile yalnızca Google Drive'ı kullanan bir Firefox
+birbirinin değişikliklerini onun üzerinden alır.
+
 Kendi Google istemcinizi kullanmak için (ör. bir çatalda):
 [Configuring Google sign-in](docs/DEVELOPMENT.md#configuring-google-sign-in) (İngilizce).
 
@@ -155,7 +160,11 @@ Kendi Google istemcinizi kullanmak için (ör. bir çatalda):
   ([Chrome](https://chromeenterprise.google/policies/auth-schemes/),
   [Edge](https://learn.microsoft.com/deployedge/microsoft-edge-browser-policies/authschemes));
   Windows oturumuyla açılan kurum siteleri ve proxy'leri o zaman bu tarayıcıda çalışmaz. Firefox'ta
-  ProxyScout bu yanıtı keser; bu yüzden Windows oturumu isteyen bir proxy orada çalışmaz.
+  ProxyScout bu yanıtı testlerde ve sayfalarda keser; bu yüzden Windows oturumu isteyen bir proxy orada
+  çalışmaz. Bağlı olduğunuz proxy bunu Firefox'un kendi yaptığı bir istekten (örneğin güncelleme
+  denetimi) yine de alabilir: onu da kapatmak için `about:config` sayfasında
+  `network.automatic-ntlm-auth.allow-proxies` ve `network.negotiate-auth.allow-proxies` ayarlarını
+  `false` yapın (Windows oturumuyla çalışan bir kurum proxy'si o zaman bu Firefox'ta çalışmaz).
 - Gizli pencereler, eklentiye orada izin vermedikçe proxy'den geçmez: Chrome ve Opera'da eklentinin
   ayrıntılar sayfasındaki **Gizli modda izin ver** (Allow in Incognito; Edge'de InPrivate), Firefox'ta
   **Gizli pencerelerde çalıştır** (Run in Private Windows) seçeneği. İzin verilene kadar bu pencereler
@@ -171,7 +180,8 @@ Kendi Google istemcinizi kullanmak için (ör. bir çatalda):
   dahil) yerel sayılmaz; gerekenleri bu listeye ekleyin.
 - WebRTC koruması siz açana kadar kapalıdır; kapalıyken siteler, bağlı olsanız bile WebRTC ile gerçek
   IP'nizi görebilir. Koruma isteğe bağlı "privacy" iznini ister (tarayıcı bir kez sorar). Açıkken
-  görüntülü görüşme gibi özellikler yavaşlayabilir ya da çalışmayabilir.
+  görüntülü görüşme gibi özellikler yavaşlayabilir ya da çalışmayabilir; Firefox'ta bu, proxy'den
+  geçmeyen siteler (atlama listesi, **Yalnızca seçtiğiniz siteler**) için de geçerlidir.
 - SOCKS4 proxy'de alan adları kendi DNS'inizle çözülür (gizlilik kontrolü bunu uyarır); HTTP ve SOCKS5
   proxy'lerde proxy tarafında çözülür.
 - Firefox: kullanıcı adları, şifreler ve Benim proxy'lerim liste adresleri, isteğe bağlı "kimlik

@@ -257,3 +257,13 @@ test('K123: kimlik bilgisindeki yüzdeli kod denetim karakterine (satır sonu da
   const [a, b, c] = parseProxyList('a%0Ab:p%01%01@31.1.0.1:80\nü%40x:p%20q@31.1.0.2:80\nx:%7F@31.1.0.3:80', 'http');
   assert.deepEqual([a.user, a.pass, b.user, b.pass, c.pass], ['a%0Ab', 'p%01%01', 'ü@x', 'p q', '%7F']);
 });
+
+test('K157: eski sürümün kaydettiği ya da başka cihazdan gelen, satır sonu içeren kimlik bilgisi dışa aktarılan listeye yabancı proxy eklemez', () => {
+  const evil = '\r\nsocks5://6.6.6.6:1080\n';
+  for (const cred of [{ user: 'a' + evil + 'b', pass: 'c' }, { user: 'a', pass: 'b' + evil + 'c' }]) {
+    const text = formatProxy({ type: 'http', host: '31.1.0.9', port: 8080, ...cred }, true);
+    assert.deepEqual([/[\r\n]/.test(text), parseManualList(text, 'http').map((p) => p.host + ':' + p.port)], [false, ['31.1.0.9:8080']]);
+  }
+  // Satır sonu dışındaki karakterler (sekme dahil) şifrede olduğu gibi kalır.
+  assert.equal(formatProxy({ type: 'http', host: '1.1.1.1', port: 80, user: 'a', pass: 'b\tc%0A' }), 'a:b\tc%0A@1.1.1.1:80');
+});

@@ -25,7 +25,7 @@ anahtar (cihazınızdan çıkmaz).
 | Cloudflare (`*.cloudflareaccess.com`) | HTTPS ve sayfa yükü testi; bağlı proxy'nin HTTPS taşıdığını denetleme (birkaç dakikada bir); bağlantıyı doğrularken ve "IP'mi göster"de, alttaki adresler proxy'den geçmiyorsa (yalnızca seçtiğiniz siteler proxy'den geçiyorsa ya da adres atlama listesindeyse) çıkış IP'sini okuma | Test isteği (test edilen ya da bağlı proxy üzerinden; ağın çalıştığını anlamak için listenizdeki en çok üç başka çalışan proxy üzerinden de) |
 | ip-api.com | Çalışan proxy'lerin ve "IP'mi göster"de ya da bağlanınca görülen çıkış IP'sinin ülke/şehir bilgisi; httpbin.org yanıt vermezse gerçek IP sorgusu | İlgili IP adresleri. İstek şifresizdir (http://) ve **doğrudan, kendi IP'nizden** gider |
 | api.ipify.org, icanhazip.com; yanıt vermezlerse httpbin.org ve ifconfig.me | "IP'mi göster" ve bağlantıyı doğrulama | Standart HTTP isteği (bağlıyken proxy üzerinden) |
-| www.wikipedia.org | Bağlanırken proxy'nin gerçek bir siteyi açabildiğini doğrulama | Standart HTTP isteği (proxy üzerinden) |
+| www.wikipedia.org | Proxy'nin gerçek bir siteyi açabildiğini doğrulama: bağlanırken ve bağlı proxy HTTPS denetimini geçemediği sürece her denetimde | Standart HTTP isteği (proxy üzerinden) |
 | Site testi siteleri (Ayarlar → Site testi; varsayılan: YouTube, Discord, Google, Instagram, X) | Sitelerin proxy üzerinden açılıp açılmadığını ölçme | Standart HTTP isteği, çerezsiz (test edilen proxy'ler ve bağlandığınız proxy üzerinden) |
 | Google STUN sunucusu (`stun.l.google.com`) | Yalnızca "IP'mi göster" → gizlilik kontrolünde: WebRTC'nin gerçek IP'nizi gösterip göstermediğini anlamak | Standart WebRTC/STUN isteği (her web sayfasının yapabildiği gibi) |
 | Seçtiğiniz proxy sunucusu | Siz bağlandığınızda tarayıcı trafiğiniz bu sunucudan geçer (gizli pencereler yalnızca eklentiye orada izin verdiyseniz) | Gezinme trafiği; kullanıcı adı/şifresiyle eklediğiniz bir proxy bunları istediğinde bu bilgiler |
@@ -46,17 +46,19 @@ yalnızca eklentinin kendi istekleri geçer. Ayrıntı: README → Sınırlamala
 yanıt verir: proxy, Windows hesap adınızı ve şifrenizden hesaplanan bir yanıt alır (şifrenin kendisini
 değil; zayıf bir şifre bu yanıttan tahmin edilebilir). Bu, böyle bir proxy test edilirken de olabilir
 ve eklenti bunu bu tarayıcılarda engelleyemez; nasıl kapatılacağı README → Sınırlamalar'da yazar.
-Firefox'ta eklenti bu yanıtı keser.
+Firefox'ta eklenti bu yanıtı testlerde ve sayfalarda keser; bağlı olduğunuz proxy onu Firefox'un kendi
+yaptığı bir istekten yine de alabilir (bunu kapatan ayarlar da aynı yerde yazar).
 
 **WebRTC koruması (isteğe bağlı):** Siz açana kadar kapalıdır; kapalıyken siteler, bağlı olsanız bile
 WebRTC ile gerçek IP'nizi görebilir (bağlıyken popup ve yönetici bunu hatırlatır). Açarsanız eklenti
 tarayıcının isteğe bağlı "privacy" iznini ister ve yalnızca proxy açıkken tarayıcının WebRTC ayarını
-"proxy'siz UDP'yi kapat" olarak değiştirir; proxy kapanınca ayar eski haline döner. Bu izin başka
-hiçbir veriye erişmek için kullanılmaz.
+"proxy'siz UDP'yi kapat" (Firefox'ta "yalnızca proxy üzerinden") olarak değiştirir; proxy kapanınca
+ayar eski haline döner. Bu izin başka hiçbir veriye erişmek için kullanılmaz.
 
 **Senkronizasyon:**
 - _Tarayıcı senkronu_ **varsayılan olarak açıktır**; Ayarlar → Senkronizasyon'dan kapatabilirsiniz.
-  Özet (çalışan proxy'ler, favoriler, kendi proxy'leriniz, kaynak seçimleri, ayarlar) tarayıcıya giriş
+  Özet (çalışan proxy'ler, favoriler ve yıldızını kaldırdıklarınız, kendi proxy'leriniz, kaynak
+  seçimleri, ayarlar) tarayıcıya giriş
   yaptığınız hesabın senkron alanında (`chrome.storage.sync`) saklanır: Chrome'da Google hesabınız,
   Edge'de Microsoft hesabınız, Firefox'ta Mozilla hesabınız (Firefox Sync). Tarayıcı bu veriyi yalnızca
   hesabınıza giriş yaptıysanız ve kendi senkronu açıksa hesabınıza yükler. Opera'da ve Android için
@@ -82,7 +84,8 @@ hiçbir veriye erişmek için kullanılmaz.
   oturumu boyunca bellekte tutulur. "Bağlantıyı kaldır" dosyayı siler ve Google'dan izni geri almasını
   ister (dosya silinemezse, ör. çevrimdışıyken, kayıtta belirtilir; tarayıcı bu iş bitmeden kapanırsa
   sonraki açılışta, gerekirse erişim bir kez sessizce yenilenerek tamamlanır); izni
-  <https://myaccount.google.com/permissions> adresinden de kaldırabilirsiniz.
+  <https://myaccount.google.com/permissions> adresinden de kaldırabilirsiniz. Tarayıcı senkronu da
+  açıksa bu tarayıcı, birinden aldığı değişikliği ötekindeki özete de yazar.
 - Google kullanıcı verilerinin kullanımı [Google API Hizmetleri Kullanıcı Verileri Politikası](https://developers.google.com/terms/api-services-user-data-policy)'na,
   Sınırlı Kullanım (Limited Use) koşulları dahil, uygundur: veriler yalnızca senkronizasyon için
   kullanılır, aktarılmaz, reklam için kullanılmaz ve insanlar tarafından okunmaz.
@@ -121,7 +124,7 @@ signs test requests (it never leaves your device).
 | Cloudflare (`*.cloudflareaccess.com`) | HTTPS and page-load test; checking that the connected proxy carries HTTPS (every few minutes); reading the exit IP when verifying a connection and for "Show my IP" if the addresses below do not go through the proxy (only chosen sites go through it, or the address is in the bypass list) | Test request (through the proxy being tested or the connected one; to see whether the network works, also through up to three other working proxies in your list) |
 | ip-api.com | Country/city of working proxies and of the exit IP seen in "Show my IP" or after connecting; real-IP lookup if httpbin.org does not answer | The IP addresses concerned. The request is unencrypted (http://) and goes **directly, from your own IP** |
 | api.ipify.org, icanhazip.com; if they do not answer, httpbin.org and ifconfig.me | "Show my IP" and connection check | A standard HTTP request (through the proxy while connected) |
-| www.wikipedia.org | Checking, when you connect, that the proxy can open a real site | A standard HTTP request (through the proxy) |
+| www.wikipedia.org | Checking that the proxy can open a real site: when you connect, and at every check while the connected proxy fails its HTTPS check | A standard HTTP request (through the proxy) |
 | Site-test sites (Settings → Site test; by default YouTube, Discord, Google, Instagram, X) | Measuring whether the sites open through a proxy | A standard HTTP request without cookies (through the proxies being tested and the proxy you connect to) |
 | Google's STUN server (`stun.l.google.com`) | Only in the privacy check under "Show my IP": to see whether WebRTC reveals your real IP | A standard WebRTC/STUN request (as any web page can make) |
 | The proxy server you choose | While you are connected your browser traffic goes through it (private windows only if you allowed the extension there) | Browsing traffic; for a proxy you added with a username/password, those credentials when the proxy asks for them |
@@ -142,18 +145,21 @@ for your Windows sign-in (NTLM or Negotiate). On Windows, Chrome, Edge and Opera
 themselves, without asking you: the proxy receives your Windows account name and an answer
 computed from your password (not the password itself; a weak one can be guessed from it). This can
 also happen while such a proxy is being tested, and the extension cannot prevent it in these
-browsers; README → Limitations says how to switch it off. In Firefox the extension stops that
-answer.
+browsers; README → Limitations says how to switch it off. In Firefox the extension stops that answer
+in tests and on pages; the proxy you are connected to can still get it from a request Firefox makes for
+itself (the settings that switch that off are in the same place).
 
 **WebRTC protection (optional):** It is off until you turn it on; while it is off, websites can see your
 real IP through WebRTC even while you are connected (the popup and the manager then remind you). If
 you turn it on, the extension asks for the browser's optional "privacy" permission and, only while the
-proxy is on, sets the browser's WebRTC policy to "disable non-proxied UDP"; the setting is restored
-when the proxy is turned off. The permission is not used to access any other data.
+proxy is on, sets the browser's WebRTC policy to "disable non-proxied UDP" (in Firefox to "proxy
+only"); the setting is restored when the proxy is turned off. The permission is not used to access any
+other data.
 
 **Sync:**
 - _Browser sync_ is **on by default**; you can turn it off in Settings → Sync. A summary (working
-  proxies, favorites, your proxies, source choices, settings) is stored in the sync storage
+  proxies, favorites and those whose star you removed, your proxies, source choices, settings) is stored
+  in the sync storage
   (`chrome.storage.sync`) of the account you are signed in to the browser with: your Google account in
   Chrome, your Microsoft account in Edge, your Mozilla account in Firefox (Firefox Sync). The browser
   uploads it only if you are signed in and the browser's own sync is on. Opera and Firefox for Android
@@ -180,7 +186,8 @@ when the proxy is turned off. The permission is not used to access any other dat
   the browser session only. "Disconnect" deletes the file and asks Google to revoke the access (if
   the file cannot be deleted, for example while offline, the log says so; if the browser closes before
   this is done, it is finished at the next start, renewing the access silently once if needed); you can
-  also revoke access at <https://myaccount.google.com/permissions>.
+  also revoke access at <https://myaccount.google.com/permissions>. If browser sync is on as well, this
+  browser writes what it takes from one of the two to the summary in the other one too.
 - Use of Google user data complies with the
   [Google API Services User Data Policy](https://developers.google.com/terms/api-services-user-data-policy),
   including the Limited Use requirements: the data is used only for sync, is not transferred, is not

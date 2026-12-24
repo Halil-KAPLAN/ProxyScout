@@ -15,15 +15,17 @@ export class World {
   wakes = 0;
 
   // delay: başka cihazın tarayıcı senkronuna yazdığının bu cihaza ulaşma süresi. prepare(b, user): her uyanışın başında
-  // çalışır (kesinti kurmak için); drive(q): Drive isteğine hata yanıtı.
-  device(name, local, { delay = 3000, prepare, drive } = {}) {
-    const d = { name, local, session: {}, sync: {}, version: 0, alarms: [], busy: 0, delay, prepare, drive };
+  // çalışır (kesinti kurmak için); drive(q): Drive isteğine hata yanıtı; shift: cihazın saati ne kadar ileride (ms).
+  device(name, local, { delay = 3000, prepare, drive, shift = 0 } = {}) {
+    const d = { name, local, session: {}, sync: {}, version: 0, alarms: [], busy: 0, delay, prepare, drive, shift, closed: false };
     this.devices.push(d);
     return d;
   }
 
   async wake(d, fn, user = false) {
     const b = await mockBrowser({ boot: false, sharedLibs: true, start: Math.max(this.now, d.busy), seed: ++this.wakes, local: d.local, session: d.session, sync: d.sync, alarms: d.alarms });
+    b.clockShift = d.shift;
+    for (const a of b.alarms.values()) a.scheduledTime += d.shift;
     try {
       b.oauth = () => `https://${EXT_ID}.chromiumapp.org/#access_token=t${this.wakes}&expires_in=3600&scope=${encodeURIComponent('https://www.googleapis.com/auth/drive.appdata')}`;
       b.net.on('www.googleapis.com', (q) => d.drive?.(q) ?? this.#google(b, d, q));
@@ -35,7 +37,7 @@ export class World {
       const wrote = b.storageLog.filter((l) => l.area === 'sync');
       if (wrote.length) this.#send(d, b, wrote);
       // "watch" bağlantı denetimidir: dakikada bir uyandırmasın.
-      const alarms = [...b.alarms.values()].filter((a) => a.name !== 'watch').map(({ timer, ...a }) => a);
+      const alarms = [...b.alarms.values()].filter((a) => a.name !== 'watch').map(({ timer, ...a }) => ({ ...a, scheduledTime: a.scheduledTime - d.shift }));
       Object.assign(d, { local: b.local, session: b.session, sync: b.sync, alarms, busy: b.now });
       return out;
     } finally {
@@ -55,7 +57,7 @@ export class World {
     const changes = {};
     for (const k of new Set([...Object.keys(d.sync), ...Object.keys(image)])) if (!same(d.sync[k], image[k])) changes[k] = { oldValue: d.sync[k], newValue: image[k] };
     Object.assign(d, { version, sync: image });
-    if (Object.keys(changes).length) await this.wake(d, (b) => b.emit('storageChanged', changes, 'sync'));
+    if (Object.keys(changes).length && !d.closed) await this.wake(d, (b) => b.emit('storageChanged', changes, 'sync'));
   }
 
   #google(b, d, { u, method, body }) {
@@ -74,6 +76,16 @@ export class World {
   // Kullanıcının komutu; uykudaki cihazı uyandırır.
   cmd(d, name, fields) {
     return this.wake(d, (b) => b.cmd(name, fields), true);
+  }
+
+  // Tarayıcısı kapalı duran cihaz (d.closed) ms boyunca açılır, kullanıcı ortasında fn'i yapar, sonra yine kapanır.
+  async session(d, ms, fn) {
+    Object.assign(d, { closed: false, session: {} });
+    await this.wake(d, (b) => b.emit('startup'));
+    await this.run(ms / 2);
+    if (fn) await this.wake(d, fn, true);
+    await this.run(ms / 2);
+    Object.assign(d, { closed: true, alarms: [] });
   }
 
   // Dünyayı ms kadar ilerletir: alarmı ya da kopyası gelen cihaz sırayla uyanır.

@@ -142,6 +142,7 @@ export function parseManualList(text, defaultType = 'http') {
 
 // withAuth = false: kullanıcı adı ve şifre yazılmaz (panoya ya da başkasıyla paylaşılacak listeye sızmasın).
 export function formatProxy(p, withScheme = false, withAuth = true) {
-  const auth = withAuth && p.user ? `${p.user}:${p.pass ?? ''}@` : '';
+  // Satır sonu, dosyayı içe aktaranın listesine yabancı proxy eklerdi.
+  const auth = withAuth && p.user ? `${p.user}:${p.pass ?? ''}@`.replace(/[\r\n]/g, encodeURIComponent) : '';
   return (withScheme ? p.type + '://' : '') + auth + p.host + ':' + p.port;
 }

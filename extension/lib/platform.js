@@ -6,6 +6,10 @@ export const IS_FIREFOX = typeof browser !== 'undefined' && typeof browser.runti
 // Mobil tarayıcı (Firefox for Android). Arayüz dar ekran düzenine geçer.
 export const IS_ANDROID = /\bAndroid\b/.test(navigator.userAgent);
 
+// Sitelerin WebRTC ile gerçek IP'yi göremediği ayar. Firefox'ta 'disable_non_proxied_udp' yetmez: sayfanın içindeki boş
+// çerçeve ve bağlanmadan önce açılmış sekme yine proxy'yi atlar.
+export const RTC_SHUT = IS_FIREFOX ? 'proxy_only' : 'disable_non_proxied_udp';
+
 // Opera'da storage.sync yoktur, identity'de yalnızca launchWebAuthFlow vardır: ikisi de varlık kontrolüyle kullanılır.
 // Firefox for Android'de storage.sync vardır ama Mozilla hesabıyla eşitlenmez; senkron seçeneği gösterilmez.
 export const HAS_BROWSER_SYNC = !!chrome.storage?.sync && !(IS_FIREFOX && IS_ANDROID);

@@ -120,7 +120,8 @@ proxies from ip-api.com.
 
 The list you build in one browser shows up in your other browsers (**Settings → Sync**). Working
 proxies, favorites and the proxies you added (these two whatever their state), sources and settings are
-synced; other dead and untested proxies are not. Usernames and passwords of your own proxies and the
+synced; other dead and untested proxies are not (when you remove a star from one of them, only that is
+passed on). Usernames and passwords of your own proxies and the
 addresses of your **My proxies** lists are synced only if you also turn on credential sync (**Also sync
 the usernames / passwords of my own proxies and the addresses of my My proxies lists**); while it is
 off, the proxies those lists download stay on the device as well (favorites excepted). That option is
@@ -142,6 +143,9 @@ are not synced: the browser-sync switch, WebRTC protection and a Google client I
   and asks Google to revoke ProxyScout's access; if the file cannot be deleted (for example while
   offline), the log says so.
 
+You can use both in one browser. It then passes changes on from one to the other: a second Chrome with
+browser sync only and a Firefox with Google Drive only get each other's changes through it.
+
 To use your own Google client (for example in a fork), see
 [Configuring Google sign-in](docs/DEVELOPMENT.md#configuring-google-sign-in).
 
@@ -157,7 +161,11 @@ To use your own Google client (for example in a fork), see
   off ([Chrome](https://chromeenterprise.google/policies/auth-schemes/),
   [Edge](https://learn.microsoft.com/deployedge/microsoft-edge-browser-policies/authschemes)); company
   sites and proxies that rely on the Windows sign-in then stop working in that browser. In Firefox
-  ProxyScout stops the answer, so a proxy that asks for a Windows sign-in does not work there.
+  ProxyScout stops the answer in tests and on pages, so a proxy that asks for a Windows sign-in does
+  not work there. The proxy you are connected to can still get it from a request Firefox makes for
+  itself, such as its search for updates: to switch that off too, set
+  `network.automatic-ntlm-auth.allow-proxies` and `network.negotiate-auth.allow-proxies` to `false` in
+  `about:config` (a company proxy that relies on the Windows sign-in then stops working in that Firefox).
 - Private windows are not routed through the proxy unless you allow the extension there: **Allow in
   Incognito** in Chrome and Opera (Edge: **Allow in InPrivate**) on the extension's details page,
   **Run in Private Windows** in Firefox. Until then those windows connect directly, with your real IP;
@@ -173,7 +181,8 @@ To use your own Google client (for example in a fork), see
   included, are not treated as local; add the ones you need to that list.
 - WebRTC protection is off until you turn it on; without it, WebRTC can show sites your real IP even
   while you are connected. It needs the optional "privacy" permission (the browser asks once). While it
-  is on, video calls and similar features may be slower or may not work.
+  is on, video calls and similar features may be slower or may not work; in Firefox also on sites that
+  do not go through the proxy (the bypass list, **Only chosen sites**).
 - With a SOCKS4 proxy, domain names are resolved by your own DNS (the privacy check warns about this);
   HTTP and SOCKS5 proxies resolve them on the proxy side.
 - Firefox: usernames, passwords and My proxies list addresses are synced only after you also grant the

@@ -5,7 +5,7 @@ rarely shows up as a crash. It shows up as a request that quietly leaves from th
 password that reaches the wrong server, or a list that calls dead proxies alive.
 
 This file records the rules the code keeps, why each one exists and which tests enforce it. It was
-written after the code audit of version 1.2.7; the findings (K1 to K154) are listed at the end.
+written after the code audit of version 1.2.7; the findings (K1 to K187) are listed at the end.
 [DEVELOPMENT.md](DEVELOPMENT.md) explains how things work; this file says what must not break.
 
 **Read it before changing anything under `extension/`, `tools/` or `.github/`.**
@@ -22,7 +22,10 @@ written after the code audit of version 1.2.7; the findings (K1 to K154) are lis
    then fix the code. A new finding takes the next free number and a row in the table below.
 3. **Prove the test bites.** Add a row to `tests/mutants.mjs` that undoes the fix in one place, and
    run `npm run mutants`: the K test must fail on the mutated copy. A test that passes with and
-   without the fix guards nothing.
+   without the fix guards nothing, and neither does a comparison whose two sides can both be
+   `undefined`. If a row your change did not touch comes out `SURVIVED`, your new code now covers what
+   that test checks: close the new way inside the test, so that only the old fix can make it pass.
+   Never drop the row or point it at something easier.
 4. **Behaviour that depends on the browser is checked in a browser.** The mock encodes what we believe
    about Chromium and Firefox (how an unparsable PAC directive is treated, when a worker is killed,
    what `proxy.onRequest` receives). A new belief of that kind is confirmed in the real browser
@@ -160,11 +163,17 @@ job (`mineQueue` remembers who asked). Guards: `bg` K20, K60.
 Guards: `bg` K19, K2/K35, K35.
 
 **R10. The WebRTC setting follows the connection.** With the option on and the optional permission
-given, `applyWebrtc` sets `disable_non_proxied_udp` while a proxy is connected and gives the browser's
-own value back when it is off. It writes until the browser has the value that is wanted now: off and
-on again within one write used to end without the protection. A write that fails is logged and
-repeated at the next change of the route; a permission that comes back applies the setting again.
-Guards: `bg` K147, K151.
+given, `applyWebrtc` keeps WebRTC inside the proxy while one is connected (`RTC_SHUT`) and gives the
+browser's own value back when it is off. It writes until the browser has the value that is wanted now:
+off and on again within one write used to end without the protection. A write that fails is logged and
+repeated at the next change of the route. The browser drops the setting when the permission is taken
+away; when it is given back, the setting is applied again (`permChanged`).
+- The value differs: `disable_non_proxied_udp` on Chromium, `proxy_only` on Firefox. The first one leaves
+  gaps on Firefox: an empty frame inside a page, and every tab that was open before the connection, still
+  send UDP past the proxy, and the page reads the real address. This was measured with a STUN server of
+  our own in Firefox 160, Chrome 159 and Edge 159; measure again before changing a value.
+
+Guards: `bg` K147, K151, K166, K168, `tests/i18n.test.mjs` K168.
 
 ### Markers
 
@@ -232,8 +241,9 @@ Guards: `tests/settings.test.mjs`, `bg` K10/K28, K30, `tests/sync.test.mjs` K10,
 `num()` and `flag()` (`lib/ui.js`, `lib/i18n.js`). The content security policy allows scripts from
 the package only, in all three manifests. A `%` code in a credential that stands for a control
 character (a line break included) stays as it is: decoded, it would add lines of its own to an
-exported list. Guards: `tests/i18n.test.mjs` K6, `tests/manifest.test.mjs` K6,
-`tests/parse.test.mjs` K123.
+exported list. A line break that an older version stored, or that another device sends, is written to
+the list as its code (`formatProxy`). Guards: `tests/i18n.test.mjs` K6, `tests/manifest.test.mjs` K6,
+`tests/parse.test.mjs` K123, K157.
 
 **I7. Proxy sign-in is answered only for our own proxies, once.** `proxyAuth` returns `{}` for a
 proxy it does not know (the browser's own dialog and other extensions keep working), supplies stored
@@ -241,7 +251,15 @@ credentials once per request, cancels when they are refused, and answers only af
 Firefox a SOCKS5 proxy gets the credentials of its own address and port only, and a changed password
 is used at once. Firefox also repeats a refused password from its own cache, without asking the
 add-on and without end: `authLoop` cancels a request after four refusals in a row (`AUTH_ROUNDS`).
-Guards: `bg` K5, K24, K108.
+A refused password is not a request for the Windows sign-in (I9): only the first route after a start,
+when the two cannot be told apart, holds the pages back, until the first answer that asks for no such
+sign-in, also a refusal; a page that is held back asks for a check itself (`checkSoon`). A corrected
+password is tried at once however it arrives, by hand, from the user's list or by sync, and once more when
+a check was running at that moment (`retryAuth`). Firefox reports a cancelled request as a failed connection; Chromium answers with status 407, and when the proxy refused the tunnel the failure shows only
+while the body is read. For the extension's own requests `cutAuth` notes the address and `request` answers
+`auth` in all of these cases: the user reads that a password is missing or wrong, not that the proxy cannot
+be reached.
+Guards: `bg` K5, K24, K108, K155, K159, K183.
 
 **I8. A provider list is fetched directly or not at all.** While a proxy is connected, "My proxies"
 list addresses bypass it for the length of the download, and their redirects are not followed: the
@@ -258,7 +276,13 @@ public list that asks. On Firefox `authLoop` cancels the answer of a proxy that 
 proxy counts as refused (`auth`), and the requests Firefox makes for itself, which an add-on cannot
 cancel, go to the black hole while that proxy is connected (`signIn`). A proxy that is only in the
 browser's own settings (a company network) may ask. Chromium: see the known limits.
-Guard: `bg` K128.
+- A website can send such an answer as well (status 407 through a proxy that works). Taken for the
+  proxy's, one page was enough to block all others. The proxy is marked only when the answer is certainly
+  its own (`fromProxy`): an HTTPS request whose tunnel it refused, which the browser reports as not
+  secure, or our own request to the test server. In every other case that one request is cut, and the
+  connected proxy is checked a few seconds later.
+
+Guards: `bg` K128, K158.
 
 ### Test results
 
@@ -290,7 +314,13 @@ answer (`checkTwice`): two attempts sent into the same silent outage prove nothi
 phase does the same for a proxy whose HTTPS was working, the watchdog for the connected proxy and
 for every candidate. The proof itself can be false: one listed proxy that writes the judge's answer
 by itself is enough while the judge is down. The second try of a proxy whose HTTPS worked therefore
-also asks over HTTPS, and a proxy that still carries HTTPS is working. Guards: `bg` K14, K58, K116.
+also asks over HTTPS, and a proxy that still carries HTTPS is working, at the speed of that answer.
+- A proxy that was not working before gets one try. The exception is a judge that refuses a part of the
+  requests: once more than three such proxies got a 5xx in the same test, the next ones are tried twice
+  as well (`judgeBusy`). Not with a test address of the user's own that has no address per check (T8):
+  there every further 5xx makes Chromium hold the whole test back.
+
+Guards: `bg` K14, K58, K116, K162, K163.
 
 **T3. A result is written only for a request that went through the proxy under test.** If control of
 the setting is lost, even for a moment (R7), the site-test map cannot be written or the job is
@@ -318,7 +348,8 @@ comparing with `undefined`. Guard: `bg` K18.
 every one of its lists was fetched, and a fetch cut short by Stop is not a failure. A "My proxies"
 list removes the addresses it no longer contains only after a complete download: every address
 answered, nothing was cut off at the size limit, and none of the answers was empty or an error text.
-Guards: `bg` K61, K150.
+An address that has moved to another list of the user's is moved, not removed and added again: its test
+results and the last selection stay. Guards: `bg` K61, K150, K167.
 
 **T8. A request the browser did not send is no result.** After the third answer 500, 503 or 509
 from an address (the URL without its query) Chromium stops sending the extension's requests to it: for
@@ -343,11 +374,22 @@ proxy, and all of them share the user's line. `lineGate` starts only as many at 
 been seen to carry, and the time limit of each runs from its own start. A hundred at once had most
 good proxies marked "too slow" on an ordinary line. Guard: `bg` K118.
 
+**T12. A test does not cut the user off the network.** A connection that has answered stays open for
+minutes: Firefox closes it after two, Chromium only when the proxy does, and then Windows needs two more
+until the local port is free. A working proxy takes four in a test. Some thousand of them reach the
+limit of the browser (8,192 open files on macOS) or of the whole computer (16,384 local ports on
+Windows): nothing can connect any more, the user's own pages included, and working proxies fail one
+after the other. `runPool` therefore starts no further check while 6,000 answered connections count as
+open (`OpenConnections`, fed by `request`): for five minutes each, or two when the answer says that the
+connection is closed. The log says so. Guards: `bg` K182, `tests/logic.test.mjs` K182.
+
 **T10. "Anonymous" needs a real IP that is known now.** The label compares what the judge saw with the
 user's own address, and that address changes (another network, a new address from the provider). When
 it was not read again for this test, a label can get worse but not better, and a foreign address that
 a proxy passes on counts as the user's. The direct probe of the judge keeps the address current while
-a test runs (`setRealIp`, `realKnown`, `anonOf`). Guard: `bg` K117.
+a test runs (`setRealIp`, `realKnown`, `anonOf`): a new address replaces the old one, and the old one
+that the judge sees again is confirmed, also when the address services do not answer.
+Guards: `bg` K117, K164.
 
 **T11. A proxy that needs a password this device does not have is not judged.** `needsAuth` on a row
 says that another device has one (Y18). A refusal here leaves the state as it was, and the proxy is
@@ -374,7 +416,8 @@ Guards: `bg` K16, K31, K57, K104, K110, K154.
 `watchActive` confirms that the same connection is still current (`same()`: `connectSeq`, enabled,
 id) and that control of the setting was not lost since the check began. A loss keeps the `control`
 mark, whatever the check answered, and the route is verified again as soon as control is back.
-Guards: `bg` K13, K57.
+`connect` asks the same question after each of its waits (`gone`), the reading of the country file
+included: "off" pressed at that moment is final. Guards: `bg` K13, K57, K165.
 
 **C3. A failure found by the strong check is cleared only by the strong check.** A plain-HTTP judge
 answer does not turn a failed route green again. Proxy error events are ignored while a check runs
@@ -385,30 +428,48 @@ proxy stays selected and is shown as failed. That also holds when a candidate is
 is tried, when the network goes down in the middle and when a candidate's state cannot be saved
 (C6): without proof (T1) a candidate is marked neither dead nor HTTP-only, and the search stops.
 A problem of the proxy setting stops it as well (C7), and so does switching Auto switch off while it
-runs: the user has just said that no other proxy is wanted. Guards: `bg` K47, K58, K63, K65, K78,
-K111, K114.
+runs: the user has just said that no other proxy is wanted.
+- An outage of the judge is no outage of the network. When an HTTPS answer shows that the network works,
+  a candidate that failed is tried once more over HTTPS; then the next one follows. The failed one is
+  marked as HTTP-only, not as dead: only the judge could tell that.
+
+Guards: `bg` K47, K58, K63, K65, K78, K111, K114, K161.
 
 **C5. A dead connected proxy is told apart from an outage.** The watchdog asks witness proxies
 before it blames the connected one, and logs an outage once. A sign-in page is not an answer (T1).
 - It checks what the user needs, not only the plain-HTTP judge (`checkActive`): a proxy that no longer
   carries HTTPS is not "connected", and one that carries it works, whatever the judge says. One failed
   HTTPS request is not enough, the verification of C1 decides.
+- That verification leaves only after the network was seen to work (`sure`). Sent into a silent outage it
+  fails after its time limit, and by then the network may be back and give the evidence against a proxy
+  that works. Without an answer before it, only its success counts.
 - It works while the judge is down for everybody, and while the browser holds back the requests to it
   (T8): the HTTPS answer of a witness is evidence too, for a proxy that failed over HTTPS.
 - It also runs while a job does: the test of a long list takes many minutes, and the user browses
   meanwhile.
 
-Guards: `bg` K46, K54, K111, K112, K113.
+Guards: `bg` K46, K54, K111, K112, K113, K160.
 
 **C6. What is shown is what is routed and what is saved, also when storage fails.** State is written
 in one place, `save`, from the records in `RECORDS`; `tests/security.test.mjs` fails when a direct
 `storage.local.set` is added.
 - A part that cannot be written stays in `unsaved` and is tried again (after 1 s, 2 s … at most a
-  minute) until it is written; the first tries keep the worker awake. The log says so once. A write
-  that succeeds, or a new change, does not wait for the end of a long pause.
+  minute) until it is written. For seven minutes the worker is kept awake for that (`RETRY_AWAKE`),
+  measured by the clock: counted in tries, a few quick changes had used the time up. The log says so
+  once. A write that succeeds, or a new change, does not wait for the end of a long pause; only what was
+  refused (`parts`) is hurried, not the list a running job is still collecting.
 - Parts that belong together go in one call (`save('settings', 'sync')`): a value never lands without
-  its stamp, whenever the worker stops. Refused together, they are written together again (`tied`).
-  "Off" is always written alone: it must not wait behind a list of thousands of rows.
+  its stamp, whenever the worker stops. They stay together in every write that names one of them until
+  they have been written, also while the first write is still running or after it was refused (`tied`).
+- **The large list binds no other part to itself.** It is the one part that may never fit (a full disk),
+  and what is tied to it would never be saved either: "off", "disconnect" and "password sync off" would
+  come back at the next start. A decision of the user never waits for the list.
+- **The `sync` record never says "taken" for rows that are not on the disk.** A copy counts as merged only
+  together with its rows (`unmerged`): as long as the list is not written, also while its write is
+  running, the record is written with the marks from before the copy. A device that starts again then
+  reads the copy once more, instead of skipping rows it does not have. The device ID belongs to those
+  marks and is written from the same moment: a new ID next to old marks made the device take its own copy
+  for a stranger's at every start, change its ID again and write to the account without end.
 - A change the user makes to the list is written after 100 ms, also while a job runs
   (`scheduleSave(true)`); the results of a job are collected for up to 8 s.
 - A decision that is made once at start-up (`syncCreds` after the upgrade) is written like any other
@@ -422,7 +483,8 @@ in one place, `save`, from the records in `RECORDS`; `tests/security.test.mjs` f
 - A save error carries `unsaved`, so a loop that tries candidates tells it from other errors and puts
   the user's proxy back. A save nobody waits for uses `trySave`, which never rejects.
 
-Guards: `bg` K62, K78, K81, K83, K84, K109, K141, K142, K143.
+Guards: `bg` K62, K78, K81, K83, K84, K109, K141, K142, K143, K170, K172,
+`tests/background-sync.test.mjs` K171, K180, K184.
 
 **C7. A problem of the browser's proxy setting is not blamed on the proxy.** For `control`, `apply`,
 `pac` and `pending` (`SETTING_ERRORS`) the pages and the toolbar tooltip give the reason instead of
@@ -430,7 +492,8 @@ Guards: `bg` K62, K78, K81, K83, K84, K109, K141, K142, K143.
 
 **C8. The pages always get the state.** The browser refuses a message over 64 MiB, and a page that gets
 nothing stays empty: the user could not even switch the proxy off. Rows go in parts of 5,000
-(`postRows`). Guard: `bg` K123.
+(`postRows`), and a page uses a whole state only when its last part has come (`more`): sorting, "Fastest"
+and the selection must not work on the first part. Guards: `bg` K123, K156, `tests/i18n.test.mjs` K156.
 
 ### Worker lifecycle
 
@@ -446,9 +509,12 @@ start restarted their countdown, so they never fired. Guard: `bg` K12.
 it changes (C6). While a connection is being verified the saved copy says `pending`, whichever
 command writes it (`RECORDS.active`): a browser that stops in the middle does not come back
 "connected", the route is verified again at start-up. The list is saved before the connection to a
-proxy that was just added; a saved connection whose proxy is not in the list is switched off in the
-saved copy as well, so that it does not come back by itself when the address is added again.
-Guards: `bg` K33, K64, K80, K86, K109.
+proxy that was just added. The list may not fit on the disk, therefore the saved connection carries the row
+of its proxy (`RECORDS.active`) as long as it is on: a worker that starts again would otherwise not find the
+proxy, switch the connection off and send the pages out directly. A saved connection whose proxy is in
+neither place is switched off in the saved copy as well, so that it does not come back by itself when the
+address is added again.
+Guards: `bg` K33, K64, K80, K86, K109, K185.
 
 ### Sync
 
@@ -481,9 +547,10 @@ chain (`chainSync`); a settings save does not wait behind it. Everything a merge
 (`loadGeo`, the data permission) is awaited before it starts; from `mergeSnapshot` to the save there
 is no `await`, and the values, their stamps and the "seen" mark are saved in one write (C6). Written
 one after the other, a worker that stopped in between kept the old value under the new stamp, and
-then no device sent the change again. An open page gets the merged state before the save has
+then no device sent the change again. When the list does not fit, the rest is written without it, and
+the copy does not count as taken. An open page gets the merged state before the save has
 finished: it sends the whole source list back, and a choice made with the old list would delete what
-had just arrived. Guards: `bg` K11, K50, `tests/background-sync.test.mjs` K99, K100.
+had just arrived. Guards: `bg` K11, K50, `tests/background-sync.test.mjs` K99, K100, K180.
 
 **Y6. Switching a sync target off is a decision, kept at the click; removing the copy is its clean-up.**
 "Disconnect" and "browser sync off" are saved at once, together with a `wipe` mark. The copy is removed
@@ -496,8 +563,12 @@ written to that target.
 - A Drive copy that cannot be deleted at the click (no network), or for which Google asks for a new
   sign-in later, is left there, and the log says so.
 - Browser sync that is switched on again before the clean-up ran keeps its copy.
+- "Disconnect" that could not be saved says so, like every other change that could not (C6).
+- Two devices that write to Drive for the first time at the same moment make two files. Every device uses
+  the newest one; the others are deleted with the next push (`spare`). One left behind would keep its
+  passwords after password sync was switched off.
 
-Guards: `bg` K25, `tests/background-sync.test.mjs` K138, K139, K144, K145.
+Guards: `bg` K25, `tests/background-sync.test.mjs` K138, K139, K144, K145, K178, K180.
 
 **Y7. A copy that disappeared is written again.** A device that still syncs writes its own when the
 copy it knew is gone, in Drive or in the browser account (`missingCopy`): another device removed it
@@ -523,10 +594,14 @@ wherever `seenTs` is reset (another Google account); an e-mail address that coul
 another account.
 - A device notes its own copy before it writes it (`rememberOwn`): stopped in between, it would take
   its own copy for another device's and bring back what the user has deleted meanwhile.
+- The list holds sixteen names (`SEEN_MAX`), and a push that fails adds one for a copy that never reached
+  the account. The copy that is there is therefore put first each time it is met (`wasSeen`), and the
+  last push that succeeded counts without the list (`sent`). Forgotten during an outage, it brought
+  deleted proxies back and made the device take a new ID.
 - A copy with this device's ID that it does not know comes from a copied or restored profile. It is
   merged, and this device takes a new ID: two devices with one ID would skip each other's changes.
 
-Guards: `tests/background-sync.test.mjs` K68, K136, K140.
+Guards: `tests/background-sync.test.mjs` K68, K136, K140, K169.
 
 **Y10. A push that was overwritten unmerged is sent again.** Every snapshot carries `acks`: per
 device, the time of the newest snapshot its writer has merged, directly or through a third device.
@@ -539,7 +614,15 @@ and a full map that does not name this device, say nothing and trigger no push. 
 to a copy that left passwords or list addresses out (`partial`): a device that shares them writes the
 full state once more, because a third device could not get them from that copy. A device that does
 not share them, or has none, stays silent. The merge itself still runs inside the queue (Y5).
-Guards: `tests/background-sync.test.mjs` K69, K92, K98, `tests/sync.test.mjs` K69, K92, K98.
+- A second map, `whole`, names the pushes that were taken together with their passwords and list
+  addresses. "Taken" alone is not enough: when a push arrives by way of a device that does not share them,
+  they are missing, and nobody knew that. It is written only where it differs from `acks`.
+- The copy also names, by identity (Y9), the last copies its writer has taken (`seen`). The time in a map
+  is clamped when the clocks are apart (Y19). A device whose clock runs ahead never found its own push
+  acknowledged and answered every copy with another one, without end.
+
+Guards: `tests/background-sync.test.mjs` K69, K92, K98, `tests/sync.test.mjs` K69, K92, K98, K176, K177,
+`tests/sync-world.test.mjs` K176, K177.
 
 **Y11. A "My proxies" list and its rows travel together.** While the list is not sent (Y3) its rows
 are not sent either, favourites excepted: they would arrive without the list and be kept for good.
@@ -562,7 +645,11 @@ the extension starts: without a network no alarm keeps waking the worker. Any ot
 sign-in) goes straight to the hourly pace. A pull that succeeds after one that failed ends the wait
 at once. The alarm is created again when it is missing (W2), and removed when nothing waits any more.
 The results a job has saved carry the mark as well: they are sent although the browser closed before
-the job's end. Guards: `tests/background-sync.test.mjs` K71, K93, K95, K99, K146.
+the job's end. The mark is written first and is not tied to the list (C6): a list that does not fit
+would keep every later decision from being saved.
+The start-up check for a changed data permission (Y3) leaves a target alone that waits already: while
+Google wants the user to sign in again, every start of the worker asked Google anew.
+Guards: `tests/background-sync.test.mjs` K71, K93, K95, K99, K146, K171, K173.
 
 **Y13. A stamp never gains time on the way.** Times travel in steps of 60 ms, rounded down. Rounding to
 the nearest minute let an older result from another device replace a newer local one, and undid a
@@ -591,9 +678,10 @@ Guards: `tests/background-sync.test.mjs` K75, K77, K94, K106, K107.
 
 **Y16. No change, no push.** Work that runs by itself asks for a push only when it changed something:
 a job counts the rows it touched (`rowsRev`), a download touches a known row only when a field
-differs. Every push that is not needed is a chance to overwrite another device's change, and the
-browser limits the writes.
-Guard: `tests/background-sync.test.mjs` K97.
+differs. The regular check of the connected proxy is not counted, and a job that ends while such a check
+runs does not take it for a change of its own. Every push that is not needed is a chance to overwrite
+another device's change, and the browser limits the writes.
+Guards: `tests/background-sync.test.mjs` K97, K174.
 
 **Y17. A favourite and list membership are two decisions with two stamps.** `favTs` is the time of the
 user's own choice, `flagTs` also moves when a list claims the row. With one stamp, a "My proxies" list
@@ -605,13 +693,36 @@ Guards: `tests/sync.test.mjs` K133, K148, `tests/background-sync.test.mjs` K133.
 **Y18. A row says when its password was left out.** With password sync off, the row of a proxy that has
 one carries a flag for that (bit 4, `needsAuth` on the receiving device), see T11. A result measured
 without the password never replaces one measured with it. The mark is no lock: it goes when the proxy
-is seen to work without a password, or is added again without one, and that travels as well.
-Guards: `tests/sync.test.mjs` K129, `tests/background-sync.test.mjs` K129.
+is seen to work without a password, or is added again without one, and that travels as well: the later
+decision counts, also against the older result of a device that still knows the password, and that
+device's copy does not lock the proxy again.
+Guards: `tests/sync.test.mjs` K129, K175, `tests/background-sync.test.mjs` K129.
 
 **Y19. A later change has the later stamp.** A device whose clock runs a few minutes behind may change
 what another device wrote "in the future". A new stamp is therefore never lower than the one it
 replaces (`later`), for settings, sources, deletions, favourites and passwords alike.
-Guards: `tests/sync.test.mjs` K134, `tests/background-sync.test.mjs` K134.
+When the clocks are more than five minutes apart, a device converts the stamps of the other one into its
+own time before it compares them (`clockOf`). Without that, the choices of the clock that runs ahead won
+for as long as the difference lasted, whatever the user chose later elsewhere.
+- How far a clock is ahead is known from the copy itself: it was written "in the future". How far one is
+  behind is known from the moment at which its device took this device's own last push (`pairs`: per device
+  the last copy taken directly, when it was written and when it was taken, each by its own clock). What is
+  only heard by way of a third device (`acks`) is in that one's time and says nothing here.
+- Such a measurement is old when it is read. A later copy that arrived sooner than the difference allows
+  shows that the clock is right again, and the measurement counts no more: a computer whose clock was wrong
+  for an hour after the start had won over later choices a day later.
+- A converted stamp is off by the time the copy was on its way. The same value with a stamp less than an
+  hour later is therefore the same decision and keeps its stamp (`SAME_MS`): otherwise it looked new at every
+  turn, and devices that use both targets wrote to each other without end.
+- Acknowledgements are never converted forwards: a push that has not arrived would look taken (Y10).
+  Which of two decisions inside one copy came later is read from the stamps as they were written.
+- Only this device knows the difference it converted by. When the conversion changes who wins, the result
+  is therefore sent again (`differs`): a third device that read the same stamps as they are has decided
+  otherwise, and the devices would stay on different values.
+- Copies without a map (1.2.7) say nothing about their clock and are only clamped (Y2).
+
+Guards: `tests/sync.test.mjs` K134, K179, K186, K187, `tests/background-sync.test.mjs` K134,
+`tests/sync-world.test.mjs` K179, K186, K187.
 
 **Y20. When a copy is full, the user's single choices stay first.** Favourites and removed stars come
 before the thousands of rows the user's own list can hold (`buildSnapshot`), and list order is kept.
@@ -622,6 +733,23 @@ the test server address decide which traffic goes through the proxy and which pr
 A change that arrives through sync is written to the log, and while a proxy is connected the icon and
 the popup name the exceptions next to "Connected". An entry that matches every address is not taken
 from a copy at all. Guards: `tests/background-sync.test.mjs` K124, `tests/i18n.test.mjs` K124.
+
+**Y22. A device that uses browser sync and Google Drive passes changes on from one to the other.**
+Browser sync is on by default, so two Chromes of which one also shares a Drive with a Firefox are an
+ordinary set-up, and that one Chrome is the only way between the other two. What it takes from one
+target is marked as due for the other (`markDue(other, id)`), a newer stamp of the same value included.
+- The mark is the identity of the copy that brought the change. It goes away without a push when a copy is
+  met on the other target that holds that one (`holdsCopy`) and lacks nothing of this device: with two such
+  devices only one has to write.
+- Nor is a copy passed on that would say the same as this device's last one there (`said`, `repeats`): a
+  device whose list does not fit on the disk takes the same copy anew at every start, and a device that
+  misses its passwords in what is passed on answers each time. A copy there that lacks something of this
+  device is always written again.
+- A change of this device's own, or the news of a second copy, turns the mark into an ordinary one (Y12),
+  which only a push removes.
+- Passwords and list addresses are passed on only when password sync is on here as well (Y3).
+
+Guards: `tests/background-sync.test.mjs` K181, K184, `tests/sync-world.test.mjs` K181, K184.
 
 ### Pages
 
@@ -668,7 +796,9 @@ denetimi…").
   non-persistent page) while a proxy may be connected (R2)?
 - What can a proxy or a page do with a marker it has seen: for which host, and for how long (M2)?
 - What does a proxy get that answers 407, with any sign-in method (I7, I9)? Try it in a real browser:
-  the browser answers some methods by itself.
+  the browser answers some methods by itself. And what happens when a website sends that answer (I9)?
+- Does the interface promise something here ("WebRTC cannot show your address")? Measure it once in
+  every browser: the same value of the same setting does not mean the same everywhere (R10).
 
 **The test job (`testProxies`, `sslPhase`, `sitesPhase`, `checkHttp`)**
 - Can this write "dead" or "no HTTPS" during a network outage, or behind a sign-in page (T1, T2)?
@@ -681,7 +811,8 @@ denetimi…").
 - From which moment does the evidence count? From when the request left, not from when its turn came
   (T1). Moments come from `performance.now()`.
 - Can one proxy produce the evidence by writing the answer itself (T2)?
-- Do all of them share something that belongs to the user, such as the line or the address (T9, T10)?
+- Do all of them share something that belongs to the user, such as the line, the address or the
+  connections the computer has (T9, T10, T12)?
 
 **`connect`, `watchActive`, `setEnabled`**
 - After each `await`: is this still the connection that was being checked, and was control of the
@@ -699,6 +830,8 @@ denetimi…").
 - Is it a record in `RECORDS`, written with `save` / `trySave` (C6)? Never call `storage.local.set`
   directly.
 - Which other part must never be saved without it? Write them in one call.
+- Can the list of proxies hold it back? The list may never fit on the disk: nothing waits for it, and
+  nothing is recorded as taken before its rows are written (C6).
 - What do memory, the saved copy and the route say if this write fails, takes three seconds, or if
   the worker stops right after it?
 - Is it a decision of the user? Then it is saved at the click, and whatever has to be cleaned up after
@@ -712,10 +845,13 @@ denetimi…").
   including sync and data stored by an older version (I5)?
 
 **Sync**
-- **Run the several-device test with more seeds: `node tests/sync-world.test.mjs 1-20`** (about a
-  minute). Three devices change things at nearly the same moment, with outages and workers that stop
+- **Run the several-device test with more seeds: `node tests/sync-world.test.mjs 1-20`** (two to
+  three minutes). Three devices change things at nearly the same moment, with outages and workers that stop
   half-way; every device must end with the last value of everything, and the writing must stop. A
   sync change that looks right in a test with two devices often fails here.
+- Two equal devices hide most mistakes. What happens with one that does not share passwords (Y10), one
+  that stays closed for hours, one whose clock is minutes or hours off (Y19), and one that uses browser
+  sync and Google Drive (Y22)? The scenes in `sync-world` have devices like these.
 - Is the new field validated in `unpackProxy` / `validSource` / `cleanSetting` (Y1)?
 - Should it leave the device at all (Y3, Y4)?
 - Does the work run inside `chainSync` (Y5)?
@@ -731,7 +867,6 @@ denetimi…").
 - Does a new stamp or status field pass `clampLocalStamps`, and is it reset with `seenTs`? Is a new
   stamp made with `later` (Y19)?
 - What does the receiving device show for a row that came without its password (Y18)?
-- Does the test also pass when both sides are `undefined`? Compare with a value that can be wrong.
 - What happens to rows whose source is not sent (Y11)?
 
 **Pages**
@@ -882,7 +1017,7 @@ denetimi…").
 | K125 | The pages reloaded without end when the stored language was unknown or a new one could not be saved | `tests/i18n.test.mjs` K125 |
 | K126 | Country, city and exit address came from the plain-HTTP answer, which the proxy can write itself | `bg` K126 |
 | K127 | A public list could aim the test at thousands of ports of one address | `bg` K127 |
-| K128 | A proxy that asks for a Windows sign-in (NTLM, Negotiate) got the Windows account name and an answer computed from the password from the browser itself, during a test of a public list too. Fixed on Firefox; Chrome, Edge and Opera: see the known limits | `bg` K128 |
+| K128 | A proxy that asks for a Windows sign-in (NTLM, Negotiate) got the Windows account name and an answer computed from the password from the browser itself, during a test of a public list too. Stopped on Firefox, except for requests Firefox makes for itself; Chrome, Edge and Opera: see the known limits | `bg` K128 |
 | K129 | A proxy whose password stays on another device was tested without it, marked dead and, once synced, dead there as well; auto-switch picked it | `tests/background-sync.test.mjs` K129, `tests/sync.test.mjs` K129 |
 | K130 | The complete result of a test had the same time stamp as the half that was synced earlier, and was skipped as known | `tests/background-sync.test.mjs` K130, `tests/sync.test.mjs` K130 |
 | K131 | With password sync off, the rows of a deleted "My proxies" list were sent | `tests/background-sync.test.mjs` K131, `tests/sync.test.mjs` K131 |
@@ -909,6 +1044,39 @@ denetimi…").
 | K152 | A browser copy of which one part never arrives (two devices wrote at the same moment) was neither read nor replaced | `tests/background-sync.test.mjs` K152 |
 | K153 | A check that had waited for its turn used proof from before its own request: an outage in between marked new proxies dead or HTTP-only | `bg` K153 |
 | K154 | A proxy whose exit address is IPv6 only could not be connected, although it works | `bg` K154 |
+| K155 | Firefox: after a refused password the right one did not help: every page stayed blocked until the next periodic check, up to an hour | `bg` K155 |
+| K156 | With more than 5,000 proxies the pages sorted the list, chose "Fastest" and kept the selection by its first 5,000 rows only | `bg` K156, `tests/i18n.test.mjs` K156 |
+| K157 | A line break in a password that an older version had stored, or that came through sync, still added a foreign proxy to an exported list | `tests/parse.test.mjs` K157 |
+| K158 | Firefox: a website that answers like a proxy asking for a Windows sign-in had the connected proxy taken for one: all pages stopped | `bg` K158 |
+| K159 | A proxy that wants a password, or got a wrong one, was shown as "connection failed" instead of "asks for a sign-in" | `bg` K159 |
+| K160 | A silent outage of half a minute was blamed on the connected proxy: marked dead, and auto-switch left it | `bg` K160 |
+| K161 | While the test server was down for everybody, auto-switch stopped at the first dead candidate | `bg` K161 |
+| K162 | A test server that refused a part of the requests had working new proxies marked dead | `bg` K162 |
+| K163 | The speed of the connected proxy was erased while the test server was down | `bg` K163 |
+| K164 | The real address counted as unknown although the test server had just seen it, when the address services did not answer: labels could not improve | `bg` K164 |
+| K165 | "Off" that was pressed while a connection attempt was ending was undone, or another proxy was connected | `bg` K165 |
+| K166 | The WebRTC protection stayed off after its permission had been taken away and given back | `bg` K166 |
+| K167 | A proxy that moved from one "My proxies" list to another was removed and added again: its results were lost | `bg` K167 |
+| K168 | Firefox: with the WebRTC protection on, an empty frame in a page or a tab opened before the connection still showed the real address | `bg` K168, `tests/i18n.test.mjs` K168 |
+| K169 | After sixteen failed pushes a device no longer knew the copy in the account: deleted proxies came back and it took a new ID | `tests/background-sync.test.mjs` K169 |
+| K170 | Several changes during a storage failure used up the time the worker stays awake for it: the changes were lost, and a proxy that was switched off was on again | `bg` K170 |
+| K171 | After a test whose list did not fit on the disk, "sync off" and "password sync off" were not saved: the reopened browser wrote the passwords to the account again | `tests/background-sync.test.mjs` K171 |
+| K172 | A list that could not be written once during a test was written again and again without a pause | `bg` K172 |
+| K173 | With password sync switched off while Google wanted a new sign-in, every start of the worker asked Google again | `tests/background-sync.test.mjs` K173 |
+| K174 | The regular check of the connected proxy counted as a change of the hourly list refresh: an unnecessary write to the account | `tests/background-sync.test.mjs` K174 |
+| K175 | A proxy added again without its password was locked again, and its new result replaced, by the copy of a device that still had the password | `tests/sync.test.mjs` K175 |
+| K176 | A password or a list that reached a third device by way of one that does not share them counted as delivered and never arrived | `tests/sync-world.test.mjs` K176, `tests/sync.test.mjs` K176 |
+| K177 | With a clock that runs ahead on one of them, the devices answered each other's copies without end | `tests/sync-world.test.mjs` K177, `tests/sync.test.mjs` K177 |
+| K178 | A second Drive file, made when two devices connected at the same moment, stayed there with its passwords after password sync was switched off | `tests/background-sync.test.mjs` K178 |
+| K179 | With clocks more than five minutes apart, an older choice came back over a later one | `tests/sync-world.test.mjs` K179, `tests/sync.test.mjs` K179 |
+| K180 | When the list no longer fitted on the disk, decisions that had been written with it were lost, and a copy whose rows had never been written counted as taken | `tests/background-sync.test.mjs` K180 |
+| K181 | A device that uses browser sync and Google Drive did not pass on what it took from one to the other | `tests/background-sync.test.mjs` K181, `tests/sync-world.test.mjs` K181 |
+| K182 | The test of some thousand working proxies could use up the connections of the browser or the whole computer: nothing could connect for minutes, and working proxies were marked dead | `bg` K182, `tests/logic.test.mjs` K182 |
+| K183 | Firefox, restarted while the connected proxy refused the password: every page stayed blocked until the next check, also when the proxy accepted it again. A new password that came with the user's list or during a check helped only at the next check | `bg` K183 |
+| K184 | While the list did not fit on the disk, a device that had taken a copy wrote to the account every quarter of an hour and changed its device ID each time; the other devices then missed changes | `tests/background-sync.test.mjs` K184, `tests/sync-world.test.mjs` K184 |
+| K185 | A connection to a proxy whose row did not fit on the disk switched itself off after some minutes: the pages went on with the real address | `bg` K185 |
+| K186 | A computer whose clock had been wrong for a while kept winning with its earlier choices after the clock was right again; of two choices made on a computer with a slow clock the first could come back | `tests/sync-world.test.mjs` K186, `tests/sync.test.mjs` K186 |
+| K187 | Three devices that use browser sync and Google Drive, one with a wrong clock, wrote to the accounts without end although nobody changed anything | `tests/sync-world.test.mjs` K187, `tests/sync.test.mjs` K187 |
 
 ## Known limits
 
@@ -922,9 +1090,12 @@ trade-off.
   from version 128), but needs a new permission, which is the owner's decision; Edge's own requests
   are not covered by such a rule. Users can switch it off themselves: the browser policy `AuthSchemes`,
   or in Windows the policy "Restrict NTLM: Outgoing NTLM traffic to remote servers".
-- **Firefox: a proxy that starts to ask for a Windows sign-in only after it was connected** can get it
-  from a request Firefox makes for itself, until a request of a page has shown it (I9). A proxy that
-  asks for such a sign-in cannot be used on Firefox at all, the user's own included.
+- **Firefox: the connected proxy can get the Windows sign-in from a request Firefox makes for itself**
+  (tried in Firefox 160), until a test or a page has shown that it asks (I9); one that asks only on
+  such requests is never noticed. Two settings in `about:config` switch it off (README → Limitations).
+  Holding all of Firefox's own requests back while connected would stop its updates and Firefox Sync, so
+  it is not done. A proxy that asks for such a sign-in cannot be used on Firefox at all, the user's own
+  included.
 - **Chromium applies a PAC to the whole browser.** During a test, the site-test map and the "always
   direct" list affect ordinary tabs for the sites involved (R9 narrows this, it cannot remove it).
   Chromium also never proxies loopback addresses.
@@ -953,7 +1124,8 @@ trade-off.
 - **While the test server is down for everybody**, one listed proxy that writes its answer itself counts
   as proof (T2): proxies that were not working before can be marked dead. Those that worked are not.
 - **On a line under about 2 Mbit/s** the page-load test can still call good proxies "too slow" (T9): it
-  assumes 3 Mbit/s until it has measured more.
+  assumes 3 Mbit/s until it has measured more. It also takes longer when most of the proxies are slow: a
+  slow proxy cannot be told from a slow line, and waiting is better than a wrong result.
 - **A dead connected proxy cannot be told from an outage** when the direct path is blocked and no
   other working proxy exists. In the same situation 400 results without proof stop a test; a break of
   about ten seconds is enough for that. Nothing is marked dead.
@@ -964,7 +1136,14 @@ trade-off.
   told apart from the judge.
 - **A check that was in flight while another extension held the setting for a moment** is thrown
   away with the whole job, although its own request may have left before the take-over.
+- **When another program has used up the computer's local ports** (seen on a Windows computer on which one
+  held 14,000 of the 16,384), a request fails without leaving it, and Chrome reports that like a proxy
+  that refuses. Now and then a working proxy is then marked dead or HTTP-only until its next test; one
+  that worked before is tried twice (T2).
 - **An outage of the HTTPS test target** (`cloudflareaccess.com`) marks proxies as HTTP-only.
+- **An outage of `www.wikipedia.org` in which it does not answer at all** keeps connections from being
+  verified (C1), and candidates of auto-switch can be marked as HTTP-only. An answer of 500 or above is
+  recognised as the site's own problem.
 - **Sync with a device on 1.2.7** falls back to that version's whole-list rule on that device. Its
   snapshots carry no ack map, so a push it overwrote is not sent again (Y10), and it still skips
   snapshots by their time (Y9). It knows neither the stamp of a star (Y17) nor the mark for a missing
@@ -979,8 +1158,8 @@ trade-off.
 - **A copy written by a later version in another format** counts as unreadable here (Y8): this version
   overwrites it, at most once in six hours unless it has changes of its own. A change of
   `SNAPSHOT_VERSION` therefore needs a plan for devices that are not updated yet.
-- **Two accounts are two circles.** What arrives through Google Drive is not passed on to browser sync
-  by itself, and the other way round; it goes along with this device's next push there.
+- **Browser sync and Google Drive meet only on a device that uses both** (Y22), and while it is running.
+  Passwords and list addresses cross over only when password sync is on there as well.
 - **Proxy deletions are not synced**, nor is removing a favourite from a "My proxies" row on a device
   without password sync (the row is no longer in its copy), and a favourite from another device is
   silently not added when the list is full. Y11 covers one case only: a device that cannot download a
@@ -989,20 +1168,27 @@ trade-off.
 - **An address of a "My proxies" list that answers with nothing for good** stops the clean-up of the
   whole list (T7): addresses the provider has dropped stay until that address is taken out of the
   source.
-- **A device whose clock runs far ahead** answers every snapshot of another device with one more
-  push of its own: the acknowledgement it gets back is clamped below its own time (Y10).
 - **A copy that no device can read** is rewritten by a device that only reads it at most once in six
   hours; a device with a change of its own overwrites it at once (Y8). Two copies in a row that were
   mixed from two writes can therefore take six hours to be repaired.
 - **Bypass entries saved by an older version** are rewritten into the cleaned form at the upgrade.
-- **A device whose clock runs ahead** keeps winning merges within the five-minute clamp. One whose clock
-  is more than five minutes behind loses against newer changes of the others until it is right (Y19).
+- **Clocks up to five minutes apart are compared as they are:** within that time the choice of the clock
+  that runs ahead wins. With more than five minutes between them the stamps are converted (Y19), and an
+  older choice can still win in two cases: when both were made before the first one had reached the other
+  device (seconds with browser sync, up to fifteen minutes with Google Drive), and when the later one
+  arrives by way of a third device that has never taken a copy of the reader directly, because then
+  nobody knows how far the two clocks are apart. In rare cases the devices then show different values until
+  the next change. Three devices on Google Drive of which one has a clock that is hours off and another does
+  not share passwords can keep writing at every poll, and a new password may not reach the first one. A
+  clock that is right again ends all of this.
 - **Five failed storage reads in a row** at start-up leave the extension stopped until the browser
   restarts.
-- **If storage keeps failing**, a change is lost when the browser closes, and a proxy that was
+- **If storage refuses everything**, a change is lost when the browser closes, and a proxy that was
   switched off is on again after the restart: the saved state still says "connected". C6 repeats the
-  save, it cannot force it: the tries are up to a minute apart, and after about seven minutes a
-  Chromium worker that has nothing else to do is allowed to stop.
+  save, it cannot force it: the tries are up to a minute apart, and after seven minutes a Chromium worker
+  that has nothing else to do is allowed to stop. Browser sync that was switched on during such an outage
+  can leave its copy in the account. When only the large list does not fit, new rows and results are lost
+  at the restart; the user's decisions and the connected proxy are not.
 - **If the browser stops while auto-switch verifies a candidate**, that candidate is verified again
   at start-up and stays selected; the user's own proxy is not put back.
 - **The watchdog's "not responding" and "no candidate" log lines** repeat at every check while the

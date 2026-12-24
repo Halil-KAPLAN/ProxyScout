@@ -85,11 +85,24 @@ export function createDriveClient({ getToken, fetchImpl = fetch }) {
     }
   }
 
-  // Aynı adla birden çok dosya oluşmuşsa (iki cihaz ilk kez aynı anda yazdıysa) her cihaz en yenisini kullanır.
+  // Aynı adla birden çok dosya oluşmuşsa (iki cihaz ilk kez aynı anda yazdıysa) her cihaz en yenisini kullanır; eskileri
+  // (spare) sonraki yazmada silinir: içlerindeki şifreler, şifre senkronu kapatıldıktan sonra da dururdu.
+  let spare = [];
   async function find() {
     const q = new URLSearchParams({ spaces: 'appDataFolder', q: `name='${DRIVE_FILE}'`, orderBy: 'modifiedTime desc', fields: 'files(id,modifiedTime)', pageSize: '10' });
     const { files = [] } = await call(`${API}?${q}`, {}, (res) => res.json());
+    spare = files.slice(1);
     return files[0] || null;
+  }
+
+  // Dosyayı Drive'dan siler. Dosya zaten yoksa (404) da başarılı sayılır.
+  async function remove(id) {
+    if (!id) return;
+    try {
+      await call(`${API}/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    } catch (e) {
+      if (e.message !== 'drive:http_404') throw e;
+    }
   }
 
   // Yanıt gövdesi metin olarak, en çok MAX_BYTES bayta kadar okunur; aşılırsa okuma kesilir.
@@ -128,6 +141,7 @@ export function createDriveClient({ getToken, fetchImpl = fetch }) {
     },
     // Dönüş: yazılan dosyanın kimliği (verilen id'den farklı olabilir).
     async write(data, id) {
+      for (const f of spare.splice(0)) await remove(f.id).catch(() => {});
       const body = JSON.stringify(data);
       if (id) {
         try {
@@ -145,14 +159,6 @@ export function createDriveClient({ getToken, fetchImpl = fetch }) {
       const made = await call(`${UPLOAD}?uploadType=multipart&fields=id`, { method: 'POST', headers: { 'Content-Type': `multipart/related; boundary=${boundary}` }, body: multipart }, (res) => res.json());
       return made.id;
     },
-    // Dosyayı Drive'dan siler (bağlantı kaldırılırken). Dosya zaten yoksa (404) da başarılı sayılır.
-    async remove(id) {
-      if (!id) return;
-      try {
-        await call(`${API}/${encodeURIComponent(id)}`, { method: 'DELETE' });
-      } catch (e) {
-        if (e.message !== 'drive:http_404') throw e;
-      }
-    },
+    remove,
   };
 }

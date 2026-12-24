@@ -1,7 +1,7 @@
 // Senkronizasyon testleri: node --test tests/sync.test.mjs
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { lacksPush, isSnapshot, buildSnapshot, mergeSnapshot, packForChromeSync, unpackFromChromeSync, compress, decompress, SYNC_TOTAL_BYTES, SYNC_ITEM_BYTES, LOCAL_ONLY_SETTINGS, cleanSource, validSource, stampSettings, stampSources, initSyncMeta, clampTs, clampLocalStamps, snapshotCandidates, later } from '../extension/lib/sync.js';
+import { lacksPush, lacksSecrets, isSnapshot, buildSnapshot, mergeSnapshot, packForChromeSync, unpackFromChromeSync, compress, decompress, SYNC_TOTAL_BYTES, SYNC_ITEM_BYTES, LOCAL_ONLY_SETTINGS, cleanSource, validSource, stampSettings, stampSources, initSyncMeta, clampTs, clampLocalStamps, snapshotCandidates, later } from '../extension/lib/sync.js';
 import { createDriveClient, parseAuthRedirect, authUrl } from '../extension/lib/drive.js';
 import { DEFAULT_SETTINGS, LOCAL_ONLY_SETTINGS as LOCAL_ONLY, sanitizeSettings } from '../extension/lib/settings.js';
 import { DEFAULT_SOURCES } from '../extension/lib/sources.js';
@@ -1945,4 +1945,266 @@ test('K148: ölü bir proxy favoriden çıkarılınca bu da diğer cihaza ulaş�
   B.pull(snap, NOW);
   C.pull(snap, NOW);
   assert.deepEqual([B.proxies.get(id).fav, C.proxies.size], [false, 0]);
+});
+
+// ---------------------------------------------------------------- K175–K177, K179: şifresiz yeniden ekleme, eksik kopyanın onayı, ayrı saatler
+
+test("K175: şifresiz yeniden eklenen proxy'nin sonucu, şifreyi bilen cihazın eski sonucuyla ezilmez; diğer cihazlar da yeni sonucu alır ve yeniden kilitlenmez", () => {
+  const id = 'http://45.1.0.1:80';
+  const row = (o) => px({ host: '45.1.0.1', mine: true, source: 'manual', flagTs: MINUTE, lastCheck: MINUTE, ...o });
+  const at = (d) => ((p) => [p.status, p.lastCheck, needsPassword(p)])(d.proxies.get(id));
+  for (const [theirs, ours] of [['dead', 'alive'], ['alive', 'dead']]) {
+    // A şifreyi biliyor (göndermiyor), C kaydı ondan aldı. B'de kullanıcı silip şifresiz yeniden ekledi ve sınadı; D onu B'den alır.
+    const [A, B, C, D] = [device('A', { creds: false }), device('B'), device('C'), device('D')];
+    A.proxies.set(id, row({ user: 'u', pass: 'p', credTs: MINUTE, status: theirs }));
+    for (const d of [B, C]) d.pull(A.push(), NOW);
+    assert.deepEqual(at(C), [theirs, MINUTE, true]);
+    B.proxies.set(id, row({ flagTs: MINUTE + 300e3, status: ours, lastCheck: MINUTE + 360e3 }));
+    for (let i = 1; i < 6; i++) {
+      B.pull(A.push(), NOW);
+      for (const d of [D, C, A]) d.pull(B.push(), NOW);
+      for (const d of [D, C]) d.pull(A.push(), NOW);
+      for (const [name, d] of Object.entries({ B, C, D })) assert.deepEqual(at(d), [ours, B.proxies.get(id).lastCheck, false], `${name}, ${ours}, ${i}`);
+      assert.deepEqual([A.proxies.get(id).status, A.proxies.get(id).pass, A.pull(B.push(), NOW).updated], [theirs, 'p', []]);
+      B.proxies.get(id).lastCheck += 60e3;
+      // A'da favoriye alınması şifrenin orada yeniden eklendiği anlamına gelmez.
+      if (i === 2) Object.assign(A.proxies.get(id), { fav: true, flagTs: MINUTE + 600e3, favTs: MINUTE + 600e3 });
+    }
+    assert.equal(B.proxies.get(id).fav, true);
+    // A'da şifresiyle yeniden eklenirse son söz onundur.
+    Object.assign(A.proxies.get(id), { flagTs: MINUTE + 900e3, credTs: MINUTE + 900e3 });
+    for (const d of [B, C, D]) assert.deepEqual([d.pull(A.push(), NOW).updated, at(d)], [[id], [theirs, MINUTE, true]]);
+  }
+});
+
+test('K175: şifresiz çalıştığı görülmüş proxy, onu şifresiz sınayan diğer cihazın yeni sonucunu alır', () => {
+  const id = 'http://45.1.0.1:80';
+  const row = (o) => px({ host: '45.1.0.1', mine: true, source: 'manual', flagTs: MINUTE, lastCheck: MINUTE, ...o });
+  const [A, B] = [device('A'), device('B')];
+  A.proxies.set(id, row({ needsAuth: false }));
+  B.proxies.set(id, row({ status: 'dead', lastCheck: MINUTE + 60e3 }));
+  A.pull(B.push(), NOW);
+  assert.deepEqual([A.proxies.get(id).status, A.proxies.get(id).needsAuth], ['dead', false]);
+  B.proxies.get(id).lastCheck = MINUTE + 30e3;
+  A.proxies.get(id).status = 'alive';
+  assert.deepEqual(A.pull(B.push(), NOW).updated, []);
+});
+
+test('K176: şifreleri ya da liste adreslerini koymamış bir kopya üzerinden duyulan gönderim, şifreleriyle birlikte alınmış sayılmaz', () => {
+  const at = NOW - 5000; // C'nin son gönderimi
+  const own = px({ host: '45.1.0.1', mine: true, user: 'u', pass: 'p', credTs: MINUTE, flagTs: MINUTE });
+  const fresh = (name, creds) => Object.assign(device(name, { creds }), { acks: { C: at - 85000 }, whole: { C: at - 85000 } });
+  const says = (snap) => [lacksPush(snap, 'C', at), lacksSecrets(snap, 'C', at)];
+  // A (şifre senkronu kapalı) C'nin kopyasını bütün hâliyle aldı; kendi yazdığında şifreler eksiktir.
+  const A = fresh('A', false);
+  A.proxies.set(own.id, own);
+  Object.assign(A, { acks: { C: at }, whole: { C: at } });
+  const snap = A.push();
+  assert.deepEqual([snap.partial, snap.whole, snap.acks, says(snap)], [true, undefined, { C: at }, [false, true]]);
+  // B, C'yi yalnızca A'nın kopyasından duydu: değişikliği almıştır, şifreleri değil. D onu B'den duyar, o da bilmez.
+  const [B, D] = [fresh('B', true), fresh('D', true)];
+  B.pull(snap, NOW);
+  assert.deepEqual([B.acks, B.whole], [{ A: snap.ts, C: at }, { A: snap.ts, C: at - 85000 }]);
+  assert.deepEqual(says(B.push()), [false, true]);
+  D.pull(B.push(), NOW);
+  assert.deepEqual(says(D.push()), [false, true]);
+  // Şifresi olmayan ve paylaşmayan cihaz da böyle bir kopyayı eksiksiz göstermez.
+  const E = fresh('E', false);
+  E.pull({ ...snap, proxies: [] }, NOW);
+  assert.deepEqual([E.push().partial, says(E.push())], [undefined, [false, true]]);
+  // C yeniden gönderince (ya da onu bütün hâliyle almış bir cihaz yazınca) eksik kalmaz, ikinci harita da gitmez.
+  const F = fresh('F', true);
+  Object.assign(F, { acks: { C: at }, whole: { C: at } });
+  for (const d of [B, D, E]) {
+    d.pull(F.push(), NOW);
+    assert.deepEqual([d.acks.C, d.whole.C, says({ ...d.push(), partial: undefined })], [at, at, [false, false]], d.device);
+  }
+  assert.equal(B.push().whole, undefined);
+  // Haritası olmayan (eski sürüm) kopya bir şey söylemez; bozuk harita yok sayılır; ilerideki an saat düzelince silinir.
+  assert.deepEqual([says({}), says({ acks: { C: at }, whole: 'x' })], [[false, false], [false, false]]);
+  const G = Object.assign(device('G'), { acks: { C: NOW + YEAR }, whole: { C: NOW + YEAR } });
+  clampLocalStamps(G, NOW);
+  assert.deepEqual([G.acks, G.whole], [{}, {}]);
+});
+
+test('K177: özet, birleştirdiği kopyaları kimliğiyle de söyler: onay anı kırpılmış olsa da gönderimin alındığı anlaşılır', () => {
+  const [mine, other] = [NOW + 3600e3, NOW + 7200e3];
+  const snap = (seen, acks = { B: NOW + 300e3 }) => ({ ...device('A').push(), acks, ...(seen && { seen }) });
+  assert.equal(lacksPush(snap([`C@${other}`, `B@${mine}`]), 'B', mine), false);
+  for (const seen of [undefined, null, 'B@' + mine, { 0: 'B@' + mine }, [], [`B@${mine - 1}`], [`C@${mine}`], [['B@' + mine]]]) assert.equal(lacksPush(snap(seen), 'B', mine), true, JSON.stringify(seen));
+  assert.deepEqual([buildSnapshot({ ...device('A'), proxies: [], seen: ['B@5'] }, 10).seen, buildSnapshot({ ...device('A'), proxies: [], seen: [] }, 10).seen], [['B@5'], undefined]);
+});
+
+// Saati ayrı bir bilgisayarın (B) kopyası; dakikalar bu bilgisayarın saatine göredir. İleri saatlinin farkı kopyanın
+// anındadır; geri saatlininki, bu bilgisayarın 20 dakika önceki gönderimini kendi saatiyle 110 dakika önce almış olması (pairs).
+const ago = (min) => NOW - min * 60e3;
+const fromB = (o = {}) => ({ v: 1, device: 'B', acks: {}, seen: [], ...o });
+const ahead90 = (o) => fromB({ ts: ago(-90), ...o });
+const behind90 = (o) => fromB({ ts: ago(91), acks: { me: ago(110), C: ago(100) }, pairs: { C: [ago(100), ago(100)], me: [ago(20), ago(110)] }, ...o });
+const took = (local, snap) => mergeSnapshot(local, wire(snap), { now: NOW, device: 'me' });
+const timeout = (min, value = 9000) => ({ settings: { timeout: value }, keyTs: { timeout: ago(min) } });
+const own = (min) => freshLocal({ settings: sanitizeSettings({ timeout: 5000 }), keyTs: { timeout: ago(min) } });
+
+test('K179: saati ayrı bilgisayarın seçimi, gerçekten sonra yapıldıysa geçerlidir ve bu bilgisayarın saatiyle saklanır', () => {
+  const pick = (local, snap) => (took(local, snap), [local.settings.timeout, Math.round((NOW - local.keyTs.timeout) / 60e3)]);
+  // İleri saatli: kopyadan 10 dakika önce yapılan seçim buradaki 5 dakikalık seçimin yerini almaz, 2 dakikalık olan alır.
+  assert.deepEqual(pick(own(5), ahead90(timeout(-80))), [5000, 5]);
+  assert.deepEqual(pick(own(5), ahead90(timeout(-88))), [9000, 2]);
+  // Şimdiden eski damga başka bir bilgisayarın seçimi olabilir: olduğu gibi kalır. Kopyadan da ileri olan şimdi sayılır.
+  assert.deepEqual([pick(own(15), ahead90(timeout(10))), pick(own(5), ahead90(timeout(-200)))], [[9000, 10], [9000, 0]]);
+  // Geri saatli: gönderimi aldıktan 15 dakika sonraki seçim gerçekte 5 dakika öncedir.
+  assert.deepEqual([pick(own(10), behind90(timeout(95))), pick(own(4), behind90(timeout(95)))], [[9000, 5], [5000, 4]]);
+  // Almadan önceki seçim (gerçekte 22 dakika önce) aynı ana göre karşılaştırılır; sonradan yapılıp gönderilmemiş olan kalır.
+  assert.deepEqual([pick(own(30), behind90(timeout(112))), pick(own(21), behind90(timeout(112))), pick(own(15), behind90(timeout(112)))], [[9000, 22], [5000, 21], [5000, 15]]);
+  // İki tarafta da duran eski karar eski kalır: her kopyada biraz daha yeni sayılsaydı sonunda yeni seçimleri ezerdi.
+  assert.deepEqual([pick(own(180), behind90(timeout(180))), pick(own(180), behind90(timeout(179)))], [[5000, 180], [9000, 179]]);
+  // Bu saatle saklandığı için, saati doğru üçüncü bir bilgisayardaki eski değer geri gelmez.
+  for (const snap of [ahead90(timeout(-88)), behind90(timeout(95)), behind90(timeout(112))]) {
+    const local = own(30);
+    took(local, snap);
+    assert.deepEqual(pick(local, fromB({ device: 'C', ts: ago(1), ...timeout(25, 7000) }))[0], 9000);
+  }
+});
+
+test('K179: saat sonradan düzelmişse eski fark yeni seçimlere uygulanmaz', () => {
+  const pick = (local, snap) => (took(local, snap), [local.settings.timeout, Math.round((NOW - local.keyTs.timeout) / 60e3)]);
+  const fixed = (o) => behind90({ ts: ago(1), ...o });
+  // B'nin saati düzelmiş: yeni seçimi olduğu gibi alınır; düzelmeden önceki, yalnızca o gönderimdekilerle karşılaştırılır.
+  assert.deepEqual([pick(own(10), fixed(timeout(3))), pick(own(2), fixed(timeout(3)))], [[9000, 3], [5000, 2]]);
+  assert.deepEqual([pick(own(30), fixed(timeout(112))), pick(own(10), fixed(timeout(95)))], [[9000, 22], [5000, 10]]);
+  // Bu bilgisayarın saati geri alınmış (gönderimi ileride kalmış) ya da B onun hiçbir gönderimini almamışsa fark bilinmez.
+  const others = [{ me: [ago(-20), ago(110)] }, { C: [ago(20), ago(110)] }, {}, undefined, [ago(20), ago(110)], { me: ago(20) }, { me: [ago(20)] }, { me: ['x', null] }, { me: [ago(20), -5] }];
+  for (const pairs of others) assert.deepEqual(pick(own(30), behind90({ ...timeout(95), pairs })), [5000, 30], JSON.stringify(pairs));
+  // Beş dakikaya kadar fark saat ayrılığı sayılmaz.
+  assert.deepEqual(pick(own(5), fromB({ ts: ago(-4), ...timeout(-4) })), [9000, -4]);
+});
+
+test('K186: saat farkı doğrudan alınan kopyadan bilinir; sonra alınan bir kopya saatin düzeldiğini gösterdiyse eski ölçüm geçersizdir', () => {
+  const pick = (pairs, o) => {
+    const local = { ...own(10), pairs };
+    took(local, behind90({ ...timeout(95), ...o }));
+    return local.settings.timeout;
+  };
+  // Bu bilgisayar B'nin bir kopyasını o gönderimden sonra yazıldıktan 1 dakika sonra almış: B 90 dakika geride olamaz.
+  assert.deepEqual([pick({ B: [ago(6), ago(5)] }), pick({ B: [ago(20), ago(20)] })], [5000, 5000]);
+  // O gönderimden önce alınmışsa, 91 dakika yoldaysa ya da başka bir bilgisayarınsa bir şey göstermez.
+  assert.deepEqual([pick({ B: [ago(30), ago(30)] }), pick({ B: [ago(96), ago(5)] }), pick({ C: [ago(5), ago(5)] }), pick({ B: 'x' }), pick(undefined)], Array(5).fill(9000));
+  // Başkasının üzerinden duyulan onay (o cihazın saatiyledir) farkı değiştirmez.
+  assert.equal(pick({}, { acks: { me: ago(20) } }), 9000);
+  // Alınan kopyanın anı düzeltilmeden, eski sürümünki hiç saklanmaz; harita sınırlıdır ve özete girer.
+  const local = freshLocal({ pairs: { C: [1, 2] } });
+  took(local, ahead90());
+  took(local, fromB({ device: 'D', ts: ago(3), acks: undefined }));
+  took(local, fromB({ device: '__proto__', ts: ago(3) }));
+  assert.deepEqual(local.pairs, { B: [ago(-90), NOW], C: [1, 2] });
+  // Yeniden okunan aynı kopya alındığı anı değiştirmez: fark, aradaki bekleyiş kadar küçük görünürdü.
+  mergeSnapshot(local, wire(ahead90()), { now: NOW + 3600e3, device: 'me' });
+  assert.deepEqual(local.pairs.B, [ago(-90), NOW]);
+  for (let i = 0; i < 40; i++) mergeSnapshot(local, wire(fromB({ device: 'x' + i, ts: ago(3) })), { now: NOW + i, device: 'me' });
+  assert.deepEqual([Object.keys(local.pairs).length, 'x39' in local.pairs, 'C' in local.pairs], [32, true, false]);
+  assert.deepEqual([buildSnapshot({ ...device('A'), proxies: [], pairs: { B: [1, 2] } }, 10).pairs, buildSnapshot({ ...device('A'), proxies: [], pairs: {} }, 10).pairs], [{ B: [1, 2] }, undefined]);
+});
+
+test('K187: saatler ayrıyken aynı değerin yakın damgası yenilenmez: teslim süresi kadar şaşan damga cihazlar arasında dönüp durmaz', () => {
+  const at = (local, k) => Math.round((NOW - local.keyTs[k]) / 60e3);
+  const read = (min, snap) => {
+    const local = own(min);
+    took(local, snap);
+    return at(local, 'timeout');
+  };
+  assert.deepEqual([read(30, ahead90(timeout(-88, 5000))), read(30, behind90(timeout(95, 5000))), read(30, behind90(timeout(112, 5000)))], [30, 30, 30]);
+  // Bir saatten yenisi ayrı bir karardır; saatler ayrı değilse yakın damga da alınır.
+  assert.deepEqual([read(100, ahead90(timeout(-88, 5000))), read(100, behind90(timeout(95, 5000))), read(30, fromB({ ts: ago(1), ...timeout(25, 5000) }))], [2, 5, 25]);
+  // Proxy satırı ve kaynaklar da öyle.
+  const p = px({ host: '45.1.0.1', mine: true, fav: true, user: 'u', pass: 'p', lastCheck: ago(30), flagTs: ago(30), favTs: ago(30), credTs: ago(30) });
+  const later = { ...p, lastCheck: ago(-88), flagTs: ago(-88), favTs: ago(-88), credTs: ago(-88) };
+  const snap = (o) => ahead90({ proxies: buildSnapshot({ proxies: [{ ...later, ...o }], settings: {}, sources: [], device: 'B' }, 10).proxies, sources: [custom('custom-a')], srcTs: { 'custom-a': ago(-88) }, srcDel: [['custom-b', ago(-88)]] });
+  const row = (o) => {
+    const local = freshLocal({ proxies: new Map([[p.id, { ...p }]]), sources: [custom('custom-a'), ...defaults()], srcTs: { 'custom-a': ago(30) }, srcDel: [['custom-b', ago(30)]] });
+    took(local, snap(o));
+    const l = local.proxies.get(p.id);
+    return [l.lastCheck, l.flagTs, l.favTs, l.credTs, local.srcTs['custom-a'], local.srcDel[0][1]].map((x) => Math.round((NOW - x) / 60e3));
+  };
+  assert.deepEqual(row(), [30, 30, 30, 30, 30, 30]);
+  assert.deepEqual([row({ latency: 77 })[0], row({ fav: false })[2], row({ pass: 'yeni' })[3]], [2, 2, 2]);
+});
+
+test('K179: çeviri kararı değiştirdiyse bu söylenir: damgaları olduğu gibi okuyan bir bilgisayar başka karar vermiştir', () => {
+  const told = (local, snap) => took(local, snap).differs === true;
+  // Alındığı için ya da alınmadığı için: ham damgayla sonuç ters olurdu.
+  assert.deepEqual([told(own(10), behind90(timeout(95))), told(own(5), ahead90(timeout(-80)))], [true, true]);
+  // Ham damgayla da aynı sonuç, aynı değer ya da saatleri ayrı olmayan bilgisayar.
+  for (const [local, snap] of [[own(5), ahead90(timeout(-88))], [own(100), behind90(timeout(95))], [own(10), behind90(timeout(95, 5000))], [own(5), fromB({ ts: ago(-4), ...timeout(-4) })], [own(5), { ...ahead90(timeout(-80)), acks: undefined }]]) assert.equal(told(local, snap), false);
+  // Proxy'de favori, şifre ve durum sayılır; yalnızca gecikmesi değişen test söylenmez.
+  const row = (o) => px({ host: '45.1.0.1', mine: true, user: 'u', pass: 'p', credTs: 5, flagTs: 5, favTs: 5, ...o });
+  const rows = (o) => buildSnapshot({ proxies: [row(o)], settings: {}, sources: [], device: 'B' }, 10).proxies;
+  const pair = (ours, theirs) => told(freshLocal({ proxies: new Map([[row().id, row(ours)]]) }), behind90({ proxies: rows(theirs) }));
+  assert.deepEqual([
+    pair({ fav: false, flagTs: ago(10), favTs: ago(10) }, { fav: true, flagTs: ago(95), favTs: ago(95) }),
+    pair({ credTs: ago(10) }, { pass: 'yeni', credTs: ago(95) }),
+    pair({ status: 'alive', lastCheck: ago(10) }, { status: 'dead', lastCheck: ago(95) }),
+    pair({ status: 'alive', latency: 10, lastCheck: ago(10) }, { status: 'alive', latency: 20, lastCheck: ago(95) }),
+  ], [true, true, true, false]);
+  // Liste: burada düzenlenmiş, orada silinmiş.
+  const source = custom('custom-a');
+  assert.equal(told(freshLocal({ sources: [source, ...defaults()], srcTs: { 'custom-a': ago(10) } }), behind90({ sources: [], srcTs: {}, srcDel: [['custom-a', ago(95)]] })), true);
+});
+
+test('K179: onaylar ileri çevrilmez: ulaşmamış bir gönderim alınmış görünmez', () => {
+  const local = freshLocal({ acks: {}, whole: {} });
+  took(local, behind90());
+  assert.deepEqual([local.acks, local.whole], [{ B: ago(91), C: ago(100), me: ago(110) }, { B: ago(91), C: ago(100), me: ago(110) }]);
+  const other = freshLocal({ acks: {}, whole: {} });
+  took(other, ahead90({ acks: { B: ago(-80), C: ago(10) } }));
+  assert.deepEqual(other.acks, { B: NOW, C: ago(10) });
+});
+
+test('K179: saatler ayrıyken proxy, favori, şifre, test sonucu ve liste de aynı kurala uyar', () => {
+  const id = 'http://45.1.0.1:80';
+  const at = (min) => ago(min) / 60e3;
+  const line = (o) => ['h', '45.1.0.1', 80, 'd', '', -1, -1, -1, '', '', at(o.test), 0, 1, o.fav ? 3 : 2, at(o.flag), 's', 'u', 'yeni', at(o.pass), at(o.star)];
+  const mine = (min) => px({ host: '45.1.0.1', mine: true, fav: false, user: 'u', pass: 'eski', lastCheck: ago(min), flagTs: ago(min), favTs: ago(min), credTs: ago(min) });
+  const take = (min, snap, extra) => {
+    const local = freshLocal({ proxies: new Map(min ? [[id, mine(min)]] : []), ...extra });
+    took(local, snap);
+    const p = local.proxies.get(id);
+    return [p.status, p.fav, p.pass, ...[p.lastCheck, p.flagTs, p.favTs, p.credTs].map((x) => Math.round((NOW - x) / 60e3))];
+  };
+  const all = (min) => ({ proxies: [line({ test: min, flag: min, star: min, pass: min, fav: true })] });
+  for (const [snap, now] of [[ahead90(all(-88)), 2], [behind90(all(95)), 5], [behind90(all(112)), 22]]) {
+    assert.deepEqual(take(30, snap), ['dead', true, 'yeni', now, now, now, now]);
+    assert.deepEqual(take(1, snap), ['alive', false, 'eski', 1, 1, 1, 1]);
+  }
+  assert.deepEqual([take(0, ahead90(all(-88))), take(0, behind90(all(95)))], [['dead', true, 'yeni', 2, 2, 2, 2], ['dead', true, 'yeni', 5, 5, 5, 5]]);
+  // Favori kararının iki damgası ayrılmaz: yıldız burada yapılmış eklemeden yeniyse ikisi de onun anını alır.
+  assert.deepEqual(take(30, behind90(all(112)), { proxies: new Map([[id, { ...mine(30), favTs: ago(400) }]]) }), ['dead', true, 'yeni', 22, 22, 22, 22]);
+  // Liste: sonra silinen gider ve eski kopyayla geri gelmez; silindikten sonra düzenlenen kalır.
+  const source = custom('custom-a');
+  for (const [snap, now] of [[ahead90, -88], [behind90, 95], [behind90, 112]]) {
+    const gone = freshLocal({ sources: [source, ...defaults()], srcTs: { 'custom-a': ago(30) } });
+    took(gone, snap({ sources: [], srcTs: {}, srcDel: [['custom-a', ago(now)]] }));
+    took(gone, fromB({ device: 'C', ts: ago(1), sources: [source], srcTs: { 'custom-a': ago(25) } }));
+    assert.deepEqual([gone.sources.some((s) => s.custom), gone.srcTs['custom-a']], [false, undefined], String(now));
+    const back = freshLocal({ srcDel: [['custom-a', ago(30)]] });
+    took(back, snap({ sources: [source], srcTs: { 'custom-a': ago(now) } }));
+    took(back, fromB({ device: 'C', ts: ago(1), sources: [], srcTs: {}, srcDel: [['custom-a', ago(25)]] }));
+    assert.deepEqual([back.sources.some((s) => s.custom), back.sources.filter((s) => s.id === 'custom-a').length], [true, 1], String(now));
+  }
+});
+
+test('K179: aynı kopyadaki kararların sırası çevrilince bozulmaz: silinip yeniden eklenen liste kalır, şifresiz yeniden eklenen proxy kilitli kalmaz', () => {
+  // İleri saatli bilgisayar 95 dakika önce silmiş (damgası şimdiden eski), 60 dakika önce yeniden eklemiş.
+  const snap = ahead90({
+    sources: [custom('custom-a')], srcTs: { 'custom-a': ago(-30) }, srcDel: [['custom-a', ago(5)]],
+    proxies: [['h', '45.1.0.1', 80, 'a', 'e', 1, 100, 50, '', '', ago(-30) / 60e3, 1, 0, 2, ago(-30) / 60e3, 'manual', '', '', 0, ago(5) / 60e3]],
+  });
+  for (const srcTs of [{}, { 'custom-a': ago(300) }]) {
+    const local = freshLocal({ sources: [...(srcTs['custom-a'] ? [custom('custom-a')] : []), ...defaults()], srcTs });
+    const id = 'http://45.1.0.1:80';
+    local.proxies.set(id, px({ host: '45.1.0.1', mine: true, status: 'dead', needsAuth: true, flagTs: ago(400), favTs: 0, lastCheck: ago(400) }));
+    took(local, snap);
+    assert.deepEqual([local.sources.filter((s) => s.id === 'custom-a').length, local.srcTs['custom-a']], [1, ago(60)]);
+    const p = local.proxies.get(id);
+    assert.deepEqual([p.status, p.needsAuth, p.flagTs > p.favTs], ['alive', undefined, true]);
+  }
 });

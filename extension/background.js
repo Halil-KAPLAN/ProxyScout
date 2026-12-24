@@ -1,15 +1,15 @@
 // ProxyScout arka plan servisi: liste indirme, proxy testi, proxy'ye bağlanma, otomatik geçiş.
 // Kayıtlar ve hatalar dil anahtarı olarak tutulur; arayüz bunları seçili dilde gösterir (lib/messages.js).
-import { IS_FIREFOX, HAS_BROWSER_SYNC, HAS_WEB_AUTH, authRedirectUrl, credsSyncAllowed } from './lib/platform.js';
+import { IS_FIREFOX, HAS_BROWSER_SYNC, HAS_WEB_AUTH, RTC_SHUT, authRedirectUrl, credsSyncAllowed } from './lib/platform.js';
 import { DEFAULT_SETTINGS, sanitizeSettings, routeScope } from './lib/settings.js';
 import { DEFAULT_SOURCES, enabledTypes } from './lib/sources.js';
 import { siteHost, siteHostname, siteInfo } from './lib/sites.js';
 import { parseProxyList, parseManualList, proxyId, isPublicIPv4, needsPassword } from './lib/parse.js';
 import { buildPac, findProxy, toProxyInfo, directiveFor, checkMarker, directMarker, markDirect, httpsCheckHost, activeCheckHost, cleanSiteEntry } from './lib/pac.js';
 import { t, has, setLang, resolveLang, SETTING_ERRORS } from './lib/i18n.js';
-import { Throttle } from './lib/throttle.js';
+import { Throttle, OpenConnections } from './lib/throttle.js';
 import { loadGeo } from './lib/geoip.js';
-import { buildSnapshot, mergeSnapshot, packForChromeSync, unpackFromChromeSync, SYNC_PREFIX, stampSettings, stampSources, initSyncMeta, cleanSource, ROW_LABELS, clampLocalStamps, snapshotId, isSnapshot, lacksPush, later, markFav, markMine } from './lib/sync.js';
+import { buildSnapshot, mergeSnapshot, packForChromeSync, unpackFromChromeSync, SYNC_PREFIX, stampSettings, stampSources, initSyncMeta, cleanSource, ROW_LABELS, clampLocalStamps, snapshotId, isSnapshot, saying, lacksPush, lacksSecrets, holdsCopy, later, markFav, markMine } from './lib/sync.js';
 import { createDriveClient, authUrl, parseAuthRedirect, fetchEmail, BUILTIN_CLIENT_ID } from './lib/drive.js';
 
 const IPV4 = /\b(?:\d{1,3}\.){3}\d{1,3}\b/g;
@@ -36,6 +36,8 @@ const S = {
   srcTs: {},
   srcDel: [],
   acks: {},               // birleştirilmiş özetlerin onayı (bkz. lib/sync.js mergeAcks)
+  whole: {},              // aynısı, şifreleri ve liste adresleriyle birlikte alınmış olanlar
+  pairs: {},              // cihaz → doğrudan alınan son kopyasının [yazıldığı, alındığı] anı: saat farkı buradan bilinir
   sync: { chrome: {}, drive: {} },
 };
 
@@ -90,13 +92,17 @@ async function init() {
   if (undecided) await trySave('settings'); // karar yazılamadı: bir gönderimden sonra yeniden verilseydi "açık" çıkardı
   setLang(resolveLang(S.settings.lang));
   S.sources = mergeSources(d.sources);
-  S.active = { ...S.active, ...(d.active || {}) };
+  const { row, ...active } = d.active || {};
+  S.active = { ...S.active, ...active };
   S.realIp = d.realIp || null;
   // Bozuk kayıtlar ve listelerden gelmiş özel ağ adresli kayıtlar atılır (bkz. keepProxy). Bağlı olunan kayıt kalır:
   // silinseydi bağlantı sessizce kapanır, trafik doğrudan çıkardı.
   let fixed = 0;
   let purged = 0;
-  for (const p of Array.isArray(d.proxies) ? d.proxies : []) {
+  const list = Array.isArray(d.proxies) ? d.proxies : [];
+  // Liste diske sığmadıysa bağlı proxy orada olmayabilir: satırı bağlantı kaydından alınır (bkz. RECORDS.active).
+  if (S.active.enabled && row && !list.some((p) => p?.id === row.id)) list.push(row), fixed++;
+  for (const p of list) {
     if (!p || typeof p !== 'object' || typeof p.id !== 'string' || typeof p.type !== 'string' || typeof p.host !== 'string') {
       fixed++;
       continue;
@@ -128,7 +134,10 @@ async function init() {
   S.settingsTs = sy.settingsTs || 0;
   S.sourcesTs = sy.sourcesTs || 0;
   S.sync = { chrome: sy.chrome || {}, drive: sy.drive || {} };
-  S.acks = sy.acks && typeof sy.acks === 'object' && !Array.isArray(sy.acks) ? sy.acks : {};
+  const map = (o) => (o && typeof o === 'object' && !Array.isArray(o) ? o : null);
+  S.acks = map(sy.acks) || {};
+  S.whole = map(sy.whole) || { ...S.acks };
+  S.pairs = map(sy.pairs) || {};
   // Ayar / kaynak başına damgalar 1.2.7'de yoktu: ilk açılışta o sürümün tek damgasından türetilir (var olan aynen kalır).
   await step(() => Object.assign(S, initSyncMeta({ settings: S.settings, settingsTs: S.settingsTs, sources: S.sources, sourcesTs: S.sourcesTs, keyTs: sy.keyTs, srcTs: sy.srcTs })));
   S.srcDel = Array.isArray(sy.srcDel) ? sy.srcDel : [];
@@ -151,8 +160,9 @@ async function init() {
 // Açılışta diğer cihazların kaydettiği listeyi al (init'i bekletmeden). Servis çalışanı her uyanışında baştan
 // çalıştığı için yalnızca açık bir hedefin son yoklaması 14 dakikadan eskiyse; gerisini 15 dakikalık alarm yapar.
 ready.then(() => (resumeWipes(), pullDue(14) && syncPullAll())).catch(() => {});
-// Doğrulanırken yarıda kalmış bağlantı (tarayıcı o sırada kapanmış) açılışta hemen yeniden doğrulanır.
-ready.then(recheckRoute).catch(() => {});
+// Doğrulanırken yarıda kalmış bağlantı (tarayıcı o sırada kapanmış) açılışta hemen yeniden doğrulanır; Firefox'ta
+// sayfaları bekletilen de (bkz. signIn).
+ready.then(() => (signIn.size ? watchActive() : recheckRoute())).catch(() => {});
 
 // Kayıtlı kaynakları varsayılanlarla birleştir. Eski sürümün tür başına ayrı kaynakları
 // (ör. "proxyscrape-http") yeni gruplu yapıya taşınmaz; kullanıcının eklediği kaynaklar korunur.
@@ -263,6 +273,7 @@ function pause(ms, job) {
 // Chromium'un göndermeden reddettiği istek (bkz. lib/throttle.js) proxy ya da site hakkında bir sonuç değildir ('held').
 const throttle = new Throttle();
 const held = () => new Error('held');
+const connections = new OpenConnections();
 
 // Adrese yeniden istek gönderilebileceği anı bekler; patience ms'den uzaksa hemen 'held' hatası atar.
 async function waitTurn(url, patience, job) {
@@ -273,14 +284,24 @@ async function waitTurn(url, patience, job) {
   }
 }
 
+// Proxy şifre ya da Windows oturumu istediği için kesilen kendi isteklerimizin adresleri. Firefox kesilen isteği bağlantı
+// hatası gibi bildirir; Chrome 407 yanıtı verir, reddedilen tünelde hata ancak gövdesi okunurken çıkardı.
+const authCut = new Set();
+
 async function request(url, opts) {
   const t0 = performance.now();
+  const { href } = new URL(url);
   try {
     const res = await fetch(url, { cache: 'no-store', credentials: 'omit', ...opts });
+    connections.answered(performance.now(), /close/i.test(res.headers.get('connection')));
     if (!IS_FIREFOX) throttle.answered(url, res.status, performance.now());
+    if (authCut.has(href)) throw new Error('auth');
     return res;
   } catch (e) {
-    throw e?.name !== 'AbortError' && throttle.until(url) > t0 ? held() : e;
+    if (e?.name === 'AbortError') throw e;
+    throw authCut.has(href) ? new Error('auth') : throttle.until(url) > t0 ? held() : e;
+  } finally {
+    authCut.delete(href);
   }
 }
 
@@ -323,7 +344,7 @@ async function fetchText(url, ms, { max = 1 << 20, group, onData, ...opts } = {}
 // Ağ hatası → hata kodu (lib/messages.js içindeki "err.*"). job: isteği yapan iş (varsa).
 function errCode(e, job) {
   if (e?.name === 'AbortError') return job?.cancelled ? 'cancelled' : 'timeout';
-  return e?.message === 'held' ? 'held' : 'connect';
+  return e?.message === 'held' || e?.message === 'auth' ? e.message : 'connect';
 }
 
 const errParam = (e) => (has(e?.message) ? '@' + e.message : e?.message || String(e));
@@ -333,7 +354,15 @@ async function runPool(items, limit, fn, job) {
   const n = Math.min(Math.max(1, limit), items.length);
   await Promise.all(
     Array.from({ length: n }, async () => {
-      while (i < items.length && !job?.cancelled) await fn(items[i++]);
+      while (i < items.length && !job?.cancelled) {
+        const wait = connections.wait(performance.now());
+        if (!wait) {
+          await fn(items[i++]);
+          continue;
+        }
+        if (job && !job.waited) (job.waited = true), log('info', 'log.connsFull');
+        await pause(wait, job);
+      }
     }),
   );
 }
@@ -373,12 +402,13 @@ const patch = () => ({
 });
 
 // Tarayıcı 64 MiB'yi aşan iletiyi reddeder, sayfalar da boş kalırdı: satırların ilk parçası iletinin kendisiyle, kalanı
-// ardından güncelleme iletileriyle gider.
+// ardından güncelleme iletileriyle gider. more: tam durumun devamı var, sayfa hepsini bekler (lib/ui.js).
 const ROWS_MAX = 5000;
 function postRows(to, msg, rows) {
   const first = rows.slice(0, ROWS_MAX);
   const all = [msg.type === 'full' ? { ...msg, state: { ...msg.state, proxies: first } } : { ...msg, proxies: first }];
   for (let i = ROWS_MAX; i < rows.length; i += ROWS_MAX) all.push({ ...patch(), proxies: rows.slice(i, i + ROWS_MAX) });
+  if (msg.type === 'full') for (const m of all.slice(0, -1)) m.more = true;
   for (const port of to) for (const m of all) port.postMessage(m);
 }
 
@@ -408,7 +438,7 @@ function fullState() {
 
 function jobView() {
   if (!S.job) return null;
-  const { ctrls, ...v } = S.job;
+  const { ctrls, rev, ...v } = S.job;
   return v;
 }
 
@@ -433,49 +463,69 @@ chrome.runtime.onConnect.addListener(async (port) => {
 
 // ---------------------------------------------------------------- kalıcı kayıt
 
-// Kaydın parçaları. Doğrulanmakta olan bağlantı, onu hangi komut yazarsa yazsın "doğrulanmadı" diye kaydedilir:
-// tarayıcı o sırada kapanırsa açılışta "bağlı" görünmez, yeniden doğrulanır.
+// Doğrulanmakta olan bağlantı, onu hangi komut yazarsa yazsın "doğrulanmadı" diye kaydedilir: tarayıcı o sırada
+// kapanırsa açılışta "bağlı" görünmez, yeniden doğrulanır.
+const activeNow = () => (S.connecting && !S.active.failed ? { ...S.active, failed: 'pending' } : S.active);
+const storedRow = ({ checking, ...rest }) => rest;
+
+// Kaydın parçaları.
 const RECORDS = {
-  proxies: () => ({ proxies: [...S.proxies.values()].map(({ checking, ...rest }) => rest), realIp: S.realIp }),
-  active: () => ({ active: S.connecting && !S.active.failed ? { ...S.active, failed: 'pending' } : S.active }),
+  proxies: () => ({ proxies: [...S.proxies.values()].map(storedRow), realIp: S.realIp }),
+  // Bağlı proxy'nin satırıyla birlikte: liste diske sığmasa da yeniden başlayan eklenti bağlantıyı sürdürebilsin.
+  active: (_, p = S.active.enabled && S.proxies.get(S.active.id)) => ({ active: { ...activeNow(), ...(p && { row: storedRow(p) }) } }),
   settings: () => ({ settings: S.settings }),
   sources: () => ({ sources: S.sources }),
-  sync: () => ({
-    sync: { deviceId: S.deviceId, settingsTs: S.settingsTs, sourcesTs: S.sourcesTs, keyTs: S.keyTs, srcTs: S.srcTs, srcDel: S.srcDel, acks: S.acks, chrome: S.sync.chrome, drive: S.sync.drive },
+  // Liste aynı yazmada değilse (rows) satırları diske inmemiş kopyalar burada "alındı" görünmez: yeniden açılan
+  // tarayıcı onları bir daha birleştirir. Kimlik de o kayıtlardandır: yenisiyle her açılışta bir daha değişirdi.
+  sync: (rows, old = rows ? null : unmerged[0]) => ({
+    sync: { deviceId: (old || S).deviceId, settingsTs: S.settingsTs, sourcesTs: S.sourcesTs, keyTs: S.keyTs, srcTs: S.srcTs, srcDel: S.srcDel, acks: (old || S).acks, whole: (old || S).whole, pairs: S.pairs, chrome: { ...S.sync.chrome, ...old?.chrome }, drive: { ...S.sync.drive, ...old?.drive } },
   }),
 };
 
-// Yazılamayan parça unsaved'da kalır ve yazılana dek, arası açılarak (1 sn … 1 dk) yeniden denenir. İlk denemeler
-// boyunca çalışan ayakta tutulur: boşta sonlansaydı değişiklik yiterdi.
+// Yazılamayan parça unsaved'da kalır ve yazılana dek, arası açılarak (1 sn … 1 dk) yeniden denenir. Bir süre çalışan
+// ayakta tutulur: boşta sonlansaydı değişiklik yiterdi.
 const unsaved = new Set();
 let writing = 0; // yazılmakta olan parça sayısı
 let saveTimer = null;
-let retry = null; // süren kayıt sorunu: { n, awake, soon }
-const RETRY_AWAKE = 12;
+let retry = null; // süren kayıt sorunu: { n, since, parts (geri çevrilenler), awake, soon }
+const RETRY_AWAKE = 7 * 60000;
 
 // Birlikte verilen parçalar tek yazmadır: ya hepsi kaydedilir ya hiçbiri (yeni damga eski değerin üstünde kalmaz).
-// Birlikte reddedilenler sonraki kayıtlarda da birlikte yazılır; "kapalı" kaydı büyük listeye bağlanmaz.
+// Yazılana dek sonraki kayıtlarda da birlikte giderler. Büyük liste hiçbirini kendine bağlamaz: sığmayabilir.
 let tied = [];
 const withTied = (keys) => [...new Set([...keys, ...tied.filter((set) => set.some((k) => keys.includes(k))).flat()])];
+// Satırları henüz diske inmemiş her kopya için, ondan önceki kimlik ve "alındı" kayıtları (bkz. takeRemote, RECORDS.sync).
+let unmerged = [];
+const marksOf = ({ seen, seenTs, sent }) => ({ seen: seen ?? (seenTs ? undefined : []), seenTs, sent });
 
-async function save(...asked) {
-  const keys = withTied(asked);
-  tied = tied.filter((set) => !set.some((k) => keys.includes(k)));
+const save = (...keys) => put(keys);
+// Hata fırlatmayan kayıt: yazılamadıysa hatayı döndürür (yazılana dek yeniden denenir).
+const trySave = (...keys) => put(keys).then(() => null, (e) => e);
+
+// retrying: bekleyenler zaten yeniden yazılıyor (saveNow); başarısı onları bir daha başlatmaz.
+async function put(asked, retrying) {
+  const rows = asked.includes('proxies');
+  const landing = rows ? unmerged : [];
+  const keys = withTied(landing.length ? [...asked, 'sync'] : asked);
+  const set = keys.filter((k) => k !== 'proxies');
+  tied = [...tied.filter((x) => !x.some((k) => set.includes(k))), ...(set.length > 1 ? [set] : [])];
   for (const k of keys) unsaved.delete(k);
   writing++;
   try {
-    await chrome.storage.local.set(Object.assign({}, ...keys.map((k) => RECORDS[k]())));
-    if (retry && unsaved.size) clearTimeout(saveTimer), (saveTimer = setTimeout(saveNow, 0)); // depolama düzelmiş
+    await chrome.storage.local.set(Object.assign({}, ...keys.map((k) => RECORDS[k](rows))));
+    tied = tied.filter((x) => x !== set);
+    unmerged = unmerged.filter((m) => !landing.includes(m));
+    for (const k of keys) retry?.parts.delete(k);
+    if (retry?.parts.size) retrying || (clearTimeout(saveTimer), (saveTimer = setTimeout(saveNow, 0))); // depolama düzelmiş
     else if (retry && writing === 1) retry.awake(), (retry = null);
   } catch (e) {
     for (const k of keys) unsaved.add(k);
-    const set = withTied(keys);
-    tied = [...tied.filter((x) => !x.some((k) => set.includes(k))), ...(set.length > 1 ? [set] : [])];
-    if (!retry) (retry = { n: 0, awake: keepAwake() }), log('err', 'log.saveFail', { err: errParam(e) });
+    if (!retry) (retry = { n: 0, since: performance.now(), parts: new Set(), awake: keepAwake() }), log('err', 'log.saveFail', { err: errParam(e) });
+    for (const k of keys) retry.parts.add(k);
     if (!saveTimer) {
       retry.soon = false;
-      if (++retry.n === RETRY_AWAKE) retry.awake();
-      saveTimer = setTimeout(saveNow, Math.min(60000, 500 * 2 ** retry.n));
+      if (performance.now() - retry.since > RETRY_AWAKE) retry.awake();
+      saveTimer = setTimeout(saveNow, Math.min(60000, 500 * 2 ** ++retry.n));
     }
     throw Object.assign(e, { unsaved: true }); // çağıran, kayıt hatasını diğer hatalardan ayırır
   } finally {
@@ -483,17 +533,16 @@ async function save(...asked) {
   }
 }
 
-// Hata fırlatmayan kayıt: yazılamadıysa hatayı döndürür (yazılana dek yeniden denenir).
-const trySave = (...keys) => save(...keys).then(() => null, (e) => e);
-
-// Bekleyen parçaların tümünü yazar (birlikte reddedilmiş olanlar bir kez, birlikte).
+// Bekleyen parçaların tümünü yazar (birlikte verilmiş olanlar bir kez, birlikte); büyük liste en sonda.
 async function saveNow() {
   clearTimeout(saveTimer);
   saveTimer = null;
-  // Süren işin sonuçları "gönderilecek" işaretiyle birlikte yazılır: iş yarıda kalsa da diğer cihazlara ulaşırlar.
-  const mark = S.job && unsaved.has('proxies') && markDue();
-  const parts = [...unsaved].map((k) => unsaved.has(k) && trySave(k, ...(mark && k === 'proxies' ? ['sync'] : [])));
-  await Promise.all(parts);
+  const again = (k) => put([k], true).catch(() => {});
+  // Süren işin sonuçları "gönderilecek" işaretinden sonra yazılır: iş yarıda kalsa da diğer cihazlara ulaşırlar. İşaret
+  // listeye bağlanmaz: sığmayan liste, kullanıcının sonraki kararlarını da geri çevirtirdi.
+  if (S.job && S.job.rev !== rowsRev && unsaved.has('proxies') && markDue()) await again('sync');
+  const parts = [...unsaved].filter((k) => k !== 'proxies');
+  await Promise.all([...parts, 'proxies'].map((k) => unsaved.has(k) && again(k)));
 }
 
 // Liste sık değişir ve büyüktür: kaydı biriktirilir. soon: kullanıcının değişikliği iş sürerken de hemen yazılır.
@@ -531,8 +580,12 @@ let routeRev = 0;
 // yapılandırmasıdır (bkz. applyProxy). null = eklenti proxy'ye karışmıyor.
 let ffProxy = null;
 
+// İsteği eklentinin kendisi mi yaptı? Sekmesiz istek başka bir eklentinin ya da bir sitenin servis çalışanının da olabilir:
+// kaynağına bakılır.
+const OWN = chrome.runtime.getURL('');
+const isOwn = (d) => d.tabId === -1 && `${d.originUrl || d.documentUrl || d.initiator || ''}/`.startsWith(OWN);
+
 if (IS_FIREFOX) {
-  const OWN = chrome.runtime.getURL('');
   // Üst düzeyde kaydedilir ve init'i bekler: açılıştaki istekler bağlı proxy varken doğrudan çıkmasın.
   chrome.proxy.onRequest.addListener(
     async (d) => {
@@ -544,12 +597,14 @@ if (IS_FIREFOX) {
         try {
           host = new URL(d.url).hostname.replace(/^\[|\]$/g, '');
         } catch {}
-        // Sekmesiz istek başka bir eklentinin ya da bir sitenin servis çalışanının da olabilir: kaynağına bakılır.
-        const own = d.tabId === -1 && String(d.originUrl || d.documentUrl || '').startsWith(OWN);
+        const own = isOwn(d);
         const info = toProxyInfo(findProxy(own ? ffProxy.own : ffProxy.tab, d.url, host));
         if (info.type === 'direct') return info;
         // Tarayıcının kendi istekleri eklentiye görünmez, yanıtları kesilemez: Windows oturumu isteyen proxy'ye gitmesinler.
-        if (!own && wantsSignIn(info)) return [toProxyInfo('PROXY 0.0.0.0:9'), null];
+        if (!own && wantsSignIn(info)) {
+          checkSoon(); // proxy artık kabul ediyorsa sayfa bir sonraki denetimi beklemesin
+          return [toProxyInfo('PROXY 0.0.0.0:9'), null];
+        }
         // Chrome'un aksine Firefox, SOCKS5 proxy'ler için kullanıcı adı/şifreyi destekler.
         const cred = info.type === 'socks' && ffProxy.socksAuth[info.host + ':' + info.port];
         if (cred) Object.assign(info, { username: cred.user, password: cred.pass });
@@ -574,7 +629,7 @@ async function applyWebrtc(on) {
   try {
     for (let pol; (pol = chrome.privacy?.network?.webRTCIPHandlingPolicy) && webrtcOn !== webrtcWant; ) {
       const want = webrtcWant;
-      if (want) await pol.set({ value: 'disable_non_proxied_udp' });
+      if (want) await pol.set({ value: RTC_SHUT });
       else await pol.clear({});
       webrtcOn = want;
     }
@@ -615,8 +670,10 @@ async function applyProxy(newHostMap, newDirectHosts) {
     S.control = 'controllable_by_this_extension';
     const socksAuth = {};
     for (const p of S.proxies.values()) if (p.user && p.type === 'socks5') socksAuth[p.host + ':' + p.port] = { user: p.user, pass: p.pass || '' };
+    // Açılıştaki ilk rota: kayıt, şifrenin mi reddedildiğini yoksa Windows oturumunun mu istendiğini söylemez. Sonrasını
+    // yanıtları gören authLoop bilir.
+    if (act && S.active.failed === 'auth' && !authWatched) signIn.add(act.host + ':' + act.port);
     if (want && !authWatched) (authWatched = true), chrome.webRequest.onHeadersReceived.addListener(authLoop, { urls: ['<all_urls>'] }, ['blocking', 'responseHeaders']);
-    if (act && S.active.failed === 'auth') signIn.add(act.host + ':' + act.port);
     // Sekmeler ve başka eklentiler: site testi haritası, doğrudan listesi ve işaretler (anahtarsız geçersiz) uygulanmaz.
     ffProxy = want ? { own: cfg, tab: { ...cfg, hostMap: {}, direct: [], token: '' }, socksAuth } : null;
     updateBadge();
@@ -722,6 +779,11 @@ function updateBadge() {
 // Yalnızca ProxyScout'un bildiği proxy'ler yanıtlanır; bilgisi olmayan bilinen proxy iptal edilir (giriş penceresi
 // açılmasın). Tanınmayan proxy'de {} dönülür: tarayıcının kendi giriş penceresi ve diğer eklentiler çalışsın.
 const authTries = new Map();
+const cutAuth = (d) => {
+  if (authCut.size > 5000) authCut.clear();
+  if (isOwn(d)) authCut.add(d.url);
+  return { cancel: true };
+};
 function proxyAuth(details) {
   if (!details.isProxy) return {};
   const host = String(details.challenger?.host || '').toLowerCase();
@@ -732,12 +794,12 @@ function proxyAuth(details) {
   let p = hit(act) ? act : null;
   if (!p?.user) for (const x of S.proxies.values()) if (hit(x) && (p = x).user) break;
   if (!p) return {};
-  if (!p.user) return { cancel: true };
+  if (!p.user) return cutAuth(details);
   // Kimlik bilgisi istek başına bir kez verilir: reddedildiyse (yanlış şifre) sonsuz döngüye girilmez.
   const n = (authTries.get(details.requestId) || 0) + 1;
   if (authTries.size > 500) authTries.clear();
   authTries.set(details.requestId, n);
-  if (n > 1) return { cancel: true };
+  if (n > 1) return cutAuth(details);
   return { authCredentials: { username: p.user, password: p.pass || '' } };
 }
 
@@ -746,19 +808,30 @@ function proxyAuth(details) {
 const AUTH_ROUNDS = 4;
 const refusals = new Map(); // istek kimliği → art arda 407 sayısı
 // Windows oturumu isteyen (NTLM, Negotiate) proxy'ler, "ip:port". Tarayıcı böyle bir proxy'ye Windows kullanıcı adını ve
-// parola yanıtını sormadan gönderir: listedeki bir proxy'nin bunu isteyen yanıtı kesilir.
+// parola yanıtını sormadan gönderir: listedeki bir proxy'den gelen ve bunu isteyen yanıt kesilir.
 const signIn = new Set();
 const wantsSignIn = (p) => signIn.has(p.host + ':' + p.port);
 let authWatched = false;
-function authLoop({ requestId, statusCode, responseHeaders, proxyInfo }) {
+// Yanıtı proxy'nin kendisi mi verdi? HTTPS'te tünel kurulmadıysa odur; düz HTTP'de yalnızca test isteğinde bilinir,
+// ötekilerin yanıtını site de vermiş olabilir.
+async function fromProxy(d) {
+  if (/^(https|wss):/i.test(d.url)) return (await chrome.webRequest.getSecurityInfo(d.requestId, {})).state === 'insecure';
+  return isOwn(d) && siteHostname(d.url) === siteHostname(S.settings.judgeUrl);
+}
+function authLoop(d) {
+  const { requestId, statusCode, responseHeaders, proxyInfo } = d;
   const at = proxyInfo ? proxyInfo.host + ':' + proxyInfo.port : '';
   const n = statusCode === 407 ? (refusals.get(requestId) || 0) + 1 : 0;
   if (refusals.size > 5000) refusals.clear();
   if (n) refusals.set(requestId, n);
-  else refusals.delete(requestId), signIn.delete(at);
+  else refusals.delete(requestId);
   const asks = n && responseHeaders?.some((h) => /^proxy-authenticate$/i.test(h.name) && /ntlm|negotiate/i.test(h.value ?? String.fromCharCode(...(h.binaryValue || []))));
-  if (asks && S.proxies.has('http://' + at)) return signIn.add(at), { cancel: true };
-  return n > AUTH_ROUNDS ? { cancel: true } : {};
+  if (asks && S.proxies.has('http://' + at)) {
+    if (S.active.id === 'http://' + at) checkSoon();
+    return fromProxy(d).then((yes) => yes && signIn.add(at), () => {}).then(() => cutAuth(d));
+  }
+  signIn.delete(at); // yalnızca şifre isteyen 407 de proxy'nin Windows oturumu istemediğini gösterir
+  return n > AUTH_ROUNDS ? cutAuth(d) : {};
 }
 // Chrome: asyncBlocking; Firefox: blocking (söz döndürülür). Yanıt init bitince verilir: çalışan bu olayla
 // uyandıysa liste henüz yüklenmemiştir.
@@ -774,9 +847,8 @@ const jobPac = () => !!(S.job && !S.job.noPac);
 
 function startJob(label, fn) {
   if (S.job) throw new Error('e.jobRunning');
-  S.job = { label, phase: 'start', total: 0, done: 0, alive: 0, dead: 0, cancelled: false, started: performance.now(), ctrls: new Set(), noPac: true };
+  S.job = { label, phase: 'start', total: 0, done: 0, alive: 0, dead: 0, cancelled: false, started: performance.now(), ctrls: new Set(), noPac: true, rev: rowsRev };
   const awake = keepAwake();
-  const rev = rowsRev;
   scheduleFlush();
   (async () => {
     try {
@@ -792,7 +864,7 @@ function startJob(label, fn) {
       for (const p of S.proxies.values()) if (p.checking) { p.checking = false; touch(p); }
       await applyProxy({}, []); // site testi haritası ve doğrudan istenen alan adları da sıfırlanır
       adoptOrphans(); // liste inerken silinmiş olabilir
-      if (rowsRev !== rev) scheduleSyncPush(); // kayıttan önce: arada sonlanan çalışan sonuçları göndermeyi unutmasın
+      if (rowsRev !== j.rev) scheduleSyncPush(); // kayıttan önce: arada sonlanan çalışan sonuçları göndermeyi unutmasın
       scheduleSave();
       await saveNow();
       awake();
@@ -892,7 +964,10 @@ async function downloadSources(job, ids) {
           // Ücretsiz kaynaktan gelmiş bir proxy bu listeye geçer. Kullanıcının elle eklediği ya da başka bir
           // Benim proxy'lerim kaynağına ait olan proxy'ye dokunulmaz (sonradan bu listeden çıkınca silinmesin).
           if (s.mine && (!old.mine || old.source === s.id || old.fromList)) {
-            if (p.user && (p.user !== old.user || p.pass !== old.pass)) setCreds(old, p), touch(old);
+            if (p.user && (p.user !== old.user || p.pass !== old.pass)) {
+              setCreds(old, p), touch(old);
+              if (id === S.active.id) retryAuth();
+            }
             if (!old.mine || old.source !== s.id) markMine(old, s.id), delete old.fromList, touch(old);
           }
           continue;
@@ -932,21 +1007,27 @@ async function downloadSources(job, ids) {
     if (S.active.enabled) await applyProxy(undefined, []);
     else directHosts = [];
   }
+  const own = S.sources.filter((s) => s.mine && s.stat?.seen instanceof Set).map((s) => [s.id, s.stat.seen]);
   for (const s of S.sources) {
     if (!s.stat) continue;
     const st = s.stat;
     delete s.stat;
     // Durdurulduğu için listelerinin tümü indirilmemiş kaynağın son sonucu olduğu gibi kalır.
     if (st.tried < st.feeds) continue;
-    // Benim proxy'lerim: eksiksiz inen listeden çıkanlar kaldırılır (favoriler ve bağlı proxy kalır). Önceki eksiksiz
-    // indirmenin yarısından küçük liste o seferlik silmez; sonraki indirme de böyleyse küçülme gerçek sayılır.
+    // Benim proxy'lerim: eksiksiz inen listeden çıkanlar kaldırılır (favoriler, bağlı proxy ve başka listesinde duranlar
+    // kalır). Öncekinin yarısından küçük liste o seferlik silmez; sonraki de böyleyse küçülme gerçek sayılır.
     let removed = 0;
     const whole = {};
     if (s.mine && !job.cancelled && !st.failed && !st.cut && st.seen instanceof Set) {
       const owned = [...S.proxies.values()].filter((p) => p.source === s.id && p.mine);
-      const gone = owned.filter((p) => !st.seen.has(p.id) && !p.fav && !(S.active.enabled && S.active.id === p.id)).map((p) => p.id);
       const had = s.listCount > 0 ? s.listCount : owned.length;
       const trusted = owned.length < 4 || st.count * 2 >= had;
+      const left = owned.filter((p) => !st.seen.has(p.id));
+      for (const p of trusted ? left : []) {
+        const to = own.find(([, seen]) => seen.has(p.id));
+        if (to) touch(markMine(p, to[0]));
+      }
+      const gone = left.filter((p) => p.source === s.id && !p.fav && !(S.active.enabled && S.active.id === p.id)).map((p) => p.id);
       if (gone.length && trusted) removed = removeIds(gone);
       else if (gone.length) log('warn', 'log.mineShrunk', { name: s.name, n: st.count, had });
       // lastFull: listenin bu cihazda eksiksiz kabul edildiği an (senkron, bundan eski kaydı geri eklemez).
@@ -1037,12 +1118,11 @@ async function checkHttp(p, job) {
     await judgeTurn(job);
     at = performance.now();
     const { res, text, ms } = await fetchText(judgeAddress(checkMarker(S.token, p, siteHostname(S.settings.judgeUrl))), S.settings.timeout, { redirect: 'manual', max: 1 << 17 }, job);
-    if (res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400)) return { ok: false, error: 'redirect' };
-    if (res.status === 407) return { ok: false, error: 'auth' };
-    if (!res.ok) return { ok: false, error: 'http:' + res.status };
-    return classify(text, ms, job);
+    const moved = res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400);
+    if (moved || !res.ok) return { ok: false, error: moved ? 'redirect' : res.status === 407 ? 'auth' : 'http:' + res.status, at };
+    return { ...classify(text, ms, job), at };
   } catch (e) {
-    const error = wantsSignIn(p) ? 'auth' : errCode(e, job);
+    const error = errCode(e, job);
     return { ok: false, error, at, ...(error === 'held' && { unsure: true }) };
   }
 }
@@ -1067,16 +1147,21 @@ function applyResult(p, r) {
   return true;
 }
 
+// Test sunucusu isteklerin yalnız bir kısmına 5xx veriyor olabilir: bir testte üçten çok yeni proxy 5xx aldıysa sonrakiler
+// de bir kez daha denenir. Ortak adrese giden denemeler hariç: her 5xx, Chrome'da bütün testi bekletir.
+const judgeBusy = (r, job) => job && /^http:5/.test(r.error) && (IS_FIREFOX || ownPaths.has(S.settings.judgeUrl)) && (job.fives = (job.fives || 0) + 1) > 3;
+
 // Çalışan bir proxy tek bir geçici hatayla (bağlantı, zaman aşımı, 5xx) ölü sayılmaz: test sunucusunun yanıt verdiği
 // görülünce (up) bir kez daha denenir; kanıt yoksa sonuç belirsizdir (unsure).
 async function checkTwice(p, job, up) {
   const r = await checkHttp(p, job);
-  if (r.ok || p.status !== 'alive' || !/^(connect|timeout|http:5\d\d)$/.test(r.error) || job?.cancelled) return r;
+  const retry = p.status === 'alive' ? /^(connect|timeout|http:5\d\d)$/.test(r.error) : judgeBusy(r, job);
+  if (r.ok || !retry || job?.cancelled) return r;
   if (!(await up(performance.now()))) return { ...r, unsure: true };
   if (job?.cancelled) return r;
   // Kanıtı tanık proxy uydurmuş olabilir (düz HTTP): HTTPS'i yine taşıyan proxy çalışıyordur.
   const [again, https] = await Promise.all([checkHttp(p, job), p.ssl && IPV4_HOST.test(p.host) && traceVia(p, job)]);
-  return again.ok || !https?.ok ? again : { ok: true, https: true, anon: p.anon, latency: https.ms, exitIp: https.ip };
+  return again.ok || !https?.ok ? again : { ok: true, https: true, anon: p.anon, latency: https.ms, ms: https.ms, exitIp: https.ip };
 }
 
 // Test sunucusu az önce doğrudan isteğe de 5xx verdiyse proxy'den gelen 5xx onun yanıtı olabilir: proxy'ye yazılmaz.
@@ -1097,6 +1182,7 @@ async function judgeReachable(job, own) {
     const c = res.ok ? classify(text, 0) : { error: 'http' };
     // Sunucunun gördüğü adres gerçek IP'dir: ağ test sürerken değişirse sonraki etiketler yeni adresle verilir.
     if (c.ok && !c.more && text.trimStart().startsWith('{') && isPublicIPv4(c.exitIp) && heldSince(epoch)) setRealIp(c.exitIp);
+    else if (c.error === 'direct' && text.trimStart().startsWith('{') && heldSince(epoch)) setRealIp(S.realIp); // değişmemiş
     return !!c.ok || c.error === 'direct';
   } catch {
     return false;
@@ -1374,7 +1460,7 @@ async function loadCheck(p, job, onData) {
       loadAsset = null; // dosya adı değişmiş; bir sonraki proxy yeniden okur
       return { ok: true, kbps: null };
     }
-    if (!res.ok || text.length < LOAD_BYTES * 0.9) return { ok: false, error: 'slow' };
+    if (!res.ok || text.length < LOAD_BYTES * 0.9) return { ok: false, error: 'slow', at };
     return { ok: true, kbps: Math.round(text.length / 1024 / Math.max(ms / 1000, 0.001)) };
   } catch (e) {
     const code = errCode(e, job);
@@ -1702,7 +1788,8 @@ async function verifyRoute(p) {
     return { ok: true, ...r };
   } catch (e) {
     const errs = e.errors || [e];
-    return { ok: false, error: wantsSignIn(p) || needsPassword(p) ? 'auth' : errs.some((x) => x?.message === 'invalid') ? 'invalid' : errs.some((x) => x?.name === 'AbortError') ? 'timeout' : 'connect' };
+    const auth = needsPassword(p) || errs.some((x) => x?.message === 'auth');
+    return { ok: false, error: auth ? 'auth' : errs.some((x) => x?.message === 'invalid') ? 'invalid' : errs.some((x) => x?.name === 'AbortError') ? 'timeout' : 'connect' };
   }
 }
 
@@ -1721,7 +1808,7 @@ async function countConnect() {
 async function connect(id) {
   const p = S.proxies.get(id);
   if (!p) throw new Error('e.notFound');
-  const { active: before } = RECORDS.active(); // kaydedilemeyen bağlanma buna döner
+  const before = activeNow(); // kaydedilemeyen bağlanma buna döner
   const seq = ++connectSeq;
   const gone = () => seq !== connectSeq; // bu sırada kapatıldı ya da başka bir proxy seçildi
   const awake = keepAwake();
@@ -1761,9 +1848,9 @@ async function connect(id) {
     }
     log('info', 'log.connecting', base);
     let r = await verifyRoute(p);
-    if (gone()) return { ...r, superseded: true };
     // Konum, sonuç yazılmadan önce sorulur: bu bekleme sırasında kaybedilen denetim de görülsün.
     const db = await loadGeo();
+    if (gone()) return { ...r, superseded: true };
     let geo = null;
     if (r.ok && heldSince(epoch) && (r.ip !== p.exitIp || !p.country || p.city === undefined)) {
       geo = await geoOne(r.ip);
@@ -1825,10 +1912,10 @@ function recheckRoute() {
 }
 
 // Bağlı proxy'nin düzenli kontrolü: düz HTTP test sunucusu ve trafiğin çoğu olan HTTPS. HTTPS geçiyorsa proxy çalışıyordur;
-// geçmiyorsa kararı bağlanırkenki doğrulama verir: tek bir hata ya da tek bir adresin kesintisi yetmez.
-async function checkActive(p, up) {
+// geçmiyorsa kararı bağlanırkenki doğrulama (verify) verir: tek bir hata ya da tek bir adresin kesintisi yetmez.
+async function checkActive(p, up, verify) {
   const [http, tls] = await Promise.all([checkTwice(p, null, up), trace(activeCheckHost(S.token, randomHex(4)))]);
-  const https = tls.ok ? tls : await verifyRoute(p);
+  const https = tls.ok ? tls : await verify();
   if (http.ok) return https.ok ? http : { ...https, http };
   return https.ok || http.error === 'held' ? { ...https, https: true } : http;
 }
@@ -1873,10 +1960,14 @@ async function watchActive() {
     const up = () => judgeAnswers(wit);
     const upHttps = () => judgeAnswers(wit, null, true);
     const netLost = () => void (same() && !netDown && ((netDown = true), log('warn', 'log.watchNetDown')));
-    const r = bad ? await verifyRoute(p) : await checkActive(p, up);
+    // Sessiz bir kesintiye gönderilen istek bir şey kanıtlamaz: önce ağın çalıştığı görülmediyse (sure) doğrulamanın
+    // yalnızca başarısı sayılır.
+    let sure = false;
+    const verify = async () => ((sure = await upHttps()), verifyRoute(p));
+    const r = bad ? await verify() : await checkActive(p, up, verify);
     // Kontrol sırasında PAC hata verdiyse sonuç proxy'ye ait değildir (kanıt da aranmaz).
     const pacFailed = !r.ok && pacErrAt >= t0;
-    const noNet = !r.ok && !pacFailed && !(await upHttps());
+    const noNet = !r.ok && !pacFailed && !(sure && (await upHttps()));
     if (!same()) return;
     // Bu sırada denetim bir an bile kaybedildiyse sonuç bu proxy'ye ait değildir (dinleyicinin işareti silinmez).
     if (!heldSince(epoch)) return void setFailed('control');
@@ -1885,9 +1976,11 @@ async function watchActive() {
     // geçiş yapılmaz.
     if (noNet) return void netLost();
     netDown = false;
+    const rev = rowsRev; // süren liste yenilemesinin değişikliği sayılmasın
     if (r.http) applyResult(p, r.http), Object.assign(p, { ssl: false, sslError: r.error });
     else if (!bad && !r.https) applyResult(p, r);
     else if (r.ok) Object.assign(p, { latency: r.ms, sslMs: r.ms, lastCheck: later(p.lastCheck), status: 'alive', ssl: true, error: null, streak: 0 }), touch(p);
+    rowsRev = rev;
     setFailed(r.ok ? null : r.error);
     if (r.ok) return;
     log('err', 'log.watchFail', { addr: fmt(p), err: '@err.' + r.error });
@@ -1898,15 +1991,22 @@ async function watchActive() {
     for (const c of pickBest(tried).slice(0, 8)) {
       tried.add(c.id);
       const rc = await checkTwice(c, null, up);
-      // Test sunucusu kapalıysa da HTTPS'i geçiren aday denenir. Ağın çalıştığı bilinmiyorsa aday ölü işaretlenmez.
-      const works = rc.ok || (IPV4_HOST.test(c.host) && (await traceVia(c)).ok);
-      const noNet = !works && (rc.unsure || !(await up()));
+      // Test sunucusu kapalıysa adayın HTTPS'ine bakılır (alan adlı adayınkini ancak bağlantının kendi doğrulaması ölçer).
+      const byName = !IPV4_HOST.test(c.host);
+      const carries = async () => (byName ? rc.unsure && (await upHttps()) : (await traceVia(c)).ok);
+      let works = rc.ok || (await carries());
+      // Düz HTTP sonucu ancak test sunucusu yanıt veriyorsa yazılır (judged). Ağın çalıştığını HTTPS yanıtı da gösterir:
+      // aday o zaman bir kez daha denenir, gerekirse sıradakine geçilir.
+      const judged = works || (!rc.unsure && (await up()));
+      let noNet = !judged && !(await upHttps());
+      if (!judged && !noNet && !(works = await carries())) noNet = !(await upHttps());
       if (!same()) return;
       stop = !S.active.autoSwitch ? 'off' : !heldSince(epoch) ? 'control' : noNet ? 'net' : null;
       if (stop) break;
       // Aday bu sırada silinmiş olabilir (kullanıcı ya da saatlik liste yenilemesi).
       if (!S.proxies.has(c.id)) continue;
-      if (rc.ok || !works) applyResult(c, rc);
+      if (rc.ok || (judged && !works)) applyResult(c, rc);
+      else if (!works && !byName) Object.assign(c, { ssl: false, sslError: 'connect' }), touch(c);
       if (!works) continue;
       wit.saw(c);
       // Aday gerçek doğrulamayla bağlanır: düz HTTP yanıtı HTTPS'in de çalıştığını göstermez. Kaydı yazılamayan
@@ -1949,12 +2049,28 @@ async function watchActive() {
     scheduleFlush();
     // Bu sırada denetim gidip geldiyse ya da kaydedilemeyen bir bağlanma eski bağlantıya döndüyse rota şimdi doğrulanır.
     if (controlEpoch !== epoch || seq !== connectSeq) recheckRoute();
+    if (authAgain) retryAuth();
   }
 }
 
 // Proxy hatası: 5 sn sonra bağlı proxy'yi kontrol et. Kontrolün kendi başarısız isteği de bu olayı üretir: kontrol
 // sürerken ve bitişinden sonraki 60 sn içinde gelenler yok sayılır (yoksa ölü proxy 5 saniyede bir yoklanır).
 let errDebounce = null;
+function checkSoon() {
+  if (S.job || S.connecting || !S.active.enabled || errDebounce || watching || performance.now() - watchEnded < 60000) return;
+  errDebounce = setTimeout(() => {
+    errDebounce = null;
+    watchActive();
+  }, 5000);
+}
+// Bağlı proxy'nin şifresi değişti: "kimlik doğrulama istiyor" görünen bağlantı bir sonraki denetimi beklemez. Süren
+// denetim eski şifreyle başlamış olabilir: bitince yeniden bakılır.
+let authAgain = false;
+function retryAuth() {
+  authAgain = watching;
+  if (S.active.failed === 'auth') watchActive();
+}
+
 chrome.proxy[IS_FIREFOX ? 'onError' : 'onProxyError'].addListener(async (details) => {
   await ready;
   // Chrome: PAC betiği hata verdi. Bağlıyken PAC zorunludur (istekler doğrudan çıkmaz, başarısız olur).
@@ -1967,11 +2083,7 @@ chrome.proxy[IS_FIREFOX ? 'onError' : 'onProxyError'].addListener(async (details
     if (mark) (S.active = { ...S.active, failed: 'pac' }), trySave('active');
     return flush();
   }
-  if (S.job || S.connecting || !S.active.enabled || errDebounce || watching || performance.now() - watchEnded < 60000) return;
-  errDebounce = setTimeout(() => {
-    errDebounce = null;
-    watchActive();
-  }, 5000);
+  checkSoon();
 });
 
 // Alarm yalnızca yoksa, aralığı değiştiyse ya da bir aralıktan uzağa kurulu kaldıysa (saat geri alınmış) kurulur:
@@ -2063,15 +2175,17 @@ const pullDue = (min) => ['chrome', 'drive'].some((k) => syncTargets()[k] && Dat
 const wanted = { chrome: 0, drive: 0 }; // istek sayaçları: özet kurulduktan sonra gelen istek sonraki gönderimi bekler
 const waiting = () => Object.keys(wanted).filter((k) => syncTargets()[k] && S.sync[k].due).map((k) => S.sync[k]);
 
-// Değişikliği açık hedefler (ya da yalnızca biri) için işaretler; dönüş: kaydedilecek yeni bir işaret var mı.
-function markDue(only) {
+// Değişikliği açık hedefler (ya da yalnızca biri) için işaretler; dönüş: kaydedilecek yeni bir işaret var mı. from: onu öteki
+// hedeften getiren kopyanın kimliği; başka bekleyen yoksa due odur, taşıyacak yeni bir şey kalmayınca da silinir.
+function markDue(only, from) {
   let fresh = false;
   for (const k of Object.keys(wanted)) {
     if (!syncTargets()[k] || (only && only !== k)) continue;
     const st = S.sync[k];
     wanted[k]++;
-    fresh ||= !st.due || !!st.failedAt;
-    Object.assign(st, { due: true, failedAt: 0 });
+    const due = from && (!st.due || st.due === from) ? from : true;
+    fresh ||= st.due !== due || !!st.failedAt;
+    Object.assign(st, { due, failedAt: 0 });
   }
   return fresh;
 }
@@ -2100,7 +2214,7 @@ const resumePush = async () => void (waiting().length && !(await chrome.alarms.g
 // (Firefox'ta) "kimlik doğrulama bilgisi" veri iznini verdiyse yazılır.
 const sharesCreds = async () => !!S.settings.syncCreds && (await credsSyncAllowed());
 
-const localSyncState = async () => ({
+const localSyncState = async (key) => ({
   proxies: [...S.proxies.values()],
   settings: S.settings,
   settingsTs: S.settingsTs,
@@ -2110,6 +2224,9 @@ const localSyncState = async () => ({
   srcTs: S.srcTs,
   srcDel: S.srcDel,
   acks: S.acks,
+  whole: S.whole,
+  pairs: S.pairs,
+  seen: S.sync[key].seen,
   creds: await sharesCreds(),
   device: S.deviceId,
 });
@@ -2126,7 +2243,7 @@ function adoptOrphans(pulled = new Set()) {
 // Saat ilerideyken yazılmış yerel damgaları düzeltir (bkz. lib/sync.js clampLocalStamps). Dönüş: değişen oldu mu
 // (çağıran senkron durumunu kaydeder).
 function healStamps() {
-  const local = { proxies: S.proxies, keyTs: S.keyTs, srcTs: S.srcTs, srcDel: S.srcDel, acks: S.acks, settingsTs: S.settingsTs, sourcesTs: S.sourcesTs, status: [S.sync.chrome, S.sync.drive] };
+  const local = { proxies: S.proxies, keyTs: S.keyTs, srcTs: S.srcTs, srcDel: S.srcDel, acks: S.acks, whole: S.whole, settingsTs: S.settingsTs, sourcesTs: S.sourcesTs, status: [S.sync.chrome, S.sync.drive] };
   const h = clampLocalStamps(local);
   Object.assign(S, { settingsTs: local.settingsTs, sourcesTs: local.sourcesTs });
   for (const id of h.ids) touch(S.proxies.get(id));
@@ -2138,19 +2255,22 @@ function healStamps() {
 async function takeRemote(key, snap, id, pushing) {
   const st = S.sync[key];
   const geo = await loadGeo();
-  // Kopyayı yazan cihaz bu cihazın son gönderimini almamış (biri diğerinin üzerine düşmüş) ya da şifreleri / liste
-  // adreslerini koymamışsa birleşik durum yeniden gönderilir: üçüncü bir cihaz eksikleri bu kopyadan alamazdı.
-  const sharing = snap.partial === true && (await sharesCreds());
+  // Kopyayı yazan cihaz bu cihazın son gönderimini almamış (biri diğerinin üzerine düşmüş) ya da şifreler / liste
+  // adresleri onda eksikse birleşik durum yeniden gönderilir: üçüncü bir cihaz eksikleri bu kopyadan alamazdı.
+  const sharing = lacksSecrets(snap, S.deviceId, st.sent) && (await sharesCreds());
+  const marks = { deviceId: S.deviceId, acks: S.acks, whole: S.whole, chrome: marksOf(S.sync.chrome), drive: marksOf(S.sync.drive) };
   // Kendi kimliğini taşıyan ama tanınmayan kopya: profil kopyalanmış ya da yedekten dönmüş. Bu cihaz yeni kimlik alır.
   const clone = snap.device === S.deviceId;
   if (clone) S.deviceId = randomHex(8);
   const behind = clone || lacksPush(snap, S.deviceId, st.sent);
-  const local = { proxies: S.proxies, settings: S.settings, settingsTs: S.settingsTs, sources: S.sources, sourcesTs: S.sourcesTs, keyTs: S.keyTs, srcTs: S.srcTs, srcDel: S.srcDel, acks: S.acks };
-  const r = mergeSnapshot(local, snap, { maxProxies: MAX_PROXIES });
+  const held = typeof st.due === 'string' && holdsCopy(snap, st.due);
+  const stamps = () => JSON.stringify([S.keyTs, S.srcTs, S.srcDel]);
+  const before = { settings: S.settings, stamps: stamps() };
+  const local = { proxies: S.proxies, settings: S.settings, settingsTs: S.settingsTs, sources: S.sources, sourcesTs: S.sourcesTs, keyTs: S.keyTs, srcTs: S.srcTs, srcDel: S.srcDel, acks: S.acks, whole: S.whole, pairs: S.pairs };
+  const r = mergeSnapshot(local, snap, { maxProxies: MAX_PROXIES, device: S.deviceId });
   // Damgalar, değerler değişmese de ilerleyebilir: her durumda geri alınır ve saklanır. Buradan kayda dek beklenmez:
   // araya giren bir kullanıcı kaydı (saveSettings) eski hâlin üzerine yazılmasın.
-  Object.assign(S, { settingsTs: local.settingsTs, sourcesTs: local.sourcesTs, keyTs: local.keyTs, srcTs: local.srcTs, srcDel: local.srcDel, acks: local.acks });
-  const before = S.settings;
+  Object.assign(S, { settingsTs: local.settingsTs, sourcesTs: local.sourcesTs, keyTs: local.keyTs, srcTs: local.srcTs, srcDel: local.srcDel, acks: local.acks, whole: local.whole, pairs: local.pairs });
   if (r.settings) S.settings = local.settings;
   if (r.sources) S.sources = local.sources;
   const rev = rowsRev;
@@ -2160,14 +2280,21 @@ async function takeRemote(key, snap, id, pushing) {
   // Uzaktan silinen ya da (şifre senkronu kapalı olduğu için) hiç gelmeyen bir kaynağın proxy'leri sahipsiz kalmasın.
   if (r.sources || rows.length) adoptOrphans(new Set(r.added));
   Object.assign(st, { seen: seenWith(st, id), seenTs: snap.ts, lastPull: Date.now(), bad: null });
-  const again = !pushing && (behind || (sharing && (S.sources.some((s) => s.mine) || [...S.proxies.values()].some((p) => p.user))));
-  if (again) markDue(key);
+  const lacks = behind || r.differs || (sharing && (S.sources.some((s) => s.mine) || [...S.proxies.values()].some((p) => p.user)));
+  const again = lacks && !pushing;
+  if (lacks) markDue(key);
+  if (held && !lacks) Object.assign(st, { due: false, pushError: null, failedAt: 0, tries: 0 }); // taşınacak değişiklik burada da var
+  // Alınan değişikliği yalnızca öteki hedefi kullanan cihazlar buradan öğrenir.
+  const other = key === 'chrome' ? 'drive' : 'chrome';
+  const news = syncTargets()[other] && (rows.length > 0 || r.settings || r.sources || stamps() !== before.stamps);
+  if (news) markDue(other, id);
+  if (rowsRev !== rev) unmerged = [...unmerged, marks];
   // Alınanlar, damgaları ve "alındı" işareti tek yazmadır: arada sonlanan çalışan eski değeri yeni damgayla bırakırdı.
   const saved = trySave('sync', ...(rowsRev !== rev ? ['proxies'] : []), ...(r.settings ? ['settings'] : []), ...(r.sources ? ['sources'] : []));
   if (r.settings) setLang(resolveLang(S.settings.lang));
   // Hangi sitenin proxy'den geçtiğini ve hangi proxy'nin çalışıyor sayılacağını belirleyen ayarlar sessizce değişmez.
   const target = key === 'chrome' ? BROWSER_SYNC : 'Google Drive';
-  const differs = (k) => JSON.stringify(S.settings[k]) !== JSON.stringify(before[k]);
+  const differs = (k) => JSON.stringify(S.settings[k]) !== JSON.stringify(before.settings[k]);
   if (['bypass', 'routeOnly', 'onlySites'].some(differs)) log('warn', 'log.syncRouting', { target });
   if (differs('judgeUrl')) log('warn', 'log.syncJudge', { target, url: S.settings.judgeUrl });
   // Açık sayfa kaydı beklemez: kaynak listesini bütün hâlinde geri gönderir, eskisiyle yapılan seçim geleni silerdi.
@@ -2177,9 +2304,10 @@ async function takeRemote(key, snap, id, pushing) {
   }
   // Firefox: gelen SOCKS5 kimlik bilgileri isteklere eklenebilsin (bkz. proxy.onRequest).
   if (r.settings || (IS_FIREFOX && rows.length)) await applyProxy();
+  if (rows.some((p) => p.user && p.id === S.active.id)) retryAuth();
   if (r.settings) await setupAlarms();
   await saved;
-  if (again) armPush();
+  if (again || news || held) armPush(); // bekleyen kalmadıysa alarm da kalkar
   return true;
 }
 
@@ -2189,7 +2317,9 @@ const BROWSER_SYNC = IS_FIREFOX ? 'Firefox' : 'Chrome';
 
 // Aynı özet ikinci kez işlenmez. Özet kimliğiyle tanınır, anıyla sıralanmaz: saati geride bir cihazın hiç alınmamış
 // özeti "eski" sayılıp atlanmasın. Liste yoksa (eski sürümün kaydı) o sürümün aldığı ya da yazdığı özetin anı geçerlidir.
-const wasSeen = (st, o) => (Array.isArray(st.seen) ? st.seen.includes(snapshotId(o)) : o.ts === st.seenTs || (!st.seenTs && o.device === S.deviceId));
+const isSeen = (st, o) => (o.device === S.deviceId && o.ts === st.sent) || (Array.isArray(st.seen) ? st.seen.includes(snapshotId(o)) : o.ts === st.seenTs || (!st.seenTs && o.device === S.deviceId));
+// Tanınan özet listenin başına geçer: düşen gönderimlerin hiç yazılmamış özetleri hesapta duranı unutturmasın.
+const wasSeen = (st, o) => isSeen(st, o) && !!(st.seen = seenWith(st, snapshotId(o)));
 const seenWith = (st, id) => [id, ...(Array.isArray(st.seen) ? st.seen : []).filter((x) => x !== id)].filter(Boolean).slice(0, SEEN_MAX);
 
 // Yazılacak özet önceden tanınır: sonucu kaydedilemeden kapanan cihaz kendi özetini başkasınınki sanmasın.
@@ -2237,16 +2367,26 @@ async function chromePull(pushing = false) {
   return Date.now() - st.torn.at > 4 * 60000 && unreadableCopy('chrome', BROWSER_SYNC, id, pushing);
 }
 
+// Öteki hedeften taşınacak değişiklik: bu cihazın buraya son yazdığı da aynısını söylüyorsa yazılmaz. Satırları diske
+// sığmayan cihaz aynı kopyayı her uyanışta yeniden alır.
+function repeats(st, says) {
+  const same = typeof st.due === 'string' && st.said === says;
+  if (same) st.due = false;
+  return same;
+}
+
 async function chromePush() {
   await chromePull(true);
+  if (!S.sync.chrome.due) return; // öteki hedeften alınan değişiklik bu hesaptaki kopyada da varmış
   const asked = wanted.chrome;
-  const state = await localSyncState();
-  const { items, count, bytes, ts } = await packForChromeSync(state);
+  const state = await localSyncState('chrome');
+  const { items, count, bytes, ts, says } = await packForChromeSync(state);
+  if (repeats(S.sync.chrome, says)) return;
   const stale = Object.keys(await chrome.storage.sync.get(null)).filter((k) => k.startsWith(SYNC_PREFIX) && !(k in items));
   await rememberOwn('chrome', ts);
   await chrome.storage.sync.set(items); // tek yazma işlemi
   if (stale.length) await chrome.storage.sync.remove(stale);
-  Object.assign(S.sync.chrome, { lastPush: Date.now(), seenTs: ts, sent: ts, count, bytes, creds: state.creds, bad: null, torn: null, due: asked !== wanted.chrome });
+  Object.assign(S.sync.chrome, { lastPush: Date.now(), seenTs: ts, sent: ts, said: says, count, bytes, creds: state.creds, bad: null, torn: null, due: asked !== wanted.chrome });
   log('ok', 'log.syncPushed', { target: BROWSER_SYNC, n: count });
 }
 
@@ -2351,12 +2491,15 @@ async function drivePull(pushing = false) {
 
 async function drivePush() {
   await drivePull(true);
+  if (!S.sync.drive.due) return;
   const asked = wanted.drive;
-  const state = await localSyncState();
+  const state = await localSyncState('drive');
   const snap = buildSnapshot(state, DRIVE_MAX_PROXIES);
+  const says = saying(snap);
+  if (repeats(S.sync.drive, says)) return;
   await rememberOwn('drive', snap.ts);
   S.sync.drive.fileId = await drive.write(snap, S.sync.drive.fileId);
-  Object.assign(S.sync.drive, { lastPush: Date.now(), seenTs: snap.ts, sent: snap.ts, count: snap.proxies.length, creds: state.creds, bad: null, due: asked !== wanted.drive });
+  Object.assign(S.sync.drive, { lastPush: Date.now(), seenTs: snap.ts, sent: snap.ts, said: says, count: snap.proxies.length, creds: state.creds, bad: null, due: asked !== wanted.drive });
   log('ok', 'log.syncPushed', { target: 'Google Drive', n: snap.proxies.length });
 }
 
@@ -2655,6 +2798,7 @@ const handlers = {
     }
     // Firefox: SOCKS5 kimlik bilgileri isteklere proxy.onRequest'te eklenir; harita yeni bilgilerle kurulsun.
     if (IS_FIREFOX && creds) await applyProxy();
+    if (creds) retryAuth();
     scheduleSave(true);
     scheduleSyncPush();
     log('info', 'log.imported', { n: ids.length });
@@ -2721,10 +2865,10 @@ const handlers = {
     const st = stampSources(prev, sources, S.srcTs, S.srcDel, now);
     Object.assign(S, { sources, srcTs: st.srcTs, srcDel: st.srcDel });
     if (st.changed) S.sourcesTs = now;
-    const rows = adoptOrphans() ? ['proxies'] : [];
-    if (newMine.length) refreshMineSources(newMine, { user: true });
     markDue();
-    const err = await trySave('sources', 'sync', ...rows);
+    const saved = Promise.all([trySave('sources', 'sync'), adoptOrphans() && trySave('proxies')]); // sığmayan liste kararı geri çevirtmez
+    if (newMine.length) refreshMineSources(newMine, { user: true });
+    const [err] = await saved;
     armPush();
     broadcastFull();
     if (err) throw err;
@@ -2738,9 +2882,8 @@ const handlers = {
     const st = stampSources(prev, S.sources, S.srcTs, S.srcDel, now);
     Object.assign(S, { srcTs: st.srcTs, srcDel: st.srcDel });
     if (st.changed) S.sourcesTs = now;
-    const rows = adoptOrphans() ? ['proxies'] : [];
     markDue();
-    const err = await trySave('sources', 'sync', ...rows);
+    const [err] = await Promise.all([trySave('sources', 'sync'), adoptOrphans() && trySave('proxies')]);
     armPush();
     broadcastFull();
     if (err) throw err;
@@ -2762,9 +2905,11 @@ const handlers = {
     const st = S.sync.drive;
     if (st.connected) Object.assign(st, { connected: false, wipe: true, due: false, lastCheck: 0 });
     wiping = chainSync(() => wipeDrive());
-    trySave('sync');
+    const saved = trySave('sync');
     flush();
     await wiping;
+    const err = await saved;
+    if (err) throw err;
     return syncView();
   },
 
@@ -2799,18 +2944,18 @@ const handlers = {
   },
 };
 
-// Firefox: şifrelerin senkrona yazılma izni about:addons'tan da değişir. İzin kopya kurulurken sorulur; değişince kopya
-// yeniden yazılır (geri alınan izinle gönderilmiş şifreler hesapta kalmasın).
+// İzinler tarayıcının eklenti sayfasından da değişir. "privacy" geri verilince WebRTC ayarı baştan uygulanır; Firefox'un
+// veri izni değişince kopya yeniden yazılır (geri alınan izinle gönderilmiş şifreler hesapta kalmasın).
 const permChanged = async (what) => {
-  if (!what?.data_collection?.includes('authenticationInfo')) return;
   await ready;
-  if (S.settings.syncCreds) scheduleSyncPush();
+  if (what?.permissions?.includes('privacy')) (webrtcOn = null), applyWebrtc(!!(S.active.enabled && S.settings.webrtcProtect));
+  if (what?.data_collection?.includes('authenticationInfo') && S.settings.syncCreds) scheduleSyncPush();
 };
 for (const ev of [chrome.permissions?.onAdded, chrome.permissions?.onRemoved]) ev?.addListener(permChanged);
 // Eklenti kapalıyken değişen iznin olayı gelmez: açılışta son gönderilen kopyayla karşılaştırılır.
 ready.then(async () => {
   const creds = await sharesCreds();
-  for (const k of Object.keys(wanted)) if (S.sync[k].creds === !creds) scheduleSyncPush(k);
+  for (const k of Object.keys(wanted)) if (!S.sync[k].due && S.sync[k].creds === !creds) scheduleSyncPush(k);
 }).catch(() => {});
 
 // Klavye kısayolu (varsayılan Alt+Shift+P; tarayıcının kısayol ayarlarından değiştirilebilir): proxy'yi aç/kapat.

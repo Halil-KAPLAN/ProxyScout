@@ -7,6 +7,7 @@ import { t, has, setLang, errorText, num, initLang, reloadForLang } from '../ext
 import { DEFAULT_SETTINGS, routeScope } from '../extension/lib/settings.js';
 import { DEFAULT_SOURCES, sourceTypes, enabledTypes, sourceHome } from '../extension/lib/sources.js';
 import { esc, flag, countryName, failText, typeName, createStore } from '../extension/lib/ui.js';
+import './helpers/chrome-mock.mjs'; // "?psmock=N" eki: her sayfa kendi modülleriyle açılır
 
 const EXT = new URL('../extension/', import.meta.url);
 const read = (f) => readFileSync(new URL(f, EXT), 'utf8');
@@ -135,9 +136,8 @@ test('bağlantı sorunu metni: ayar hataları (control / apply / pac) ve bitmemi
   }
 });
 
-// Servis çalışanı yeniden başlayınca sayfa 500 ms sonra yeniden bağlanır. 10 saniyelik yoklama o 500 ms'nin içine
-// düşerse eskiden ikinci bir canlı bağlantı açılıyor, sonraki her güncelleme iki kez uygulanıyordu.
-test('createStore: yeniden bağlanmada tek canlı bağlantı kalır, bırakılan bağlantının mesajı uygulanmaz', (t) => {
+// Arka plana açılan bağlantılar (sahte).
+function fakePorts(t) {
   t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'] });
   const ports = [];
   globalThis.chrome = {
@@ -160,17 +160,24 @@ test('createStore: yeniden bağlanmada tek canlı bağlantı kalır, bırakılan
     },
   };
   t.after(() => delete globalThis.chrome);
+  return ports;
+}
+const portPatch = (extra) => ({ type: 'patch', proxies: [], removed: [], logs: [{ t: 1, level: 'info', key: 'log.disabled' }], job: null, active: {}, connecting: null, realIp: null, sync: {}, ...extra });
+const cut = (p) => {
+  p.live = false;
+  for (const f of p.onDisc) f();
+};
+
+// Servis çalışanı yeniden başlayınca sayfa 500 ms sonra yeniden bağlanır. 10 saniyelik yoklama o 500 ms'nin içine
+// düşerse eskiden ikinci bir canlı bağlantı açılıyor, sonraki her güncelleme iki kez uygulanıyordu.
+test('createStore: yeniden bağlanmada tek canlı bağlantı kalır, bırakılan bağlantının mesajı uygulanmaz', (t) => {
+  const ports = fakePorts(t);
   const store = createStore(() => {});
   const live = () => ports.filter((p) => p.live);
-  const kill = (p) => {
-    p.live = false;
-    for (const f of p.onDisc) f();
-  };
-  const patch = () => ({ type: 'patch', proxies: [], removed: [], logs: [{ t: 1, level: 'info', key: 'log.disabled' }], job: null, active: {}, connecting: null, realIp: null, sync: {} });
-  const deliver = (p) => p.onMsg.forEach((f) => f(patch()));
+  const deliver = (p) => p.onMsg.forEach((f) => f(portPatch()));
 
   t.mock.timers.tick(9800);
-  kill(ports[0]); // çalışan durdu: 500 ms sonra yeniden bağlanılacak
+  cut(ports[0]); // çalışan durdu: 500 ms sonra yeniden bağlanılacak
   t.mock.timers.tick(200); // 10. saniyedeki yoklama kopuk bağlantıya yazamaz ve hemen yeniden bağlanır
   assert.equal(live().length, 1);
   t.mock.timers.tick(1000); // bekleyen yeniden bağlanma artık iptal edilmiş olmalı
@@ -182,7 +189,7 @@ test('createStore: yeniden bağlanmada tek canlı bağlantı kalır, bırakılan
   assert.equal(store.logs.length, 1, 'bırakılan bağlantıdan gelen mesaj yok sayılır');
 
   // Yoklamaya denk gelmeyen yeniden başlama: 500 ms sonra tek bağlantı.
-  kill(ports[1]);
+  cut(ports[1]);
   t.mock.timers.tick(499);
   assert.equal(ports.length, 2);
   t.mock.timers.tick(1);
@@ -199,6 +206,24 @@ test('createStore: yeniden bağlanmada tek canlı bağlantı kalır, bırakılan
   assert.ok(ports.length > 3);
   assert.equal(live().length, 1);
   assert.equal(live()[0], ports.at(-1));
+});
+
+test('K156: büyük listenin tamamı gelmeden sayfa listeyi sıralamaz, "En hızlısı"nı ve seçimi ilk parçadan belirlemez', (t) => {
+  const ports = fakePorts(t);
+  const seen = [];
+  const store = createStore((c) => seen.push([c.full, c.changed, [...store.proxies.keys()].join('')]));
+  const tell = (...msgs) => msgs.forEach((m) => ports.at(-1).onMsg.forEach((f) => f(m)));
+  const full = (id, more) => ({ type: 'full', state: { proxies: [{ id }], settings: { a: 1 }, logs: [] }, more });
+  tell(full('A', true), portPatch({ proxies: [{ id: 'B' }], logs: [], more: true }));
+  assert.deepEqual([seen, store.ready], [[], false]);
+  tell(portPatch({ proxies: [{ id: 'C' }], logs: [] }), portPatch({ proxies: [{ id: 'D' }] }));
+  assert.deepEqual([seen, store.settings], [[[true, true, 'ABC'], [false, true, 'ABCD']], { a: 1 }]);
+  // Çalışan iki parça arasında durdu: yeni bağlantıda durum baştan gelir, yarım kalan karışmaz.
+  tell(full('X', true));
+  cut(ports.at(-1));
+  t.mock.timers.tick(500);
+  tell(full('Y'));
+  assert.deepEqual(seen.slice(2), [[true, true, 'Y']]);
 });
 
 test('kaynaklar: bozuk ya da eksik alanlar hata fırlatmaz', () => {
@@ -333,7 +358,9 @@ const evil = (name) => name + MARKUP;
 const evilRecord = (fields) => new Proxy(fields, { get: (o, k) => (k in o || typeof k === 'symbol' ? o[k] : evil(k)) });
 
 // Eklenti sayfasını sahte bir belgede gerçekten çalıştırır. html: HTML olarak, text: düz metin olarak yazılan her şey.
-async function runPage(t, file, { stored = {}, answers = [] }) {
+// webrtc: tarayıcıda yürürlükteki WebRTC ayarı (izin verilmiş); firefox: sayfa Firefox'ta açılır.
+let pages = 0;
+async function runPage(t, file, { stored = {}, answers = [], webrtc, firefox = false }) {
   const [html, text, els, listeners] = [[], [], new Map(), []];
   const find = (sel) => els.get(sel) || els.set(sel, element()).get(sel);
   function element() {
@@ -377,7 +404,9 @@ async function runPage(t, file, { stored = {}, answers = [] }) {
       },
       storage: { local: { get: async () => ({}) } },
       commands: { getAll: async () => [{ name: 'toggle-proxy', shortcut: evil('kısayol') }] },
+      ...(webrtc && { privacy: { network: { webRTCIPHandlingPolicy: { get: async () => ({ value: webrtc }) } } } }),
     },
+    ...(firefox && { browser: { runtime: { getBrowserInfo: async () => ({}) } } }),
   };
   t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
   for (const [k, value] of Object.entries(fakes)) {
@@ -386,7 +415,7 @@ async function runPage(t, file, { stored = {}, answers = [] }) {
     t.after(() => (old ? Object.defineProperty(globalThis, k, old) : delete globalThis[k]));
   }
   t.after(() => setLang('en'));
-  await import(`../extension/${file}?k6`);
+  await import(`../extension/${file}?psmock=${7000 + ++pages}`);
   const settled = async () => { for (let i = 0; i < 20; i++) await new Promise(setImmediate); };
   return { html, text, tell: (msg) => (listeners.forEach((f) => f(msg)), settled()), click: (sel) => (find(sel).click(), settled()) };
 }
@@ -430,3 +459,12 @@ for (const [file, stored, fields, use] of [
     assert.deepEqual(fields.filter((f) => !shown.includes(evil(f).toLowerCase())), [], file + ': sayfada görünmeyen alan');
   });
 }
+
+for (const [webrtc, firefox, shut] of [['disable_non_proxied_udp', false, true], ['proxy_only', true, true], ['disable_non_proxied_udp', true, false], ['default', false, false]])
+  test(`K168: "IP'mi göster" korumanın açık olduğunu yalnızca WebRTC gerçekten kapalıysa söyler (${firefox ? 'Firefox' : 'Chrome'}: ${webrtc})`, async (t) => {
+    const page = await runPage(t, 'manager.js', { answers: [{ ok: true, data: evilRecord({ countryCode: 'DE' }) }], webrtc, firefox });
+    await page.tell({ type: 'full', state: evilState() });
+    await page.click('#btnMyIp');
+    const shown = (key) => page.html.some((h) => ['en', 'tr'].some((l) => h.includes(esc(MESSAGES[l][key].split('{')[0]))));
+    assert.deepEqual([shown('leak.webrtcProtected'), shown('leak.webrtcLeak')], [shut, !shut]);
+  });

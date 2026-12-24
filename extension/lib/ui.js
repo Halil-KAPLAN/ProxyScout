@@ -27,10 +27,15 @@ export function createStore(onChange) {
     } catch {}
     const me = (port = chrome.runtime.connect({ name: 'ui' }));
     lastSeen = Date.now();
+    let head = null; // parçaları gelmekte olan tam durum: sıralama ve seçim, listenin yalnızca ilk parçasına bakmasın
     me.onMessage.addListener((msg) => {
       if (me !== port) return; // bırakılmış bağlantıdan geç kalan mesaj
       lastSeen = Date.now();
       if (msg.type === 'pong') return;
+      if (msg.type === 'full') head = msg;
+      else if (head) head.state.proxies.push(...msg.proxies);
+      if (msg.more) return;
+      if (head) (msg = head), (head = null);
       if (msg.type === 'full') {
         const { proxies, ...rest } = msg.state;
         Object.assign(st, rest, { proxies: new Map(proxies.map((p) => [p.id, p])), ready: true });
