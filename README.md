@@ -32,7 +32,7 @@ off again.
 | --- | --- |
 | ![One-click connect from the popup](store/screenshots/en/02-popup.png) | ![Which sites open through each proxy](store/screenshots/en/03-sites.png) |
 | ![Choose sources and proxy types](store/screenshots/en/04-sources.png) | ![Sync across browsers](store/screenshots/en/05-sync.png) |
-| ![Privacy check: exit IP, WebRTC and DNS](store/screenshots/en/06-privacy.png) | |
+| ![Privacy check: exit IP, WebRTC and DNS](store/screenshots/en/06-privacy.png) | ![On an Android phone: the popup and the manager](store/screenshots/en/07-phone.png) |
 
 ## Features
 

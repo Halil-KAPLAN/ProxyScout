@@ -31,7 +31,7 @@ sayfasında **Geliştirici modu**nu açın ve **Paketlenmemiş öğe yükle** �
 | --- | --- |
 | ![Popup'tan tek tıkla bağlanma](store/screenshots/tr/02-popup.png) | ![Her proxy ile hangi siteler açılıyor](store/screenshots/tr/03-sites.png) |
 | ![Kaynak ve tür seçimi](store/screenshots/tr/04-sources.png) | ![Tarayıcılar arası senkron](store/screenshots/tr/05-sync.png) |
-| ![Gizlilik kontrolü: çıkış IP'si, WebRTC ve DNS](store/screenshots/tr/06-privacy.png) | |
+| ![Gizlilik kontrolü: çıkış IP'si, WebRTC ve DNS](store/screenshots/tr/06-privacy.png) | ![Android telefonda: popup ve yönetici](store/screenshots/tr/07-phone.png) |
 
 ## Özellikler
 

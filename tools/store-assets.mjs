@@ -1,19 +1,14 @@
-// Mağaza görsellerini üretir (Chrome Web Store + Edge Add-ons):
-//   store/screenshots/<tr|en>/0N-*.png   1280×800 ekran görüntüleri (başlıklı çerçeve; CWS en fazla 5 alır)
-//   store/screenshots/opera/<tr|en>/0N-*.png  aynıları 800×500 (Opera add-ons)
-//   store/promo/small-440x280-<dil>.png  küçük tanıtım görseli
-//   store/promo/marquee-1400x560-<dil>.png  büyük tanıtım görseli
-// Eklenti gerçek bir Chrome'da çalıştırılır: listeler indirilip test edilir, bir proxy'ye bağlanılır.
-// Kullanım: node tools/store-assets.mjs <puppeteer klasörü>
+// Mağaza görsellerini (store/screenshots, store/promo) üretir: eklenti gerçek bir Chrome'da listeleri indirip test eder ve bağlanır.
+// Kullanım: node tools/store-assets.mjs <puppeteer klasörü> [yalnızca adı bunu içeren görseller, ör. 07-phone]
 import { createRequire } from 'node:module';
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 
-const ptDir = process.argv[2];
+const [ptDir, only = ''] = process.argv.slice(2);
 if (!ptDir) {
-  console.error('Kullanım: node tools/store-assets.mjs <puppeteer klasörü>');
+  console.error('Kullanım: node tools/store-assets.mjs <puppeteer klasörü> [görsel adı]');
   process.exit(2);
 }
 const puppeteer = createRequire(path.join(ptDir, 'package.json'))('puppeteer');
@@ -30,6 +25,7 @@ cpSync(path.join(ROOT, 'extension'), EXT, { recursive: true });
 }
 const OUT = path.join(ROOT, 'store');
 const EXAMPLE_IP = '203.0.113.24'; // belgelendirme için ayrılmış örnek adres (gerçek IP gösterilmez)
+const PHONE_UA = 'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Mobile Safari/537.36';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const b64 = (buf) => 'data:image/png;base64,' + Buffer.from(buf).toString('base64');
 
@@ -41,6 +37,7 @@ const TEXT = {
     sources: ['Kaynakları ve türleri sen seç', '21 hazır kaynak; HTTP, SOCKS4, SOCKS5 seçimi ve kendi listelerini ekleme.'],
     sync: ['Listen tüm tarayıcılarında', 'Chrome senkronu ya da tek tıkla Google Drive: bulduğun proxy\'ler her cihazda hazır.'],
     privacy: ['Gizliliğini tek tıkla kontrol et', 'Çıkış IP\'si, WebRTC ve DNS sızıntısı tek ekranda. WebRTC korumasını aç; istersen yalnızca seçtiğin siteler proxy\'den geçsin.'],
+    phone: ['Telefonunda da yanında', 'Android\'de tek dokunuşla bağlan; indir, test et ve yönetici düğmeleri en üstte.'],
     tagline: 'Ücretsiz proxy\'leri bul, test et, tek tıkla bağlan',
   },
   en: {
@@ -50,6 +47,7 @@ const TEXT = {
     sources: ['You choose the sources and types', '21 built-in sources; pick HTTP, SOCKS4, SOCKS5 and add your own lists.'],
     sync: ['Your list in every browser', 'Chrome sync or one-click Google Drive: the proxies you found are ready on every device.'],
     privacy: ['Check your privacy in one click', 'Exit IP, WebRTC and DNS leaks on one screen. Turn on WebRTC protection, or send only the sites you choose through the proxy.'],
+    phone: ['On your phone too', 'Connect with one tap on Android; download, re-test and manager are right at the top.'],
     tagline: 'Find free proxies, test them, connect in one click',
   },
 };
@@ -154,6 +152,21 @@ try {
     const h = await pop.evaluate(() => Math.ceil(document.querySelector('.foot').getBoundingClientRect().bottom));
     raw[`${lang}-popup`] = await pop.screenshot({ clip: { x: 0, y: 0, width: 380, height: h } });
     await pop.close();
+    // Telefon düzeni: popup.js Android'i tarayıcı kimliğinden tanır; gizli pencere izni verilmiş sayılır.
+    for (const name of ['popup', 'manager']) {
+      const ph = await browser.newPage();
+      await ph.setUserAgent({ userAgent: PHONE_UA });
+      await ph.setViewport({ width: 390, height: 844, deviceScaleFactor: 2, isMobile: true, hasTouch: true });
+      await ph.evaluateOnNewDocument(() => { if (globalThis.chrome?.extension) chrome.extension.isAllowedIncognitoAccess = async () => true; });
+      await ph.goto(url(`${name}.html`));
+      await ph.bringToFront();
+      await sleep(1500);
+      if (name === 'manager') await ph.evaluate(() => document.querySelector('[data-cat=eliteSsl]').click());
+      await sleep(700);
+      await mask(ph);
+      raw[`${lang}-phone-${name}`] = await ph.screenshot();
+      await ph.close();
+    }
   }
   await cmd('setEnabled', { enabled: false });
 
@@ -174,8 +187,10 @@ try {
     await sleep(300);
     mkdirSync(path.dirname(file), { recursive: true });
     const png = await frame.screenshot();
-    writeFileSync(file, png);
-    console.log(path.relative(ROOT, file));
+    if (file.includes(only)) {
+      writeFileSync(file, png);
+      console.log(path.relative(ROOT, file));
+    }
     return png;
   };
   // Opera add-ons 800×500 ister: aynı görsel küçültülür.
@@ -210,6 +225,16 @@ try {
     await wide('sources', '04', ...T.sources);
     await wide('sync', '05', ...T.sync);
     await wide('privacy', '06', ...T.privacy);
+    const phone = (name, left) =>
+      `<img src="${b64(raw[`${lang}-phone-${name}`])}" style="position:absolute;left:${left}px;top:67px;width:312px;border:6px solid #05080d;border-radius:34px;box-shadow:0 30px 80px rgba(0,0,0,.55),0 0 0 1px rgba(255,255,255,.18)">`;
+    await render(
+      `<div style="position:absolute;left:72px;top:0;bottom:0;width:440px;display:flex;flex-direction:column;justify-content:center">
+         <div class="brand" style="font-size:20px;color:#9fb0c3;margin-bottom:22px"><img src="${logo}" width="40" height="40">ProxyScout</div>
+         <h1 style="font-size:50px;line-height:1.1">${T.phone[0]}</h1>
+         <p style="font-size:22px;margin-top:18px;line-height:1.45">${T.phone[1]}</p>
+       </div>${phone('popup', 556)}${phone('manager', 900)}`,
+      1280, 800, path.join(dir, '07-phone.png'),
+    );
 
     const promo = path.join(OUT, 'promo');
     await render(

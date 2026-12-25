@@ -7,7 +7,7 @@ klasörde:
 
 | Dosya | Nerede kullanılır |
 | --- | --- |
-| `screenshots/tr/*.png`, `screenshots/en/*.png` (1280×800) | Ekran görüntüleri (Edge, Firefox: 6'sı da · CWS en fazla 5 alır: 01, 02, 03, 06, 05 — `04-sources` dışarıda) |
+| `screenshots/tr/*.png`, `screenshots/en/*.png` (1280×800) | Ekran görüntüleri (Firefox: 7'si de · Edge en fazla 6 alır: `04-sources` yerine `07-phone` · CWS en fazla 5 alır: 01, 02, 03, 06, 05 — `04-sources` ve Android'de Chrome eklentisi olmadığından `07-phone` dışarıda) |
 | `promo/small-440x280-*.png` | CWS **Small promo tile** (zorunlu) · Edge **Small promotional tile** |
 | `promo/marquee-1400x560-*.png` | CWS **Marquee promo tile** · Edge **Large promotional tile** (isteğe bağlı) |
 | `logo-300.png` | Edge **Store logo** (300×300) |
