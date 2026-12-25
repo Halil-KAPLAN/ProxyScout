@@ -32,6 +32,14 @@ let hadJob = false;
 $('#dl').innerHTML = icon('download') + `<span>${esc(t('pop.dl'))}</span>`;
 $('#recheck').innerHTML = icon('refresh');
 $('#manager').innerHTML = icon('external') + `<span>${esc(t('pop.manager'))}</span>`;
+// Telefonda sayfa uzar, alt çubuk 100 satırın altında kalırdı: düğmeler başlığa taşınır (yalnızca simge, bkz. popup.css).
+if (IS_ANDROID) {
+  const btns = [$('#dl'), $('#recheck'), $('#manager')];
+  btns[0].title = t('pop.dl');
+  for (const b of btns) b.setAttribute('aria-label', b.title);
+  $('#toggleWrap').before(...btns);
+  $('.foot').remove();
+}
 
 const store = createStore(({ full }) => {
   if (full && reloadForLang(store.settings.lang, langSetting)) return;
@@ -162,9 +170,11 @@ function renderList() {
   $('#fastest').disabled = !ui.fastest || !!store.connecting;
   if (!store.ready) return;
   const act = store.active.enabled ? store.active.id : null;
+  // Boş listedeki metin "İndir ve test et"i adıyla anar; telefonda başlıktaki düğmenin yazısı yoktur, yazılısı burada çıkar.
+  const dlBtn = IS_ANDROID && !store.job ? `<br><button type="button" class="btn primary" data-dl>${esc(t('pop.dl'))}</button>` : '';
   const html = list.length
     ? list.map((p) => itemHtml(p, act)).join('')
-    : `<div class="empty">${store.proxies.size ? esc(t('pop.emptyFilter')) : t('pop.emptyNone')}</div>`;
+    : `<div class="empty">${store.proxies.size ? esc(t('pop.emptyFilter')) : t('pop.emptyNone') + dlBtn}</div>`;
   // Değişmeyen liste yeniden kurulmaz: basış ile bırakış arasında düğümler yenilenirse tıklama kaybolur (test
   // sürerken saniyede birkaç güncelleme gelir).
   if (html !== lastListHtml) $('#list').innerHTML = lastListHtml = html;
@@ -227,6 +237,7 @@ $('#list').addEventListener('pointerup', (e) => {
 });
 $('#list').addEventListener('click', (e) => {
   if (performance.now() < clickMuteUntil) return;
+  if (e.target.closest('[data-dl]')) return $('#dl').click();
   activate(e.target.closest('.item')?.dataset.id);
 });
 

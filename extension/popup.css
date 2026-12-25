@@ -75,8 +75,17 @@ body { width: 380px; min-height: 480px; max-height: 600px; display: flex; flex-d
 #toggleWrap[data-state='wait'] input:checked + span { background: var(--warn); }
 #toggleWrap[data-state='bad'] input:checked + span { background: var(--err); }
 
-/* Firefox for Android: açılır pencere tam ekran sayfa olarak açılır (popup.js "mobile" sınıfını ekler). */
-.mobile body { width: auto; min-height: 100vh; max-height: none; }
+/* Android (Edge, Firefox): açılır pencere tam ekran sayfa olarak açılır (popup.js "mobile" sınıfını ekler). */
+.mobile body { width: auto; min-height: 100svh; max-height: none; }
 .mobile .list { max-height: none; }
 .mobile .item { padding: 11px 8px; }
-.mobile .tabs button { padding: 7px 9px; }
+.mobile .tabs { height: 28px; padding: 1px 2px; }
+.mobile .tabs button { padding: 0 7px; }
+.mobile .list-head { gap: 6px; }
+.mobile .list-head select { padding: 0 4px; }
+/* Alttaki düğmeler başlıkta, yalnızca simgeyle: anahtar kadar yüksek, dar ekranda daralır. */
+.mobile .head { gap: 7px; }
+.mobile .head b { flex: 1 0 auto; }
+.mobile .head .btn { flex: 0 1 40px; min-width: 30px; height: 30px; padding: 0; justify-content: center; }
+.mobile .head .btn span { display: none; }
+.mobile .empty .btn { margin-top: 14px; }
