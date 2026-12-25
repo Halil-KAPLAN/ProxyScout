@@ -1,8 +1,8 @@
 # Mağaza girişi metinleri / Store listing copy
 
 Chrome Web Store ve Microsoft Edge Add-ons formlarına kopyalanacak metinler (Firefox ve Opera için de
-kullanılır). "Chrome senkronu" satırı tarayıcıya göre değişir: Edge ve Firefox'ta "Tarayıcı senkronu"
-(Browser sync) yazılır, Opera'da satır çıkarılır (Opera'da tarayıcı senkronu yoktur). Görseller bu
+kullanılır). "Chrome senkronu" satırı tarayıcıya göre değişir: Edge ve Firefox'un satırları kendi
+bölümlerindedir, Opera'da satır çıkarılır (Opera'da tarayıcı senkronu yoktur). Görseller bu
 klasörde:
 
 | Dosya | Nerede kullanılır |
@@ -190,6 +190,13 @@ Hepsini onaylayın / Certify all three:
 - I do not use or transfer user data for purposes that are unrelated to my item's single purpose.
 - I do not use or transfer user data to determine creditworthiness or for lending purposes.
 
+### Edge — açıklamada değişen satır / Description line that differs
+
+```
+• Tarayıcı senkronu: kurulum gerektirmez (tarayıcıya giriş yaptığınız hesapla eşitlenir), varsayılan olarak açıktır; Ayarlar'dan kapatabilirsiniz.
+• Browser sync: no setup needed (syncs through the account you are signed in to the browser with), on by default; you can turn it off in Settings.
+```
+
 ### Edge — sertifikasyon notu / Notes for certification
 
 ```
@@ -201,8 +208,20 @@ No account or login is needed. To test: open the extension popup → "Download &
 ## Firefox Add-ons (addons.mozilla.org)
 
 Paket / Package: `dist/proxyscout-firefox-<sürüm>.zip` (`npm run build`). Mağaza açıklaması yukarıdaki
-TR/EN ayrıntılı açıklamalardır; tek fark, "Chrome senkronu" satırının Firefox'ta "Tarayıcı senkronu" olmasıdır.
-The detailed descriptions above are used; the only change is "Chrome sync" → "Browser sync".
+TR/EN ayrıntılı açıklamalardır; yalnızca aşağıdaki satırlar değişir.
+The detailed descriptions above are used; only the lines below differ.
+
+```
+• Kullanıcı adı/şifreli özel HTTP ve SOCKS5 proxy'ler desteklenir.   ("İsterseniz yalnızca seçtiğiniz siteler…" satırından sonra eklenir)
+• Elinizdeki proxy'leri içe aktarın.
+• Firefox senkronu: kurulum gerektirmez (Mozilla hesabınızla çalışır), varsayılan olarak açıktır; Ayarlar'dan kapatabilirsiniz.
+• Google Drive: … — Firefox, Chrome, Edge, Brave… hepsinde aynı liste.
+
+• Private HTTP and SOCKS5 proxies with username/password are supported.   (added after "Optionally send only the sites you choose…")
+• Import the proxies you have.
+• Firefox sync: no setup needed (uses your Mozilla account), on by default; you can turn it off in Settings.
+• Google Drive: … — the same list in Firefox, Chrome, Edge, Brave…
+```
 
 - **Ad / Name:** ProxyScout — Proxy Finder & Switcher (manifestten / from the manifest)
 - **Özet / Summary (≤ 250):** manifestteki kısa açıklama / the manifest short description

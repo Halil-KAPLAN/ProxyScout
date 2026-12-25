@@ -648,10 +648,11 @@ The workflow sends only the package. What has to be done by hand when it changes
 
 - **Store listings:** descriptions, permission justifications, data-use answers and reviewer notes
   live in each store's dashboard. After editing [`store/LISTING.md`](../store/LISTING.md), paste the
-  new text there (the sync line differs per browser, see the top of that file). When a version adds a
+  new text there (some lines differ per browser, see the top of that file). When a version adds a
   permission, the Chrome Web Store does not accept the submission until the permission's justification
   has been entered on the item's **Privacy** tab: the upload job fails at its last step; enter the
-  justification and submit the uploaded draft in the dashboard.
+  justification and submit the uploaded draft in the dashboard. Do not re-run the job after that: the
+  item is already in review.
 - **Privacy policy:** the Chrome Web Store and Edge listings link to `PRIVACY.md` on GitHub, which is
   current as soon as it is pushed. The copy on the project website
   (<https://halil-kaplan.github.io/proxyscout/privacy.html>, used by the Firefox listing) is not built
